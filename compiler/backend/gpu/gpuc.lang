@@ -1,0 +1,2120 @@
+// GPU compute kernel parser and emitters (SPIR-V, MSL, PTX, WGSL).
+
+import frontend/ctx
+import mem
+import fs
+
+// GPU scalar types
+const i64 GS_VOID = 0
+const i64 GS_BOOL = 1
+const i64 GS_U32  = 2
+const i64 GS_I32  = 3
+const i64 GS_U64  = 4
+const i64 GS_I64  = 5
+const i64 GS_F32  = 6
+const i64 GS_F64  = 7
+
+// GpuExpr kinds
+const i64 GE_INT      = 1
+const i64 GE_FLOAT    = 2
+const i64 GE_BOOL     = 3
+const i64 GE_VAR      = 4
+const i64 GE_PARAM    = 5
+const i64 GE_BUF_LOAD = 6
+const i64 GE_BUILTIN  = 7
+const i64 GE_UNARY    = 8
+const i64 GE_BINARY   = 9
+const i64 GE_CAST     = 10
+
+// GpuBuiltin ops
+const i64 GBI_GID_X   = 0
+const i64 GBI_GID_Y   = 1
+const i64 GBI_GID_Z   = 2
+const i64 GBI_LID_X   = 3
+const i64 GBI_GROUP_X = 4
+const i64 GBI_GSIZE_X = 5
+
+// GpuStmt kinds
+const i64 GST_BLOCK     = 1
+const i64 GST_VAR       = 2
+const i64 GST_ASSIGN    = 3
+const i64 GST_BUF_STORE = 4
+const i64 GST_IF        = 5
+const i64 GST_WHILE     = 6
+const i64 GST_BARRIER   = 7
+const i64 GST_RETURN    = 8
+
+// Binary ops
+const i64 GB_ADD  = 1
+const i64 GB_SUB  = 2
+const i64 GB_MUL  = 3
+const i64 GB_DIV  = 4
+const i64 GB_MOD  = 5
+const i64 GB_AND  = 6
+const i64 GB_OR   = 7
+const i64 GB_XOR  = 8
+const i64 GB_SHL  = 9
+const i64 GB_SHR  = 10
+const i64 GB_EQ   = 11
+const i64 GB_NE   = 12
+const i64 GB_LT   = 13
+const i64 GB_LE   = 14
+const i64 GB_GT   = 15
+const i64 GB_GE   = 16
+const i64 GB_LAND = 17
+const i64 GB_LOR  = 18
+
+// Pool layout inside c.g_pool ([]i64, 131072 entries):
+//   0..31:        globals (0=kcnt, 1=pcnt, 2=lcnt, 3=ecnt, 4=scnt, 5=slcnt, 6=cur_k, 7=pos)
+//   32..511:      kernels[0..31] * 12: [noff, nlen, pstart, pcnt, lstart, lcnt, body_s, 0..]
+//   512..2559:    params[0..255] * 8:  [noff, nlen, scalar, is_buf, binding, 0..]
+//   2560..6655:   locals[0..511] * 8:  [noff, nlen, scalar, reg_id, 0..]
+//   8192..40959:  exprs[0..4095] * 8:  [kind, ty, a, b, op, val, off, len]
+//   40960..73727: stmts[0..4095] * 8:  [kind, target, expr, val_expr, body, else_body, lstart, lcnt]
+//   73728..90111: stmt_lists[0..16383]
+//   90112..98303: SPIR-V / PTX emitter scratch (next_id, type ids, reg counters, section lens)
+
+const i64 GP_KBASE  = 32
+const i64 GP_PBASE  = 512
+const i64 GP_LBASE  = 2560
+const i64 GP_EBASE  = 8192
+const i64 GP_SBASE  = 40960
+const i64 GP_SLBASE = 73728
+const i64 GP_SCR    = 90112
+
+private i64 gpu_pk(*ctx.Ctx c) {
+    i64 p = c.g_pool[7]
+    if p >= c.tk_cnt { return ctx.TK_EOF }
+    return c.tk_kind[p]
+}
+
+private i64 gpu_pk_at(*ctx.Ctx c, i64 d) {
+    i64 p = c.g_pool[7] + d
+    if p >= c.tk_cnt { return ctx.TK_EOF }
+    return c.tk_kind[p]
+}
+
+private gpu_skip_nl(*ctx.Ctx c) {
+    while gpu_pk(c) == ctx.TK_NL {
+        c.g_pool[7] = c.g_pool[7] + 1
+    }
+}
+
+private gpu_expect(*ctx.Ctx c, i64 k) {
+    if gpu_pk(c) != k { ctx.fail("unexpected token in gpu kernel") }
+    c.g_pool[7] = c.g_pool[7] + 1
+}
+
+private i64 gpu_parse_scalar(*ctx.Ctx c, i64 tk) {
+    if ctx.tok_is_str(c, tk, "bool") { return GS_BOOL }
+    if ctx.tok_is_str(c, tk, "u32")  { return GS_U32 }
+    if ctx.tok_is_str(c, tk, "i32")  { return GS_I32 }
+    if ctx.tok_is_str(c, tk, "u64")  { return GS_U64 }
+    if ctx.tok_is_str(c, tk, "i64")  { return GS_I64 }
+    if ctx.tok_is_str(c, tk, "f32")  { return GS_F32 }
+    if ctx.tok_is_str(c, tk, "f64")  { return GS_F64 }
+    return GS_VOID
+}
+
+private bool gpu_is_float(i64 s)  { return s == GS_F32 or s == GS_F64 }
+private bool gpu_is_signed(i64 s) { return s == GS_I32 or s == GS_I64 }
+private i64  gpu_bytes(i64 s) {
+    if s == GS_U64 or s == GS_I64 or s == GS_F64 { return 8 }
+    return 4
+}
+
+private i64 gpu_add_expr(*ctx.Ctx c, i64 kind, i64 ty, i64 a, i64 b, i64 op) {
+    i64 id = c.g_pool[3]
+    c.g_pool[3] = id + 1
+    i64 base = GP_EBASE + id * 8
+    c.g_pool[base]     = kind
+    c.g_pool[base + 1] = ty
+    c.g_pool[base + 2] = a
+    c.g_pool[base + 3] = b
+    c.g_pool[base + 4] = op
+    c.g_pool[base + 5] = 0
+    c.g_pool[base + 6] = 0
+    c.g_pool[base + 7] = 0
+    return id
+}
+
+private i64 gpu_add_stmt(*ctx.Ctx c, i64 kind, i64 tgt, i64 expr, i64 vexpr, i64 body) {
+    i64 id = c.g_pool[4]
+    c.g_pool[4] = id + 1
+    i64 base = GP_SBASE + id * 8
+    c.g_pool[base]     = kind
+    c.g_pool[base + 1] = tgt
+    c.g_pool[base + 2] = expr
+    c.g_pool[base + 3] = vexpr
+    c.g_pool[base + 4] = body
+    c.g_pool[base + 5] = 0
+    c.g_pool[base + 6] = 0
+    c.g_pool[base + 7] = 0
+    return id
+}
+
+private i64 gpu_find_local(*ctx.Ctx c, i64 off, i64 len) {
+    i64 kb = GP_KBASE + c.g_pool[6] * 12
+    i64 ls = c.g_pool[kb + 4]
+    i64 lc = c.g_pool[kb + 5]
+    i64 i = lc - 1
+    while i >= 0 {
+        i64 lb = GP_LBASE + (ls + i) * 8
+        if ctx.span_eq(c, c.g_pool[lb], c.g_pool[lb + 1], off, len) { return i }
+        i -= 1
+    }
+    return -1
+}
+
+private i64 gpu_find_param(*ctx.Ctx c, i64 off, i64 len) {
+    i64 kb = GP_KBASE + c.g_pool[6] * 12
+    i64 ps = c.g_pool[kb + 2]
+    i64 pc = c.g_pool[kb + 3]
+    for i in 0..<pc {
+        i64 pb = GP_PBASE + (ps + i) * 8
+        if ctx.span_eq(c, c.g_pool[pb], c.g_pool[pb + 1], off, len) { return i }
+    }
+    return -1
+}
+
+private i64 gpu_add_local(*ctx.Ctx c, i64 off, i64 len, i64 sc) {
+    i64 kb = GP_KBASE + c.g_pool[6] * 12
+    i64 lid = c.g_pool[kb + 5]
+    i64 idx = c.g_pool[2]
+    c.g_pool[2] = idx + 1
+    c.g_pool[kb + 5] = lid + 1
+    i64 lb = GP_LBASE + idx * 8
+    c.g_pool[lb]     = off
+    c.g_pool[lb + 1] = len
+    c.g_pool[lb + 2] = sc
+    c.g_pool[lb + 3] = 0
+    return lid
+}
+
+private i64 gpu_parse_expr(*ctx.Ctx c, i64 hint) {
+    return gpu_parse_prec(c, 1, hint)
+}
+
+private i64 gpu_bin_prec(i64 k) {
+    if k == ctx.TK_OR { return 1 }
+    if k == ctx.TK_AND { return 2 }
+    if k == ctx.TK_EQ or k == ctx.TK_NE or k == ctx.TK_LT or k == ctx.TK_LE or k == ctx.TK_GT or k == ctx.TK_GE { return 3 }
+    if k == ctx.TK_PIPE { return 4 }
+    if k == ctx.TK_CARET { return 5 }
+    if k == ctx.TK_AMP { return 6 }
+    if k == ctx.TK_SHL or k == ctx.TK_SHR { return 7 }
+    if k == ctx.TK_PLUS or k == ctx.TK_MINUS or k == ctx.TK_PLUS_WRAP or k == ctx.TK_MINUS_WRAP { return 8 }
+    if k == ctx.TK_STAR or k == ctx.TK_SLASH or k == ctx.TK_PERCENT or k == ctx.TK_STAR_WRAP { return 9 }
+    return 0
+}
+
+private i64 gpu_tok_to_binop(i64 k) {
+    if k == ctx.TK_PLUS or k == ctx.TK_PLUS_WRAP   { return GB_ADD }
+    if k == ctx.TK_MINUS or k == ctx.TK_MINUS_WRAP { return GB_SUB }
+    if k == ctx.TK_STAR or k == ctx.TK_STAR_WRAP   { return GB_MUL }
+    if k == ctx.TK_SLASH   { return GB_DIV }
+    if k == ctx.TK_PERCENT { return GB_MOD }
+    if k == ctx.TK_AMP     { return GB_AND }
+    if k == ctx.TK_PIPE    { return GB_OR }
+    if k == ctx.TK_CARET   { return GB_XOR }
+    if k == ctx.TK_SHL     { return GB_SHL }
+    if k == ctx.TK_SHR     { return GB_SHR }
+    if k == ctx.TK_EQ      { return GB_EQ }
+    if k == ctx.TK_NE      { return GB_NE }
+    if k == ctx.TK_LT      { return GB_LT }
+    if k == ctx.TK_LE      { return GB_LE }
+    if k == ctx.TK_GT      { return GB_GT }
+    if k == ctx.TK_GE      { return GB_GE }
+    if k == ctx.TK_AND     { return GB_LAND }
+    return GB_LOR
+}
+
+private i64 gpu_parse_unary(*ctx.Ctx c, i64 hint) {
+    i64 k = gpu_pk(c)
+    if k == ctx.TK_MINUS or k == ctx.TK_BANG or k == ctx.TK_TILDE {
+        c.g_pool[7] = c.g_pool[7] + 1
+        i64 sub = gpu_parse_unary(c, hint)
+        i64 sty = c.g_pool[GP_EBASE + sub * 8 + 1]
+        i64 uop = 0
+        if k == ctx.TK_BANG  { uop = 1 }
+        elif k == ctx.TK_TILDE { uop = 2 }
+        return gpu_add_expr(c, GE_UNARY, sty, sub, 0, uop)
+    }
+    return gpu_parse_primary(c, hint)
+}
+
+private i64 gpu_parse_primary(*ctx.Ctx c, i64 hint) {
+    i64 k = gpu_pk(c)
+    i64 tk = c.g_pool[7]
+    if k == ctx.TK_LPAREN {
+        c.g_pool[7] = tk + 1
+        i64 e = gpu_parse_expr(c, hint)
+        gpu_expect(c, ctx.TK_RPAREN)
+        return e
+    }
+    if k == ctx.TK_INT {
+        c.g_pool[7] = tk + 1
+        i64 ty = hint
+        if ty == GS_VOID or ty == GS_BOOL { ty = GS_U32 }
+        i64 eid = gpu_add_expr(c, GE_INT, ty, 0, 0, 0)
+        c.g_pool[GP_EBASE + eid * 8 + 5] = c.tk_val[tk]
+        c.g_pool[GP_EBASE + eid * 8 + 6] = c.tk_off[tk]
+        c.g_pool[GP_EBASE + eid * 8 + 7] = c.tk_len[tk]
+        return eid
+    }
+    if k == ctx.TK_FLOAT {
+        c.g_pool[7] = tk + 1
+        i64 ty = hint
+        if ty != GS_F32 and ty != GS_F64 { ty = GS_F32 }
+        i64 eid = gpu_add_expr(c, GE_FLOAT, ty, 0, 0, 0)
+        c.g_pool[GP_EBASE + eid * 8 + 5] = c.tk_val[tk]
+        c.g_pool[GP_EBASE + eid * 8 + 6] = c.tk_off[tk]
+        c.g_pool[GP_EBASE + eid * 8 + 7] = c.tk_len[tk]
+        return eid
+    }
+    if k == ctx.TK_TRUE or k == ctx.TK_FALSE {
+        c.g_pool[7] = tk + 1
+        i64 eid = gpu_add_expr(c, GE_BOOL, GS_BOOL, 0, 0, 0)
+        if k == ctx.TK_TRUE { c.g_pool[GP_EBASE + eid * 8 + 5] = 1 }
+        return eid
+    }
+    if k == ctx.TK_IDENT {
+        // gpu.global_id_x() etc.
+        if ctx.tok_is_str(c, tk, "gpu") and gpu_pk_at(c, 1) == ctx.TK_DOT {
+            i64 fn_tk = tk + 2
+            c.g_pool[7] = tk + 3
+            gpu_expect(c, ctx.TK_LPAREN)
+            gpu_expect(c, ctx.TK_RPAREN)
+            i64 bi = GBI_GID_X
+            if ctx.tok_is_str(c, fn_tk, "global_id_y")  { bi = GBI_GID_Y }
+            elif ctx.tok_is_str(c, fn_tk, "global_id_z")  { bi = GBI_GID_Z }
+            elif ctx.tok_is_str(c, fn_tk, "local_id_x")   { bi = GBI_LID_X }
+            elif ctx.tok_is_str(c, fn_tk, "group_id_x")   { bi = GBI_GROUP_X }
+            elif ctx.tok_is_str(c, fn_tk, "group_size_x") { bi = GBI_GSIZE_X }
+            return gpu_add_expr(c, GE_BUILTIN, GS_U32, 0, 0, bi)
+        }
+        // Scalar type cast: u32(x), f32(x), etc.
+        i64 sc = gpu_parse_scalar(c, tk)
+        if sc != GS_VOID and gpu_pk_at(c, 1) == ctx.TK_LPAREN {
+            c.g_pool[7] = tk + 2
+            i64 arg = gpu_parse_expr(c, sc)
+            gpu_expect(c, ctx.TK_RPAREN)
+            if c.g_pool[GP_EBASE + arg * 8] == GE_INT or c.g_pool[GP_EBASE + arg * 8] == GE_FLOAT {
+                c.g_pool[GP_EBASE + arg * 8 + 1] = sc
+                return arg
+            }
+            return gpu_add_expr(c, GE_CAST, sc, arg, 0, 0)
+        }
+        // Local variable or kernel parameter / buffer load
+        i64 off = c.tk_off[tk]
+        i64 len = c.tk_len[tk]
+        c.g_pool[7] = tk + 1
+        i64 li = gpu_find_local(c, off, len)
+        if li >= 0 {
+            i64 kb = GP_KBASE + c.g_pool[6] * 12
+            i64 lty = c.g_pool[GP_LBASE + (c.g_pool[kb + 4] + li) * 8 + 2]
+            return gpu_add_expr(c, GE_VAR, lty, li, 0, 0)
+        }
+        i64 pi = gpu_find_param(c, off, len)
+        if pi >= 0 {
+            i64 kb = GP_KBASE + c.g_pool[6] * 12
+            i64 pb = GP_PBASE + (c.g_pool[kb + 2] + pi) * 8
+            i64 pty = c.g_pool[pb + 2]
+            if c.g_pool[pb + 3] != 0 {
+                gpu_expect(c, ctx.TK_LBRACKET)
+                i64 idx = gpu_parse_expr(c, GS_U32)
+                gpu_expect(c, ctx.TK_RBRACKET)
+                return gpu_add_expr(c, GE_BUF_LOAD, pty, pi, idx, 0)
+            }
+            return gpu_add_expr(c, GE_PARAM, pty, pi, 0, 0)
+        }
+    }
+    ctx.fail("unsupported expression in gpu kernel")
+    return 0
+}
+
+private i64 gpu_parse_prec(*ctx.Ctx c, i64 min_p, i64 hint) {
+    i64 left = gpu_parse_unary(c, hint)
+    while true {
+        i64 k = gpu_pk(c)
+        i64 pr = gpu_bin_prec(k)
+        if pr < min_p { break }
+        c.g_pool[7] = c.g_pool[7] + 1
+        i64 lty = c.g_pool[GP_EBASE + left * 8 + 1]
+        i64 right = gpu_parse_prec(c, pr + 1, lty)
+        i64 bop = gpu_tok_to_binop(k)
+        i64 rty = lty
+        if bop >= GB_EQ { rty = GS_BOOL }
+        left = gpu_add_expr(c, GE_BINARY, rty, left, right, bop)
+    }
+    return left
+}
+
+private i64 gpu_parse_block(*ctx.Ctx c) {
+    gpu_expect(c, ctx.TK_LBRACE)
+    gpu_skip_nl(c)
+    // Collect nested block statement IDs in g_pool[110000 + depth*64].
+    i64 depth = c.g_pool[8]
+    c.g_pool[8] = depth + 1
+    i64 tmp_base = 110000 + depth * 64
+    i64 cnt = 0
+    while gpu_pk(c) != ctx.TK_RBRACE and gpu_pk(c) != ctx.TK_EOF {
+        i64 s = gpu_parse_stmt(c)
+        if s > 0 and cnt < 64 {
+            c.g_pool[tmp_base + cnt] = s
+            cnt += 1
+        }
+        gpu_skip_nl(c)
+    }
+    gpu_expect(c, ctx.TK_RBRACE)
+    c.g_pool[8] = depth
+    i64 ls = c.g_pool[5]
+    c.g_pool[5] = ls + cnt
+    for i in 0..<cnt {
+        c.g_pool[GP_SLBASE + ls + i] = c.g_pool[tmp_base + i]
+    }
+    i64 bid = gpu_add_stmt(c, GST_BLOCK, 0, 0, 0, 0)
+    c.g_pool[GP_SBASE + bid * 8 + 6] = ls
+    c.g_pool[GP_SBASE + bid * 8 + 7] = cnt
+    return bid
+}
+
+private i64 gpu_parse_stmt(*ctx.Ctx c) {
+    gpu_skip_nl(c)
+    i64 k = gpu_pk(c)
+    i64 tk = c.g_pool[7]
+    if k == ctx.TK_IF {
+        c.g_pool[7] = tk + 1
+        i64 cond = gpu_parse_expr(c, GS_BOOL)
+        i64 tb = gpu_parse_block(c)
+        gpu_skip_nl(c)
+        i64 eb = 0
+        if gpu_pk(c) == ctx.TK_ELSE {
+            c.g_pool[7] = c.g_pool[7] + 1
+            eb = gpu_parse_block(c)
+        }
+        i64 sid = gpu_add_stmt(c, GST_IF, 0, cond, 0, tb)
+        c.g_pool[GP_SBASE + sid * 8 + 5] = eb
+        return sid
+    }
+    if k == ctx.TK_WHILE {
+        c.g_pool[7] = tk + 1
+        i64 cond = gpu_parse_expr(c, GS_BOOL)
+        i64 body = gpu_parse_block(c)
+        return gpu_add_stmt(c, GST_WHILE, 0, cond, 0, body)
+    }
+    if k == ctx.TK_FOR {
+        c.g_pool[7] = tk + 1
+        i64 vtk = c.g_pool[7]
+        gpu_expect(c, ctx.TK_IDENT)
+        gpu_expect(c, ctx.TK_IN)
+        i64 sv = gpu_parse_expr(c, GS_U32)
+        bool incl = false
+        if gpu_pk(c) == ctx.TK_DOTDOT {
+            incl = true
+            c.g_pool[7] = c.g_pool[7] + 1
+        } else {
+            gpu_expect(c, ctx.TK_DOTDOT_LT)
+        }
+        i64 vty = c.g_pool[GP_EBASE + sv * 8 + 1]
+        i64 ev = gpu_parse_expr(c, vty)
+        i64 lid = gpu_add_local(c, c.tk_off[vtk], c.tk_len[vtk], vty)
+        i64 s_init = gpu_add_stmt(c, GST_VAR, lid, sv, 0, 0)
+        i64 inner  = gpu_parse_block(c)
+        i64 vref   = gpu_add_expr(c, GE_VAR, vty, lid, 0, 0)
+        i64 cmp_op = GB_LT
+        if incl { cmp_op = GB_LE }
+        i64 cond   = gpu_add_expr(c, GE_BINARY, GS_BOOL, vref, ev, cmp_op)
+        i64 one    = gpu_add_expr(c, GE_INT, vty, 0, 0, 0)
+        c.g_pool[GP_EBASE + one * 8 + 5] = 1
+        i64 ince   = gpu_add_expr(c, GE_BINARY, vty, vref, one, GB_ADD)
+        i64 s_inc  = gpu_add_stmt(c, GST_ASSIGN, lid, ince, 0, 0)
+        i64 ls1 = c.g_pool[5]
+        c.g_pool[5] = ls1 + 2
+        c.g_pool[GP_SLBASE + ls1]     = inner
+        c.g_pool[GP_SLBASE + ls1 + 1] = s_inc
+        i64 wbody = gpu_add_stmt(c, GST_BLOCK, 0, 0, 0, 0)
+        c.g_pool[GP_SBASE + wbody * 8 + 6] = ls1
+        c.g_pool[GP_SBASE + wbody * 8 + 7] = 2
+        i64 s_wh = gpu_add_stmt(c, GST_WHILE, 0, cond, 0, wbody)
+        i64 ls2 = c.g_pool[5]
+        c.g_pool[5] = ls2 + 2
+        c.g_pool[GP_SLBASE + ls2]     = s_init
+        c.g_pool[GP_SLBASE + ls2 + 1] = s_wh
+        i64 outer = gpu_add_stmt(c, GST_BLOCK, 0, 0, 0, 0)
+        c.g_pool[GP_SBASE + outer * 8 + 6] = ls2
+        c.g_pool[GP_SBASE + outer * 8 + 7] = 2
+        return outer
+    }
+    if k == ctx.TK_RETURN {
+        c.g_pool[7] = tk + 1
+        return gpu_add_stmt(c, GST_RETURN, 0, 0, 0, 0)
+    }
+    if k == ctx.TK_IDENT {
+        // gpu.barrier()
+        if ctx.tok_is_str(c, tk, "gpu") and gpu_pk_at(c, 1) == ctx.TK_DOT and ctx.tok_is_str(c, tk + 2, "barrier") {
+            c.g_pool[7] = tk + 3
+            gpu_expect(c, ctx.TK_LPAREN)
+            gpu_expect(c, ctx.TK_RPAREN)
+            return gpu_add_stmt(c, GST_BARRIER, 0, 0, 0, 0)
+        }
+        // Local var declaration: `f32 acc = 0.0`
+        i64 sc = gpu_parse_scalar(c, tk)
+        if sc != GS_VOID and gpu_pk_at(c, 1) == ctx.TK_IDENT {
+            i64 ntk = tk + 1
+            c.g_pool[7] = tk + 2
+            gpu_expect(c, ctx.TK_ASSIGN)
+            i64 init = gpu_parse_expr(c, sc)
+            i64 lid = gpu_add_local(c, c.tk_off[ntk], c.tk_len[ntk], sc)
+            return gpu_add_stmt(c, GST_VAR, lid, init, 0, 0)
+        }
+        // Buffer store or local assign
+        i64 off = c.tk_off[tk]
+        i64 len = c.tk_len[tk]
+        c.g_pool[7] = tk + 1
+        i64 pi = gpu_find_param(c, off, len)
+        if pi >= 0 and gpu_pk(c) == ctx.TK_LBRACKET {
+            c.g_pool[7] = c.g_pool[7] + 1
+            i64 idx = gpu_parse_expr(c, GS_U32)
+            gpu_expect(c, ctx.TK_RBRACKET)
+            i64 aop = gpu_pk(c)
+            c.g_pool[7] = c.g_pool[7] + 1
+            i64 kb = GP_KBASE + c.g_pool[6] * 12
+            i64 pty = c.g_pool[GP_PBASE + (c.g_pool[kb + 2] + pi) * 8 + 2]
+            i64 rhs = gpu_parse_expr(c, pty)
+            if aop != ctx.TK_ASSIGN {
+                i64 prev = gpu_add_expr(c, GE_BUF_LOAD, pty, pi, idx, 0)
+                i64 bo = GB_ADD
+                if aop == ctx.TK_MINUS_EQ    { bo = GB_SUB }
+                elif aop == ctx.TK_STAR_EQ   { bo = GB_MUL }
+                elif aop == ctx.TK_SLASH_EQ  { bo = GB_DIV }
+                rhs = gpu_add_expr(c, GE_BINARY, pty, prev, rhs, bo)
+            }
+            return gpu_add_stmt(c, GST_BUF_STORE, pi, idx, rhs, 0)
+        }
+        i64 li = gpu_find_local(c, off, len)
+        if li >= 0 {
+            i64 aop = gpu_pk(c)
+            c.g_pool[7] = c.g_pool[7] + 1
+            i64 kb = GP_KBASE + c.g_pool[6] * 12
+            i64 lty = c.g_pool[GP_LBASE + (c.g_pool[kb + 4] + li) * 8 + 2]
+            i64 rhs = gpu_parse_expr(c, lty)
+            if aop != ctx.TK_ASSIGN {
+                i64 prev = gpu_add_expr(c, GE_VAR, lty, li, 0, 0)
+                i64 bo = GB_ADD
+                if aop == ctx.TK_MINUS_EQ    { bo = GB_SUB }
+                elif aop == ctx.TK_STAR_EQ   { bo = GB_MUL }
+                elif aop == ctx.TK_SLASH_EQ  { bo = GB_DIV }
+                rhs = gpu_add_expr(c, GE_BINARY, lty, prev, rhs, bo)
+            }
+            return gpu_add_stmt(c, GST_ASSIGN, li, rhs, 0, 0)
+        }
+    }
+    ctx.fail("unsupported statement in gpu kernel")
+    return 0
+}
+
+private gpu_parse_all_kernels(*ctx.Ctx c) {
+    c.g_pool[0] = 0 // kcnt
+    c.g_pool[1] = 0 // pcnt
+    c.g_pool[2] = 0 // lcnt
+    c.g_pool[3] = 1 // ecnt (reserve 0)
+    c.g_pool[4] = 1 // scnt (reserve 0)
+    c.g_pool[5] = 0 // slcnt
+    c.g_pool[7] = 0 // pos
+    c.g_pool[8] = 0 // block depth
+
+    while gpu_pk(c) != ctx.TK_EOF {
+        gpu_skip_nl(c)
+        i64 tk = c.g_pool[7]
+        if gpu_pk(c) == ctx.TK_EOF { break }
+        if gpu_pk(c) == ctx.TK_IDENT and ctx.tok_is_str(c, tk, "gpu") and
+           gpu_pk_at(c, 1) == ctx.TK_IDENT and gpu_pk_at(c, 2) == ctx.TK_LPAREN {
+            i64 kid = c.g_pool[0]
+            c.g_pool[0] = kid + 1
+            c.g_pool[6] = kid
+            i64 kb = GP_KBASE + kid * 12
+            i64 ntk = tk + 1
+            c.g_pool[kb]     = c.tk_off[ntk]
+            c.g_pool[kb + 1] = c.tk_len[ntk]
+            c.g_pool[kb + 2] = c.g_pool[1]
+            c.g_pool[kb + 3] = 0
+            c.g_pool[kb + 4] = c.g_pool[2]
+            c.g_pool[kb + 5] = 0
+            c.g_pool[7] = tk + 3
+            i64 bnd = 0
+            while gpu_pk(c) != ctx.TK_RPAREN and gpu_pk(c) != ctx.TK_EOF {
+                i64 is_buf = 0
+                if gpu_pk(c) == ctx.TK_LBRACKET {
+                    is_buf = 1
+                    c.g_pool[7] = c.g_pool[7] + 1
+                    gpu_expect(c, ctx.TK_RBRACKET)
+                }
+                i64 sc = gpu_parse_scalar(c, c.g_pool[7])
+                if sc == GS_VOID { ctx.fail("unsupported GPU kernel parameter type") }
+                c.g_pool[7] = c.g_pool[7] + 1
+                i64 pntk = c.g_pool[7]
+                gpu_expect(c, ctx.TK_IDENT)
+                i64 pid = c.g_pool[1]
+                c.g_pool[1] = pid + 1
+                c.g_pool[kb + 3] = c.g_pool[kb + 3] + 1
+                i64 pb = GP_PBASE + pid * 8
+                c.g_pool[pb]     = c.tk_off[pntk]
+                c.g_pool[pb + 1] = c.tk_len[pntk]
+                c.g_pool[pb + 2] = sc
+                c.g_pool[pb + 3] = is_buf
+                c.g_pool[pb + 4] = bnd
+                bnd += 1
+                if gpu_pk(c) == ctx.TK_COMMA { c.g_pool[7] = c.g_pool[7] + 1 }
+            }
+            gpu_expect(c, ctx.TK_RPAREN)
+            c.g_pool[kb + 6] = gpu_parse_block(c)
+            continue
+        }
+        // Skip non-gpu top-level declaration
+        if gpu_pk(c) == ctx.TK_LBRACE {
+            i64 d = 1
+            c.g_pool[7] = c.g_pool[7] + 1
+            while d > 0 and gpu_pk(c) != ctx.TK_EOF {
+                if gpu_pk(c) == ctx.TK_LBRACE { d += 1 }
+                elif gpu_pk(c) == ctx.TK_RBRACE { d -= 1 }
+                c.g_pool[7] = c.g_pool[7] + 1
+            }
+        } else {
+            c.g_pool[7] = c.g_pool[7] + 1
+        }
+    }
+}
+
+// ===== Shared text emission helpers =====
+
+private gpu_indent(*ctx.Ctx c, i64 d) {
+    for i in 0..<d { ctx.out_str(c, "    ") }
+}
+
+private gpu_binop_c(*ctx.Ctx c, i64 op) {
+    if op == GB_ADD    { ctx.out_str(c, "+") }
+    elif op == GB_SUB  { ctx.out_str(c, "-") }
+    elif op == GB_MUL  { ctx.out_str(c, "*") }
+    elif op == GB_DIV  { ctx.out_str(c, "/") }
+    elif op == GB_MOD  { ctx.out_str(c, "%") }
+    elif op == GB_AND  { ctx.out_str(c, "&") }
+    elif op == GB_OR   { ctx.out_str(c, "|") }
+    elif op == GB_XOR  { ctx.out_str(c, "^") }
+    elif op == GB_SHL  { ctx.out_str(c, "<<") }
+    elif op == GB_SHR  { ctx.out_str(c, ">>") }
+    elif op == GB_EQ   { ctx.out_str(c, "==") }
+    elif op == GB_NE   { ctx.out_str(c, "!=") }
+    elif op == GB_LT   { ctx.out_str(c, "<") }
+    elif op == GB_LE   { ctx.out_str(c, "<=") }
+    elif op == GB_GT   { ctx.out_str(c, ">") }
+    elif op == GB_GE   { ctx.out_str(c, ">=") }
+    elif op == GB_LAND { ctx.out_str(c, "&&") }
+    else               { ctx.out_str(c, "||") }
+}
+
+// ===== Backend 1: Apple Metal Shading Language (MSL) =====
+
+private msl_type(*ctx.Ctx c, i64 sc) {
+    if sc == GS_BOOL  { ctx.out_str(c, "bool") }
+    elif sc == GS_U32 { ctx.out_str(c, "uint") }
+    elif sc == GS_I32 { ctx.out_str(c, "int") }
+    elif sc == GS_U64 { ctx.out_str(c, "ulong") }
+    elif sc == GS_I64 { ctx.out_str(c, "long") }
+    elif sc == GS_F32 { ctx.out_str(c, "float") }
+    else              { ctx.out_str(c, "double") }
+}
+
+private msl_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
+    i64 eb = GP_EBASE + eid * 8
+    i64 k  = c.g_pool[eb]
+    i64 ty = c.g_pool[eb + 1]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GE_INT {
+        ctx.out_i64(c, c.g_pool[eb + 5])
+        if !gpu_is_signed(ty) { ctx.out_str(c, "u") }
+    } elif k == GE_FLOAT {
+        ctx.out_span(c, c.g_pool[eb + 6], c.g_pool[eb + 7])
+        if ty == GS_F32 { ctx.out_str(c, "f") }
+    } elif k == GE_BOOL {
+        if c.g_pool[eb + 5] != 0 { ctx.out_str(c, "true") }
+        else                     { ctx.out_str(c, "false") }
+    } elif k == GE_VAR {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[eb + 2]) * 8
+        ctx.out_span(c, c.g_pool[lb], c.g_pool[lb + 1])
+    } elif k == GE_PARAM {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8
+        ctx.out_span(c, c.g_pool[pb], c.g_pool[pb + 1])
+    } elif k == GE_BUF_LOAD {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8
+        ctx.out_span(c, c.g_pool[pb], c.g_pool[pb + 1])
+        ctx.out_str(c, "[")
+        msl_emit_expr(c, kid, c.g_pool[eb + 3])
+        ctx.out_str(c, "]")
+    } elif k == GE_BUILTIN {
+        i64 bi = c.g_pool[eb + 4]
+        if bi == GBI_GID_X     { ctx.out_str(c, "gid.x") }
+        elif bi == GBI_GID_Y   { ctx.out_str(c, "gid.y") }
+        elif bi == GBI_GID_Z   { ctx.out_str(c, "gid.z") }
+        elif bi == GBI_LID_X   { ctx.out_str(c, "lid.x") }
+        elif bi == GBI_GROUP_X { ctx.out_str(c, "tgid.x") }
+        else                   { ctx.out_str(c, "tgs.x") }
+    } elif k == GE_UNARY {
+        ctx.out_str(c, "(")
+        if c.g_pool[eb + 4] == 0   { ctx.out_str(c, "-") }
+        elif c.g_pool[eb + 4] == 1 { ctx.out_str(c, "!") }
+        else                       { ctx.out_str(c, "~") }
+        msl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ")")
+    } elif k == GE_BINARY {
+        ctx.out_str(c, "(")
+        msl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, " ")
+        gpu_binop_c(c, c.g_pool[eb + 4])
+        ctx.out_str(c, " ")
+        msl_emit_expr(c, kid, c.g_pool[eb + 3])
+        ctx.out_str(c, ")")
+    } elif k == GE_CAST {
+        msl_type(c, ty)
+        ctx.out_str(c, "(")
+        msl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ")")
+    }
+}
+
+private msl_emit_stmt(*ctx.Ctx c, i64 kid, i64 sid, i64 d) {
+    i64 sb = GP_SBASE + sid * 8
+    i64 k  = c.g_pool[sb]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GST_BLOCK {
+        i64 ls = c.g_pool[sb + 6]
+        i64 lc = c.g_pool[sb + 7]
+        for i in 0..<lc {
+            msl_emit_stmt(c, kid, c.g_pool[GP_SLBASE + ls + i], d)
+        }
+    } elif k == GST_VAR {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[sb + 1]) * 8
+        gpu_indent(c, d)
+        msl_type(c, c.g_pool[lb + 2])
+        ctx.out_str(c, " ")
+        ctx.out_span(c, c.g_pool[lb], c.g_pool[lb + 1])
+        ctx.out_str(c, " = ")
+        msl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ";\n")
+    } elif k == GST_ASSIGN {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[sb + 1]) * 8
+        gpu_indent(c, d)
+        ctx.out_span(c, c.g_pool[lb], c.g_pool[lb + 1])
+        ctx.out_str(c, " = ")
+        msl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ";\n")
+    } elif k == GST_BUF_STORE {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[sb + 1]) * 8
+        gpu_indent(c, d)
+        wgsl_param_name(c, kid, pb)
+        ctx.out_str(c, "[")
+        msl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, "] = ")
+        msl_emit_expr(c, kid, c.g_pool[sb + 3])
+        ctx.out_str(c, ";\n")
+    } elif k == GST_IF {
+        gpu_indent(c, d)
+        ctx.out_str(c, "if (")
+        msl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ") {\n")
+        msl_emit_stmt(c, kid, c.g_pool[sb + 4], d + 1)
+        gpu_indent(c, d)
+        ctx.out_str(c, "}")
+        if c.g_pool[sb + 5] != 0 {
+            ctx.out_str(c, " else {\n")
+            msl_emit_stmt(c, kid, c.g_pool[sb + 5], d + 1)
+            gpu_indent(c, d)
+            ctx.out_str(c, "}")
+        }
+        ctx.out_str(c, "\n")
+    } elif k == GST_WHILE {
+        gpu_indent(c, d)
+        ctx.out_str(c, "while (")
+        msl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ") {\n")
+        msl_emit_stmt(c, kid, c.g_pool[sb + 4], d + 1)
+        gpu_indent(c, d)
+        ctx.out_str(c, "}\n")
+    } elif k == GST_BARRIER {
+        gpu_indent(c, d)
+        ctx.out_str(c, "threadgroup_barrier(mem_flags::mem_device);\n")
+    } elif k == GST_RETURN {
+        gpu_indent(c, d)
+        ctx.out_str(c, "return;\n")
+    }
+}
+
+private emit_msl(*ctx.Ctx c) {
+    ctx.out_str(c, "#include <metal_stdlib>\nusing namespace metal;\n\n")
+    i64 kcnt = c.g_pool[0]
+    for kid in 0..<kcnt {
+        i64 kb = GP_KBASE + kid * 12
+        ctx.out_str(c, "kernel void ")
+        ctx.out_span(c, c.g_pool[kb], c.g_pool[kb + 1])
+        ctx.out_str(c, "(\n")
+        i64 ps = c.g_pool[kb + 2]
+        i64 pc = c.g_pool[kb + 3]
+        for p in 0..<pc {
+            i64 pb = GP_PBASE + (ps + p) * 8
+            ctx.out_str(c, "    ")
+            if c.g_pool[pb + 3] != 0 {
+                ctx.out_str(c, "device ")
+                msl_type(c, c.g_pool[pb + 2])
+                ctx.out_str(c, "* ")
+            } else {
+                ctx.out_str(c, "constant ")
+                msl_type(c, c.g_pool[pb + 2])
+                ctx.out_str(c, "& ")
+            }
+            ctx.out_span(c, c.g_pool[pb], c.g_pool[pb + 1])
+            ctx.out_str(c, " [[buffer(")
+            ctx.out_i64(c, c.g_pool[pb + 4])
+            ctx.out_str(c, ")]],\n")
+        }
+        ctx.out_str(c, "    uint3 gid [[thread_position_in_grid]],\n")
+        ctx.out_str(c, "    uint3 lid [[thread_position_in_threadgroup]],\n")
+        ctx.out_str(c, "    uint3 tgid [[threadgroup_position_in_grid]],\n")
+        ctx.out_str(c, "    uint3 tgs [[threads_per_threadgroup]])\n{\n")
+        msl_emit_stmt(c, kid, c.g_pool[kb + 6], 1)
+        ctx.out_str(c, "}\n\n")
+    }
+}
+
+// ===== Backend 2: WebGPU Shading Language (WGSL) =====
+
+private wgsl_type(*ctx.Ctx c, i64 sc) {
+    if sc == GS_I64 or sc == GS_U64 or sc == GS_F64 {
+        ctx.fail("wgsl does not support 64-bit scalar types")
+    }
+    if sc == GS_BOOL   { ctx.out_str(c, "bool") }
+    elif sc == GS_I32  { ctx.out_str(c, "i32") }
+    elif sc == GS_F32  { ctx.out_str(c, "f32") }
+    else               { ctx.out_str(c, "u32") }
+}
+
+private wgsl_param_name(*ctx.Ctx c, i64 kid, i64 pb) {
+    ctx.out_str(c, "_k")
+    ctx.out_i64(c, kid)
+    ctx.out_str(c, "_")
+    ctx.out_span(c, c.g_pool[pb], c.g_pool[pb + 1])
+}
+
+private wgsl_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
+    i64 eb = GP_EBASE + eid * 8
+    i64 k  = c.g_pool[eb]
+    i64 ty = c.g_pool[eb + 1]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GE_INT {
+        ctx.out_i64(c, c.g_pool[eb + 5])
+        if gpu_is_signed(ty) { ctx.out_str(c, "i") }
+        else                 { ctx.out_str(c, "u") }
+    } elif k == GE_FLOAT {
+        ctx.out_span(c, c.g_pool[eb + 6], c.g_pool[eb + 7])
+        ctx.out_str(c, "f")
+    } elif k == GE_BOOL {
+        if c.g_pool[eb + 5] != 0 { ctx.out_str(c, "true") }
+        else                     { ctx.out_str(c, "false") }
+    } elif k == GE_VAR {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[eb + 2]) * 8
+        ctx.out_span(c, c.g_pool[lb], c.g_pool[lb + 1])
+    } elif k == GE_PARAM {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8
+        wgsl_param_name(c, kid, pb)
+        ctx.out_str(c, ".value")
+    } elif k == GE_BUF_LOAD {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8
+        wgsl_param_name(c, kid, pb)
+        ctx.out_str(c, "[")
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 3])
+        ctx.out_str(c, "]")
+    } elif k == GE_BUILTIN {
+        i64 bi = c.g_pool[eb + 4]
+        if bi == GBI_GID_X     { ctx.out_str(c, "gid.x") }
+        elif bi == GBI_GID_Y   { ctx.out_str(c, "gid.y") }
+        elif bi == GBI_GID_Z   { ctx.out_str(c, "gid.z") }
+        elif bi == GBI_LID_X   { ctx.out_str(c, "lid.x") }
+        elif bi == GBI_GROUP_X { ctx.out_str(c, "wgid.x") }
+        else                   { ctx.out_str(c, "64u") }
+    } elif k == GE_UNARY {
+        ctx.out_str(c, "(")
+        if c.g_pool[eb + 4] == 0   { ctx.out_str(c, "-") }
+        elif c.g_pool[eb + 4] == 1 { ctx.out_str(c, "!") }
+        else                       { ctx.out_str(c, "~") }
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ")")
+    } elif k == GE_BINARY {
+        ctx.out_str(c, "(")
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, " ")
+        gpu_binop_c(c, c.g_pool[eb + 4])
+        ctx.out_str(c, " ")
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 3])
+        ctx.out_str(c, ")")
+    } elif k == GE_CAST {
+        wgsl_type(c, ty)
+        ctx.out_str(c, "(")
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ")")
+    }
+}
+
+private wgsl_emit_stmt(*ctx.Ctx c, i64 kid, i64 sid, i64 d) {
+    i64 sb = GP_SBASE + sid * 8
+    i64 k  = c.g_pool[sb]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GST_BLOCK {
+        i64 ls = c.g_pool[sb + 6]
+        i64 lc = c.g_pool[sb + 7]
+        for i in 0..<lc {
+            wgsl_emit_stmt(c, kid, c.g_pool[GP_SLBASE + ls + i], d)
+        }
+    } elif k == GST_VAR {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[sb + 1]) * 8
+        gpu_indent(c, d)
+        ctx.out_str(c, "var ")
+        ctx.out_span(c, c.g_pool[lb], c.g_pool[lb + 1])
+        ctx.out_str(c, ": ")
+        wgsl_type(c, c.g_pool[lb + 2])
+        ctx.out_str(c, " = ")
+        wgsl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ";\n")
+    } elif k == GST_ASSIGN {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[sb + 1]) * 8
+        gpu_indent(c, d)
+        ctx.out_span(c, c.g_pool[lb], c.g_pool[lb + 1])
+        ctx.out_str(c, " = ")
+        wgsl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ";\n")
+    } elif k == GST_BUF_STORE {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[sb + 1]) * 8
+        gpu_indent(c, d)
+        wgsl_param_name(c, kid, pb)
+        ctx.out_str(c, "[")
+        wgsl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, "] = ")
+        wgsl_emit_expr(c, kid, c.g_pool[sb + 3])
+        ctx.out_str(c, ";\n")
+    } elif k == GST_IF {
+        gpu_indent(c, d)
+        ctx.out_str(c, "if (")
+        wgsl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ") {\n")
+        wgsl_emit_stmt(c, kid, c.g_pool[sb + 4], d + 1)
+        gpu_indent(c, d)
+        ctx.out_str(c, "}")
+        if c.g_pool[sb + 5] != 0 {
+            ctx.out_str(c, " else {\n")
+            wgsl_emit_stmt(c, kid, c.g_pool[sb + 5], d + 1)
+            gpu_indent(c, d)
+            ctx.out_str(c, "}")
+        }
+        ctx.out_str(c, "\n")
+    } elif k == GST_WHILE {
+        gpu_indent(c, d)
+        ctx.out_str(c, "while (")
+        wgsl_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, ") {\n")
+        wgsl_emit_stmt(c, kid, c.g_pool[sb + 4], d + 1)
+        gpu_indent(c, d)
+        ctx.out_str(c, "}\n")
+    } elif k == GST_BARRIER {
+        gpu_indent(c, d)
+        ctx.out_str(c, "workgroupBarrier();\n")
+    } elif k == GST_RETURN {
+        gpu_indent(c, d)
+        ctx.out_str(c, "return;\n")
+    }
+}
+
+private emit_wgsl(*ctx.Ctx c) {
+    i64 kcnt = c.g_pool[0]
+    for kid in 0..<kcnt {
+        i64 kb = GP_KBASE + kid * 12
+        i64 ps = c.g_pool[kb + 2]
+        i64 pc = c.g_pool[kb + 3]
+        for p in 0..<pc {
+            i64 pb = GP_PBASE + (ps + p) * 8
+            if c.g_pool[pb + 3] != 0 {
+                ctx.out_str(c, "@group(")
+                ctx.out_i64(c, kid)
+                ctx.out_str(c, ") @binding(")
+                ctx.out_i64(c, c.g_pool[pb + 4])
+                ctx.out_str(c, ") var<storage, read_write> ")
+                wgsl_param_name(c, kid, pb)
+                ctx.out_str(c, ": array<")
+                wgsl_type(c, c.g_pool[pb + 2])
+                ctx.out_str(c, ">;\n")
+            } else {
+                ctx.out_str(c, "struct _Uni_")
+                ctx.out_i64(c, kid)
+                ctx.out_str(c, "_")
+                ctx.out_i64(c, p)
+                ctx.out_str(c, " { value: ")
+                wgsl_type(c, c.g_pool[pb + 2])
+                ctx.out_str(c, " }\n@group(")
+                ctx.out_i64(c, kid)
+                ctx.out_str(c, ") @binding(")
+                ctx.out_i64(c, c.g_pool[pb + 4])
+                ctx.out_str(c, ") var<uniform> ")
+                wgsl_param_name(c, kid, pb)
+                ctx.out_str(c, ": _Uni_")
+                ctx.out_i64(c, kid)
+                ctx.out_str(c, "_")
+                ctx.out_i64(c, p)
+                ctx.out_str(c, ";\n")
+            }
+        }
+        ctx.out_str(c, "@compute @workgroup_size(64, 1, 1)\nfn ")
+        ctx.out_span(c, c.g_pool[kb], c.g_pool[kb + 1])
+        ctx.out_str(c, "(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wgid: vec3<u32>) {\n")
+        wgsl_emit_stmt(c, kid, c.g_pool[kb + 6], 1)
+        ctx.out_str(c, "}\n\n")
+    }
+}
+
+// ===== Backend 3: NVIDIA CUDA PTX 8.0 =====
+
+private ptx_ty(*ctx.Ctx c, i64 sc) {
+    if sc == GS_BOOL  { ctx.out_str(c, "pred") }
+    elif sc == GS_U32 { ctx.out_str(c, "u32") }
+    elif sc == GS_I32 { ctx.out_str(c, "s32") }
+    elif sc == GS_U64 { ctx.out_str(c, "u64") }
+    elif sc == GS_I64 { ctx.out_str(c, "s64") }
+    elif sc == GS_F32 { ctx.out_str(c, "f32") }
+    else              { ctx.out_str(c, "f64") }
+}
+
+private ptx_pfx(*ctx.Ctx c, i64 sc) {
+    if sc == GS_BOOL                  { ctx.out_str(c, "%p") }
+    elif sc == GS_U32 or sc == GS_I32 { ctx.out_str(c, "%r") }
+    elif sc == GS_U64 or sc == GS_I64 { ctx.out_str(c, "%rd") }
+    elif sc == GS_F32                 { ctx.out_str(c, "%f") }
+    else                              { ctx.out_str(c, "%fd") }
+}
+
+private i64 ptx_alloc(*ctx.Ctx c, i64 sc) {
+    i64 slot = 0
+    if sc == GS_BOOL                  { slot = 4 }
+    elif sc == GS_U64 or sc == GS_I64 { slot = 1 }
+    elif sc == GS_F32                 { slot = 2 }
+    elif sc == GS_F64                 { slot = 3 }
+    i64 r = c.g_pool[GP_SCR + slot] + 1
+    c.g_pool[GP_SCR + slot] = r
+    return r
+}
+
+private i64 ptx_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
+    i64 eb = GP_EBASE + eid * 8
+    i64 k  = c.g_pool[eb]
+    i64 ty = c.g_pool[eb + 1]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GE_INT {
+        i64 r = ptx_alloc(c, ty)
+        ctx.out_str(c, "    mov.")
+        ptx_ty(c, ty)
+        ctx.out_str(c, " ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, r)
+        ctx.out_str(c, ", ")
+        ctx.out_i64(c, c.g_pool[eb + 5])
+        ctx.out_str(c, ";\n")
+        return r
+    }
+    if k == GE_FLOAT {
+        i64 r = ptx_alloc(c, ty)
+        if ty == GS_F64 {
+            ctx.out_str(c, "    mov.f64 %fd")
+            ctx.out_i64(c, r)
+            ctx.out_str(c, ", 0d")
+            ctx.out_hex_n(c, c.g_pool[eb + 5], 16)
+            ctx.out_str(c, ";\n")
+        } else {
+            ctx.out_str(c, "    mov.f32 %f")
+            ctx.out_i64(c, r)
+            ctx.out_str(c, ", 0f")
+            ctx.out_hex_n(c, ctx.f64_to_f32_bits(c.g_pool[eb + 5]), 8)
+            ctx.out_str(c, ";\n")
+        }
+        return r
+    }
+    if k == GE_BOOL {
+        i64 r = ptx_alloc(c, GS_BOOL)
+        ctx.out_str(c, "    setp.eq.u32 %p")
+        ctx.out_i64(c, r)
+        ctx.out_str(c, ", ")
+        ctx.out_i64(c, c.g_pool[eb + 5])
+        ctx.out_str(c, ", 1;\n")
+        return r
+    }
+    if k == GE_VAR {
+        return c.g_pool[GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[eb + 2]) * 8 + 3]
+    }
+    if k == GE_PARAM {
+        return c.g_pool[GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8 + 5]
+    }
+    if k == GE_BUF_LOAD {
+        i64 idx = ptx_emit_expr(c, kid, c.g_pool[eb + 3])
+        i64 it = c.g_pool[GP_EBASE + c.g_pool[eb + 3] * 8 + 1]
+        i64 idx64 = ptx_alloc(c, GS_U64)
+        if gpu_bytes(it) == 4 {
+            ctx.out_str(c, "    cvt.u64.")
+            ptx_ty(c, it)
+            ctx.out_str(c, " %rd")
+            ctx.out_i64(c, idx64)
+            ctx.out_str(c, ", %r")
+            ctx.out_i64(c, idx)
+            ctx.out_str(c, ";\n")
+        } else {
+            ctx.out_str(c, "    mov.u64 %rd")
+            ctx.out_i64(c, idx64)
+            ctx.out_str(c, ", %rd")
+            ctx.out_i64(c, idx)
+            ctx.out_str(c, ";\n")
+        }
+        i64 off = ptx_alloc(c, GS_U64)
+        ctx.out_str(c, "    mul.lo.u64 %rd")
+        ctx.out_i64(c, off)
+        ctx.out_str(c, ", %rd")
+        ctx.out_i64(c, idx64)
+        ctx.out_str(c, ", ")
+        ctx.out_i64(c, gpu_bytes(ty))
+        ctx.out_str(c, ";\n")
+        i64 addr = ptx_alloc(c, GS_U64)
+        i64 preg = c.g_pool[GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8 + 5]
+        ctx.out_str(c, "    add.u64 %rd")
+        ctx.out_i64(c, addr)
+        ctx.out_str(c, ", %rd")
+        ctx.out_i64(c, preg)
+        ctx.out_str(c, ", %rd")
+        ctx.out_i64(c, off)
+        ctx.out_str(c, ";\n")
+        i64 dst = ptx_alloc(c, ty)
+        ctx.out_str(c, "    ld.global.")
+        ptx_ty(c, ty)
+        ctx.out_str(c, " ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, dst)
+        ctx.out_str(c, ", [%rd")
+        ctx.out_i64(c, addr)
+        ctx.out_str(c, "];\n")
+        return dst
+    }
+    if k == GE_BUILTIN {
+        i64 bi = c.g_pool[eb + 4]
+        i64 dst = ptx_alloc(c, GS_U32)
+        if bi == GBI_LID_X {
+            ctx.out_str(c, "    mov.u32 %r")
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", %tid.x;\n")
+        } elif bi == GBI_GROUP_X {
+            ctx.out_str(c, "    mov.u32 %r")
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", %ctaid.x;\n")
+        } elif bi == GBI_GSIZE_X {
+            ctx.out_str(c, "    mov.u32 %r")
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", %ntid.x;\n")
+        } else {
+            ascii dim = "x"
+            if bi == GBI_GID_Y { dim = "y" }
+            elif bi == GBI_GID_Z { dim = "z" }
+            i64 cta = ptx_alloc(c, GS_U32)
+            i64 ntd = ptx_alloc(c, GS_U32)
+            i64 tid = ptx_alloc(c, GS_U32)
+            ctx.out_str(c, "    mov.u32 %r")
+            ctx.out_i64(c, cta)
+            ctx.out_str(c, ", %ctaid.")
+            ctx.out_str(c, dim)
+            ctx.out_str(c, ";\n    mov.u32 %r")
+            ctx.out_i64(c, ntd)
+            ctx.out_str(c, ", %ntid.")
+            ctx.out_str(c, dim)
+            ctx.out_str(c, ";\n    mov.u32 %r")
+            ctx.out_i64(c, tid)
+            ctx.out_str(c, ", %tid.")
+            ctx.out_str(c, dim)
+            ctx.out_str(c, ";\n    mad.lo.u32 %r")
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", %r")
+            ctx.out_i64(c, cta)
+            ctx.out_str(c, ", %r")
+            ctx.out_i64(c, ntd)
+            ctx.out_str(c, ", %r")
+            ctx.out_i64(c, tid)
+            ctx.out_str(c, ";\n")
+        }
+        return dst
+    }
+    if k == GE_UNARY {
+        i64 v = ptx_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 dst = ptx_alloc(c, ty)
+        if c.g_pool[eb + 4] == 1 {
+            ctx.out_str(c, "    not.pred %p")
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", %p")
+            ctx.out_i64(c, v)
+            ctx.out_str(c, ";\n")
+        } else {
+            ctx.out_str(c, "    neg.")
+            ptx_ty(c, ty)
+            ctx.out_str(c, " ")
+            ptx_pfx(c, ty)
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", ")
+            ptx_pfx(c, ty)
+            ctx.out_i64(c, v)
+            ctx.out_str(c, ";\n")
+        }
+        return dst
+    }
+    if k == GE_BINARY {
+        i64 l = ptx_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 r = ptx_emit_expr(c, kid, c.g_pool[eb + 3])
+        i64 lt = c.g_pool[GP_EBASE + c.g_pool[eb + 2] * 8 + 1]
+        i64 op = c.g_pool[eb + 4]
+        i64 dst = ptx_alloc(c, ty)
+        if op >= GB_EQ and op <= GB_GE {
+            ctx.out_str(c, "    setp.")
+            if op == GB_EQ   { ctx.out_str(c, "eq") }
+            elif op == GB_NE { ctx.out_str(c, "ne") }
+            elif op == GB_LT { ctx.out_str(c, "lt") }
+            elif op == GB_LE { ctx.out_str(c, "le") }
+            elif op == GB_GT { ctx.out_str(c, "gt") }
+            else             { ctx.out_str(c, "ge") }
+            ctx.out_str(c, ".")
+            ptx_ty(c, lt)
+            ctx.out_str(c, " %p")
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", ")
+            ptx_pfx(c, lt)
+            ctx.out_i64(c, l)
+            ctx.out_str(c, ", ")
+            ptx_pfx(c, lt)
+            ctx.out_i64(c, r)
+            ctx.out_str(c, ";\n")
+            return dst
+        }
+        if op == GB_LAND or op == GB_LOR {
+            if op == GB_LAND { ctx.out_str(c, "    and.pred %p") }
+            else             { ctx.out_str(c, "    or.pred %p") }
+            ctx.out_i64(c, dst)
+            ctx.out_str(c, ", %p")
+            ctx.out_i64(c, l)
+            ctx.out_str(c, ", %p")
+            ctx.out_i64(c, r)
+            ctx.out_str(c, ";\n")
+            return dst
+        }
+        ctx.out_str(c, "    ")
+        if op == GB_ADD    { ctx.out_str(c, "add.") }
+        elif op == GB_SUB  { ctx.out_str(c, "sub.") }
+        elif op == GB_MUL {
+            if gpu_is_float(ty) { ctx.out_str(c, "mul.") }
+            else                { ctx.out_str(c, "mul.lo.") }
+        } elif op == GB_DIV {
+            if gpu_is_float(ty) { ctx.out_str(c, "div.rn.") }
+            else                { ctx.out_str(c, "div.") }
+        } else { ctx.out_str(c, "rem.") }
+        ptx_ty(c, ty)
+        ctx.out_str(c, " ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, dst)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, l)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, r)
+        ctx.out_str(c, ";\n")
+        return dst
+    }
+    if k == GE_CAST {
+        i64 v = ptx_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 st = c.g_pool[GP_EBASE + c.g_pool[eb + 2] * 8 + 1]
+        i64 dst = ptx_alloc(c, ty)
+        ctx.out_str(c, "    cvt.")
+        if gpu_is_float(ty) { ctx.out_str(c, "rn.") }
+        ptx_ty(c, ty)
+        ctx.out_str(c, ".")
+        ptx_ty(c, st)
+        ctx.out_str(c, " ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, dst)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, st)
+        ctx.out_i64(c, v)
+        ctx.out_str(c, ";\n")
+        return dst
+    }
+    return 1
+}
+
+private ptx_emit_stmt(*ctx.Ctx c, i64 kid, i64 sid) {
+    i64 sb = GP_SBASE + sid * 8
+    i64 k  = c.g_pool[sb]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GST_BLOCK {
+        i64 ls = c.g_pool[sb + 6]
+        i64 lc = c.g_pool[sb + 7]
+        for i in 0..<lc {
+            ptx_emit_stmt(c, kid, c.g_pool[GP_SLBASE + ls + i])
+        }
+    } elif k == GST_VAR or k == GST_ASSIGN {
+        i64 lb = GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[sb + 1]) * 8
+        i64 lty = c.g_pool[lb + 2]
+        i64 r = ptx_emit_expr(c, kid, c.g_pool[sb + 2])
+        i64 lreg = c.g_pool[lb + 3]
+        ctx.out_str(c, "    mov.")
+        ptx_ty(c, lty)
+        ctx.out_str(c, " ")
+        ptx_pfx(c, lty)
+        ctx.out_i64(c, lreg)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, lty)
+        ctx.out_i64(c, r)
+        ctx.out_str(c, ";\n")
+    } elif k == GST_BUF_STORE {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[sb + 1]) * 8
+        i64 pty = c.g_pool[pb + 2]
+        i64 idx = ptx_emit_expr(c, kid, c.g_pool[sb + 2])
+        i64 val = ptx_emit_expr(c, kid, c.g_pool[sb + 3])
+        i64 it = c.g_pool[GP_EBASE + c.g_pool[sb + 2] * 8 + 1]
+        i64 idx64 = ptx_alloc(c, GS_U64)
+        if gpu_bytes(it) == 4 {
+            ctx.out_str(c, "    cvt.u64.")
+            ptx_ty(c, it)
+            ctx.out_str(c, " %rd")
+            ctx.out_i64(c, idx64)
+            ctx.out_str(c, ", %r")
+            ctx.out_i64(c, idx)
+            ctx.out_str(c, ";\n")
+        } else {
+            ctx.out_str(c, "    mov.u64 %rd")
+            ctx.out_i64(c, idx64)
+            ctx.out_str(c, ", %rd")
+            ctx.out_i64(c, idx)
+            ctx.out_str(c, ";\n")
+        }
+        i64 off = ptx_alloc(c, GS_U64)
+        ctx.out_str(c, "    mul.lo.u64 %rd")
+        ctx.out_i64(c, off)
+        ctx.out_str(c, ", %rd")
+        ctx.out_i64(c, idx64)
+        ctx.out_str(c, ", ")
+        ctx.out_i64(c, gpu_bytes(pty))
+        ctx.out_str(c, ";\n")
+        i64 addr = ptx_alloc(c, GS_U64)
+        ctx.out_str(c, "    add.u64 %rd")
+        ctx.out_i64(c, addr)
+        ctx.out_str(c, ", %rd")
+        ctx.out_i64(c, c.g_pool[pb + 5])
+        ctx.out_str(c, ", %rd")
+        ctx.out_i64(c, off)
+        ctx.out_str(c, ";\n")
+        ctx.out_str(c, "    st.global.")
+        ptx_ty(c, pty)
+        ctx.out_str(c, " [%rd")
+        ctx.out_i64(c, addr)
+        ctx.out_str(c, "], ")
+        ptx_pfx(c, pty)
+        ctx.out_i64(c, val)
+        ctx.out_str(c, ";\n")
+    } elif k == GST_IF {
+        i64 cc = ptx_emit_expr(c, kid, c.g_pool[sb + 2])
+        i64 le = c.g_pool[GP_SCR + 5] + 1
+        i64 ld = le + 1
+        c.g_pool[GP_SCR + 5] = ld
+        ctx.out_str(c, "    @!%p")
+        ctx.out_i64(c, cc)
+        ctx.out_str(c, " bra L")
+        ctx.out_i64(c, le)
+        ctx.out_str(c, ";\n")
+        ptx_emit_stmt(c, kid, c.g_pool[sb + 4])
+        if c.g_pool[sb + 5] != 0 {
+            ctx.out_str(c, "    bra L")
+            ctx.out_i64(c, ld)
+            ctx.out_str(c, ";\nL")
+            ctx.out_i64(c, le)
+            ctx.out_str(c, ":\n")
+            ptx_emit_stmt(c, kid, c.g_pool[sb + 5])
+            ctx.out_str(c, "L")
+            ctx.out_i64(c, ld)
+            ctx.out_str(c, ":\n")
+        } else {
+            ctx.out_str(c, "L")
+            ctx.out_i64(c, le)
+            ctx.out_str(c, ":\n")
+        }
+    } elif k == GST_WHILE {
+        i64 lh = c.g_pool[GP_SCR + 5] + 1
+        i64 le = lh + 1
+        c.g_pool[GP_SCR + 5] = le
+        ctx.out_str(c, "L")
+        ctx.out_i64(c, lh)
+        ctx.out_str(c, ":\n")
+        i64 cc = ptx_emit_expr(c, kid, c.g_pool[sb + 2])
+        ctx.out_str(c, "    @!%p")
+        ctx.out_i64(c, cc)
+        ctx.out_str(c, " bra L")
+        ctx.out_i64(c, le)
+        ctx.out_str(c, ";\n")
+        ptx_emit_stmt(c, kid, c.g_pool[sb + 4])
+        ctx.out_str(c, "    bra L")
+        ctx.out_i64(c, lh)
+        ctx.out_str(c, ";\nL")
+        ctx.out_i64(c, le)
+        ctx.out_str(c, ":\n")
+    } elif k == GST_BARRIER {
+        ctx.out_str(c, "    bar.sync 0;\n")
+    } elif k == GST_RETURN {
+        ctx.out_str(c, "    ret;\n")
+    }
+}
+
+private emit_ptx(*ctx.Ctx c) {
+    ctx.out_str(c, ".version 8.0\n.target sm_70\n.address_size 64\n\n")
+    i64 kcnt = c.g_pool[0]
+    for kid in 0..<kcnt {
+        i64 kb = GP_KBASE + kid * 12
+        for z in 0..<6 { c.g_pool[GP_SCR + z] = 0 }
+        i64 ps = c.g_pool[kb + 2]
+        i64 pc = c.g_pool[kb + 3]
+        i64 ls = c.g_pool[kb + 4]
+        i64 lc = c.g_pool[kb + 5]
+        ctx.out_str(c, ".visible .entry ")
+        ctx.out_span(c, c.g_pool[kb], c.g_pool[kb + 1])
+        ctx.out_str(c, "(\n")
+        for p in 0..<pc {
+            i64 pb = GP_PBASE + (ps + p) * 8
+            ctx.out_str(c, "    .param .")
+            if c.g_pool[pb + 3] != 0 { ctx.out_str(c, "u64") }
+            else                     { ptx_ty(c, c.g_pool[pb + 2]) }
+            ctx.out_str(c, " _p_")
+            ctx.out_span(c, c.g_pool[pb], c.g_pool[pb + 1])
+            if p + 1 < pc { ctx.out_str(c, ",") }
+            ctx.out_str(c, "\n")
+        }
+        ctx.out_str(c, ")\n{\n")
+        // Pre-allocate param & local registers, emit body into g_sec first to know max reg counts
+        for p in 0..<pc {
+            i64 pb = GP_PBASE + (ps + p) * 8
+            i64 pt = c.g_pool[pb + 2]
+            if c.g_pool[pb + 3] != 0 { pt = GS_U64 }
+            c.g_pool[pb + 5] = ptx_alloc(c, pt)
+        }
+        for l in 0..<lc {
+            i64 lb = GP_LBASE + (ls + l) * 8
+            c.g_pool[lb + 3] = ptx_alloc(c, c.g_pool[lb + 2])
+        }
+        i64 body_mark = c.g_out_len
+        for p in 0..<pc {
+            i64 pb = GP_PBASE + (ps + p) * 8
+            i64 pt = c.g_pool[pb + 2]
+            if c.g_pool[pb + 3] != 0 { pt = GS_U64 }
+            ctx.out_str(c, "    ld.param.")
+            ptx_ty(c, pt)
+            ctx.out_str(c, " ")
+            ptx_pfx(c, pt)
+            ctx.out_i64(c, c.g_pool[pb + 5])
+            ctx.out_str(c, ", [_p_")
+            ctx.out_span(c, c.g_pool[pb], c.g_pool[pb + 1])
+            ctx.out_str(c, "];\n")
+        }
+        ptx_emit_stmt(c, kid, c.g_pool[kb + 6])
+        ctx.out_str(c, "    ret;\n}\n\n")
+        i64 body_len = c.g_out_len - body_mark
+        for i in 0..<body_len { c.g_sec[i] = c.g_out[body_mark + i] }
+        c.g_out_len = body_mark
+        if c.g_pool[GP_SCR] > 0 {
+            ctx.out_str(c, "    .reg .b32 %r<")
+            ctx.out_i64(c, c.g_pool[GP_SCR] + 1)
+            ctx.out_str(c, ">;\n")
+        }
+        if c.g_pool[GP_SCR + 1] > 0 {
+            ctx.out_str(c, "    .reg .b64 %rd<")
+            ctx.out_i64(c, c.g_pool[GP_SCR + 1] + 1)
+            ctx.out_str(c, ">;\n")
+        }
+        if c.g_pool[GP_SCR + 2] > 0 {
+            ctx.out_str(c, "    .reg .f32 %f<")
+            ctx.out_i64(c, c.g_pool[GP_SCR + 2] + 1)
+            ctx.out_str(c, ">;\n")
+        }
+        if c.g_pool[GP_SCR + 3] > 0 {
+            ctx.out_str(c, "    .reg .f64 %fd<")
+            ctx.out_i64(c, c.g_pool[GP_SCR + 3] + 1)
+            ctx.out_str(c, ">;\n")
+        }
+        if c.g_pool[GP_SCR + 4] > 0 {
+            ctx.out_str(c, "    .reg .pred %p<")
+            ctx.out_i64(c, c.g_pool[GP_SCR + 4] + 1)
+            ctx.out_str(c, ">;\n")
+        }
+        for i in 0..<body_len {
+            c.g_out[c.g_out_len] = c.g_sec[i]
+            c.g_out_len += 1
+        }
+    }
+}
+
+// ===== Backend 4: Vulkan SPIR-V 1.3 Binary (.spv) =====
+// Emits 5 SPIR-V sections into g_sec[sec * 32768 + len], then concatenates with SPIR-V header
+
+private spv_w(*ctx.Ctx c, i64 sec, i64 word) {
+    i64 slen = c.g_pool[GP_SCR + 10 + sec]
+    i64 off  = sec * 32768 + slen
+    c.g_sec[off]     = u8(word & 255)
+    c.g_sec[off + 1] = u8((word >> 8) & 255)
+    c.g_sec[off + 2] = u8((word >> 16) & 255)
+    c.g_sec[off + 3] = u8((word >> 24) & 255)
+    c.g_pool[GP_SCR + 10 + sec] = slen + 4
+}
+
+private spv_op(*ctx.Ctx c, i64 sec, i64 op, i64 words) {
+    spv_w(c, sec, (words << 16) | op)
+}
+
+private i64 spv_id(*ctx.Ctx c) {
+    i64 id = c.g_pool[GP_SCR]
+    c.g_pool[GP_SCR] = id + 1
+    return id
+}
+
+private spv_str(*ctx.Ctx c, i64 sec, i64 off, i64 len) {
+    i64 words = (len + 4) / 4
+    for w in 0..<words {
+        i64 word = 0
+        for b in 0..<4 {
+            i64 idx = w * 4 + b
+            i64 ch = 0
+            if idx < len { ch = i64(c.src[off + idx]) }
+            word = word | (ch << (b * 8))
+        }
+        spv_w(c, sec, word)
+    }
+}
+
+private i64 spv_ty(*ctx.Ctx c, i64 sc) { return c.g_pool[GP_SCR + 20 + sc] }
+private i64 spv_pfn(*ctx.Ctx c, i64 sc) { return c.g_pool[GP_SCR + 30 + sc] }
+private i64 spv_pssbo(*ctx.Ctx c, i64 sc) { return c.g_pool[GP_SCR + 40 + sc] }
+private i64 spv_puni(*ctx.Ctx c, i64 sc) { return c.g_pool[GP_SCR + 50 + sc] }
+
+private i64 spv_c_u32(*ctx.Ctx c, i64 v) {
+    i64 id = spv_id(c)
+    spv_op(c, 3, 43, 4)
+    spv_w(c, 3, spv_ty(c, GS_U32))
+    spv_w(c, 3, id)
+    spv_w(c, 3, v)
+    return id
+}
+
+private i64 spv_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
+    i64 eb = GP_EBASE + eid * 8
+    i64 k  = c.g_pool[eb]
+    i64 ty = c.g_pool[eb + 1]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GE_INT {
+        i64 id = spv_id(c)
+        if gpu_bytes(ty) == 8 {
+            spv_op(c, 3, 43, 5)
+            spv_w(c, 3, spv_ty(c, ty))
+            spv_w(c, 3, id)
+            spv_w(c, 3, c.g_pool[eb + 5] & 0xFFFFFFFF)
+            spv_w(c, 3, (c.g_pool[eb + 5] >> 32) & 0xFFFFFFFF)
+        } else {
+            spv_op(c, 3, 43, 4)
+            spv_w(c, 3, spv_ty(c, ty))
+            spv_w(c, 3, id)
+            spv_w(c, 3, c.g_pool[eb + 5] & 0xFFFFFFFF)
+        }
+        return id
+    }
+    if k == GE_FLOAT {
+        i64 id = spv_id(c)
+        if ty == GS_F64 {
+            spv_op(c, 3, 43, 5)
+            spv_w(c, 3, spv_ty(c, GS_F64))
+            spv_w(c, 3, id)
+            spv_w(c, 3, c.g_pool[eb + 5] & 0xFFFFFFFF)
+            spv_w(c, 3, (c.g_pool[eb + 5] >> 32) & 0xFFFFFFFF)
+        } else {
+            spv_op(c, 3, 43, 4)
+            spv_w(c, 3, spv_ty(c, GS_F32))
+            spv_w(c, 3, id)
+            spv_w(c, 3, ctx.f64_to_f32_bits(c.g_pool[eb + 5]))
+        }
+        return id
+    }
+    if k == GE_BOOL {
+        i64 id = spv_id(c)
+        if c.g_pool[eb + 5] != 0 { spv_op(c, 3, 41, 3) }
+        else                     { spv_op(c, 3, 42, 3) }
+        spv_w(c, 3, spv_ty(c, GS_BOOL))
+        spv_w(c, 3, id)
+        return id
+    }
+    if k == GE_VAR {
+        i64 var_id = c.g_pool[GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[eb + 2]) * 8 + 3]
+        i64 res = spv_id(c)
+        spv_op(c, 4, 61, 4)
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, var_id)
+        return res
+    }
+    if k == GE_PARAM {
+        i64 pvar = c.g_pool[GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8 + 5]
+        i64 ptr = spv_id(c)
+        spv_op(c, 4, 65, 5)
+        spv_w(c, 4, spv_puni(c, ty))
+        spv_w(c, 4, ptr)
+        spv_w(c, 4, pvar)
+        spv_w(c, 4, c.g_pool[GP_SCR + 65]) // c_u32_0
+        i64 res = spv_id(c)
+        spv_op(c, 4, 61, 4)
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, ptr)
+        return res
+    }
+    if k == GE_BUF_LOAD {
+        i64 idx = spv_emit_expr(c, kid, c.g_pool[eb + 3])
+        i64 pvar = c.g_pool[GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[eb + 2]) * 8 + 5]
+        i64 ptr = spv_id(c)
+        spv_op(c, 4, 65, 6)
+        spv_w(c, 4, spv_pssbo(c, ty))
+        spv_w(c, 4, ptr)
+        spv_w(c, 4, pvar)
+        spv_w(c, 4, c.g_pool[GP_SCR + 65])
+        spv_w(c, 4, idx)
+        i64 res = spv_id(c)
+        spv_op(c, 4, 61, 4)
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, ptr)
+        return res
+    }
+    if k == GE_BUILTIN {
+        i64 bi = c.g_pool[eb + 4]
+        if bi == GBI_GSIZE_X { return spv_c_u32(c, 64) }
+        i64 bvar = c.g_pool[GP_SCR + 62] // var_gid
+        i64 comp = c.g_pool[GP_SCR + 65] // 0
+        if bi == GBI_GID_Y     { comp = c.g_pool[GP_SCR + 66] }
+        elif bi == GBI_GID_Z   { comp = c.g_pool[GP_SCR + 67] }
+        elif bi == GBI_LID_X   { bvar = c.g_pool[GP_SCR + 63] }
+        elif bi == GBI_GROUP_X { bvar = c.g_pool[GP_SCR + 64] }
+        i64 ptr = spv_id(c)
+        spv_op(c, 4, 65, 5)
+        spv_w(c, 4, c.g_pool[GP_SCR + 61]) // ty_ptr_in_u32
+        spv_w(c, 4, ptr)
+        spv_w(c, 4, bvar)
+        spv_w(c, 4, comp)
+        i64 res = spv_id(c)
+        spv_op(c, 4, 61, 4)
+        spv_w(c, 4, spv_ty(c, GS_U32))
+        spv_w(c, 4, res)
+        spv_w(c, 4, ptr)
+        return res
+    }
+    if k == GE_UNARY {
+        i64 v = spv_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 res = spv_id(c)
+        i64 op = 126 // SNegate
+        if c.g_pool[eb + 4] == 1 { op = 168 }
+        elif c.g_pool[eb + 4] == 2 { op = 200 }
+        elif gpu_is_float(ty) { op = 127 }
+        spv_op(c, 4, op, 4)
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, v)
+        return res
+    }
+    if k == GE_BINARY {
+        i64 l = spv_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 r = spv_emit_expr(c, kid, c.g_pool[eb + 3])
+        i64 lt = c.g_pool[GP_EBASE + c.g_pool[eb + 2] * 8 + 1]
+        i64 bop = c.g_pool[eb + 4]
+        bool flt = gpu_is_float(lt)
+        bool sgn = gpu_is_signed(lt)
+        i64 sop = 128
+        if bop == GB_ADD    { if flt { sop = 129 } else { sop = 128 } }
+        elif bop == GB_SUB  { if flt { sop = 131 } else { sop = 130 } }
+        elif bop == GB_MUL  { if flt { sop = 133 } else { sop = 132 } }
+        elif bop == GB_DIV  { if flt { sop = 136 } elif sgn { sop = 135 } else { sop = 134 } }
+        elif bop == GB_MOD  { if sgn { sop = 138 } else { sop = 137 } }
+        elif bop == GB_AND  { sop = 199 }
+        elif bop == GB_OR   { sop = 197 }
+        elif bop == GB_XOR  { sop = 198 }
+        elif bop == GB_SHL  { sop = 196 }
+        elif bop == GB_SHR  { if sgn { sop = 195 } else { sop = 194 } }
+        elif bop == GB_EQ   { if flt { sop = 180 } else { sop = 170 } }
+        elif bop == GB_NE   { if flt { sop = 182 } else { sop = 171 } }
+        elif bop == GB_LT   { if flt { sop = 184 } elif sgn { sop = 177 } else { sop = 176 } }
+        elif bop == GB_LE   { if flt { sop = 188 } elif sgn { sop = 179 } else { sop = 178 } }
+        elif bop == GB_GT   { if flt { sop = 186 } elif sgn { sop = 173 } else { sop = 172 } }
+        elif bop == GB_GE   { if flt { sop = 190 } elif sgn { sop = 175 } else { sop = 174 } }
+        elif bop == GB_LAND { sop = 167 }
+        elif bop == GB_LOR  { sop = 166 }
+        i64 res = spv_id(c)
+        spv_op(c, 4, sop, 5)
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, l)
+        spv_w(c, 4, r)
+        return res
+    }
+    if k == GE_CAST {
+        i64 v = spv_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 st = c.g_pool[GP_EBASE + c.g_pool[eb + 2] * 8 + 1]
+        if st == ty { return v }
+        i64 sop = 124
+        if gpu_is_float(ty) and gpu_is_float(st)   { sop = 115 }
+        elif gpu_is_float(ty) and gpu_is_signed(st) { sop = 111 }
+        elif gpu_is_float(ty)                       { sop = 112 }
+        elif gpu_is_float(st) and gpu_is_signed(ty) { sop = 110 }
+        elif gpu_is_float(st)                       { sop = 109 }
+        elif gpu_is_signed(ty)                      { sop = 114 }
+        else                                        { sop = 113 }
+        i64 res = spv_id(c)
+        spv_op(c, 4, sop, 4)
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, v)
+        return res
+    }
+    return 1
+}
+
+private spv_emit_stmt(*ctx.Ctx c, i64 kid, i64 sid) {
+    i64 sb = GP_SBASE + sid * 8
+    i64 k  = c.g_pool[sb]
+    i64 kb = GP_KBASE + kid * 12
+    if k == GST_BLOCK {
+        i64 ls = c.g_pool[sb + 6]
+        i64 lc = c.g_pool[sb + 7]
+        for i in 0..<lc {
+            spv_emit_stmt(c, kid, c.g_pool[GP_SLBASE + ls + i])
+        }
+    } elif k == GST_VAR or k == GST_ASSIGN {
+        i64 v = spv_emit_expr(c, kid, c.g_pool[sb + 2])
+        i64 lvar = c.g_pool[GP_LBASE + (c.g_pool[kb + 4] + c.g_pool[sb + 1]) * 8 + 3]
+        spv_op(c, 4, 62, 3)
+        spv_w(c, 4, lvar)
+        spv_w(c, 4, v)
+    } elif k == GST_BUF_STORE {
+        i64 pb = GP_PBASE + (c.g_pool[kb + 2] + c.g_pool[sb + 1]) * 8
+        i64 idx = spv_emit_expr(c, kid, c.g_pool[sb + 2])
+        i64 val = spv_emit_expr(c, kid, c.g_pool[sb + 3])
+        i64 ptr = spv_id(c)
+        spv_op(c, 4, 65, 6)
+        spv_w(c, 4, spv_pssbo(c, c.g_pool[pb + 2]))
+        spv_w(c, 4, ptr)
+        spv_w(c, 4, c.g_pool[pb + 5])
+        spv_w(c, 4, c.g_pool[GP_SCR + 65])
+        spv_w(c, 4, idx)
+        spv_op(c, 4, 62, 3)
+        spv_w(c, 4, ptr)
+        spv_w(c, 4, val)
+    } elif k == GST_IF {
+        i64 cc = spv_emit_expr(c, kid, c.g_pool[sb + 2])
+        i64 lt = spv_id(c)
+        i64 lm = spv_id(c)
+        i64 le = lm
+        if c.g_pool[sb + 5] != 0 { le = spv_id(c) }
+        spv_op(c, 4, 247, 3) // OpSelectionMerge
+        spv_w(c, 4, lm)
+        spv_w(c, 4, 0)
+        spv_op(c, 4, 250, 4) // OpBranchConditional
+        spv_w(c, 4, cc)
+        spv_w(c, 4, lt)
+        spv_w(c, 4, le)
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, lt)
+        spv_emit_stmt(c, kid, c.g_pool[sb + 4])
+        spv_op(c, 4, 249, 2)
+        spv_w(c, 4, lm)
+        if c.g_pool[sb + 5] != 0 {
+            spv_op(c, 4, 248, 2)
+            spv_w(c, 4, le)
+            spv_emit_stmt(c, kid, c.g_pool[sb + 5])
+            spv_op(c, 4, 249, 2)
+            spv_w(c, 4, lm)
+        }
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, lm)
+    } elif k == GST_WHILE {
+        i64 lh = spv_id(c)
+        i64 lb = spv_id(c)
+        i64 lc = spv_id(c)
+        i64 lm = spv_id(c)
+        spv_op(c, 4, 249, 2)
+        spv_w(c, 4, lh)
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, lh)
+        spv_op(c, 4, 246, 4) // OpLoopMerge
+        spv_w(c, 4, lm)
+        spv_w(c, 4, lc)
+        spv_w(c, 4, 0)
+        i64 cc = spv_emit_expr(c, kid, c.g_pool[sb + 2])
+        spv_op(c, 4, 250, 4)
+        spv_w(c, 4, cc)
+        spv_w(c, 4, lb)
+        spv_w(c, 4, lm)
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, lb)
+        spv_emit_stmt(c, kid, c.g_pool[sb + 4])
+        spv_op(c, 4, 249, 2)
+        spv_w(c, 4, lc)
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, lc)
+        spv_op(c, 4, 249, 2)
+        spv_w(c, 4, lh)
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, lm)
+    } elif k == GST_BARRIER {
+        spv_op(c, 4, 224, 4)
+        spv_w(c, 4, c.g_pool[GP_SCR + 68]) // scope workgroup = 2
+        spv_w(c, 4, c.g_pool[GP_SCR + 68])
+        spv_w(c, 4, c.g_pool[GP_SCR + 69]) // semantics = 0x108
+    } elif k == GST_RETURN {
+        spv_op(c, 4, 253, 1)
+    }
+}
+
+private emit_spirv(*ctx.Ctx c) {
+    c.g_pool[GP_SCR] = 1
+    for s in 0..<5 { c.g_pool[GP_SCR + 10 + s] = 0 }
+    for sc in 0..<8 {
+        c.g_pool[GP_SCR + 20 + sc] = 0
+        c.g_pool[GP_SCR + 30 + sc] = 0
+        c.g_pool[GP_SCR + 40 + sc] = 0
+        c.g_pool[GP_SCR + 50 + sc] = 0
+    }
+
+    // Detect optional 64-bit scalar capabilities (Int64 / Float64)
+    bool need_i64 = false
+    bool need_f64 = false
+    for p in 0..<c.g_pool[1] {
+        i64 sc = c.g_pool[GP_PBASE + p * 8 + 2]
+        if sc == GS_U64 or sc == GS_I64 { need_i64 = true }
+        if sc == GS_F64 { need_f64 = true }
+    }
+    for l in 0..<c.g_pool[2] {
+        i64 sc = c.g_pool[GP_LBASE + l * 8 + 2]
+        if sc == GS_U64 or sc == GS_I64 { need_i64 = true }
+        if sc == GS_F64 { need_f64 = true }
+    }
+    for e in 1..<c.g_pool[3] {
+        i64 sc = c.g_pool[GP_EBASE + e * 8 + 1]
+        if sc == GS_U64 or sc == GS_I64 { need_i64 = true }
+        if sc == GS_F64 { need_f64 = true }
+    }
+
+    i64 ty_void = spv_id(c)
+    spv_op(c, 3, 19, 2)
+    spv_w(c, 3, ty_void)
+    i64 ty_fn = spv_id(c)
+    spv_op(c, 3, 33, 3)
+    spv_w(c, 3, ty_fn)
+    spv_w(c, 3, ty_void)
+
+    // Scalar types + Function/StorageBuffer/Uniform pointer types
+    i64 t_bool = spv_id(c)
+    spv_op(c, 3, 20, 2)
+    spv_w(c, 3, t_bool)
+    c.g_pool[GP_SCR + 20 + GS_BOOL] = t_bool
+
+    i64 t_u32 = spv_id(c)
+    spv_op(c, 3, 21, 4)
+    spv_w(c, 3, t_u32)
+    spv_w(c, 3, 32)
+    spv_w(c, 3, 0)
+    c.g_pool[GP_SCR + 20 + GS_U32] = t_u32
+
+    i64 t_i32 = spv_id(c)
+    spv_op(c, 3, 21, 4)
+    spv_w(c, 3, t_i32)
+    spv_w(c, 3, 32)
+    spv_w(c, 3, 1)
+    c.g_pool[GP_SCR + 20 + GS_I32] = t_i32
+
+    if need_i64 {
+        i64 t_u64 = spv_id(c)
+        spv_op(c, 3, 21, 4)
+        spv_w(c, 3, t_u64)
+        spv_w(c, 3, 64)
+        spv_w(c, 3, 0)
+        c.g_pool[GP_SCR + 20 + GS_U64] = t_u64
+
+        i64 t_i64 = spv_id(c)
+        spv_op(c, 3, 21, 4)
+        spv_w(c, 3, t_i64)
+        spv_w(c, 3, 64)
+        spv_w(c, 3, 1)
+        c.g_pool[GP_SCR + 20 + GS_I64] = t_i64
+    }
+
+    i64 t_f32 = spv_id(c)
+    spv_op(c, 3, 22, 3)
+    spv_w(c, 3, t_f32)
+    spv_w(c, 3, 32)
+    c.g_pool[GP_SCR + 20 + GS_F32] = t_f32
+
+    if need_f64 {
+        i64 t_f64 = spv_id(c)
+        spv_op(c, 3, 22, 3)
+        spv_w(c, 3, t_f64)
+        spv_w(c, 3, 64)
+        c.g_pool[GP_SCR + 20 + GS_F64] = t_f64
+    }
+
+    for sc in 1..<8 {
+        i64 st = spv_ty(c, sc)
+        if st != 0 {
+            i64 pf = spv_id(c)
+            spv_op(c, 3, 32, 4)
+            spv_w(c, 3, pf)
+            spv_w(c, 3, 7)
+            spv_w(c, 3, st)
+            c.g_pool[GP_SCR + 30 + sc] = pf
+            i64 ps = spv_id(c)
+            spv_op(c, 3, 32, 4)
+            spv_w(c, 3, ps)
+            spv_w(c, 3, 12)
+            spv_w(c, 3, st)
+            c.g_pool[GP_SCR + 40 + sc] = ps
+            i64 pu = spv_id(c)
+            spv_op(c, 3, 32, 4)
+            spv_w(c, 3, pu)
+            spv_w(c, 3, 2)
+            spv_w(c, 3, st)
+            c.g_pool[GP_SCR + 50 + sc] = pu
+        }
+    }
+
+    // vec3<u32> + built-in Input variables (GlobalInvocationId=28, LocalInvocationId=27, WorkgroupId=26)
+    i64 ty_v3 = spv_id(c)
+    spv_op(c, 3, 23, 4)
+    spv_w(c, 3, ty_v3)
+    spv_w(c, 3, t_u32)
+    spv_w(c, 3, 3)
+    i64 ty_piv3 = spv_id(c)
+    spv_op(c, 3, 32, 4)
+    spv_w(c, 3, ty_piv3)
+    spv_w(c, 3, 1)
+    spv_w(c, 3, ty_v3)
+    i64 ty_piu32 = spv_id(c)
+    spv_op(c, 3, 32, 4)
+    spv_w(c, 3, ty_piu32)
+    spv_w(c, 3, 1)
+    spv_w(c, 3, t_u32)
+    c.g_pool[GP_SCR + 61] = ty_piu32
+
+    i64 v_gid = spv_id(c)
+    spv_op(c, 3, 59, 4)
+    spv_w(c, 3, ty_piv3)
+    spv_w(c, 3, v_gid)
+    spv_w(c, 3, 1)
+    spv_op(c, 2, 71, 4)
+    spv_w(c, 2, v_gid)
+    spv_w(c, 2, 11)
+    spv_w(c, 2, 28)
+
+    i64 v_lid = spv_id(c)
+    spv_op(c, 3, 59, 4)
+    spv_w(c, 3, ty_piv3)
+    spv_w(c, 3, v_lid)
+    spv_w(c, 3, 1)
+    spv_op(c, 2, 71, 4)
+    spv_w(c, 2, v_lid)
+    spv_w(c, 2, 11)
+    spv_w(c, 2, 27)
+
+    i64 v_wgid = spv_id(c)
+    spv_op(c, 3, 59, 4)
+    spv_w(c, 3, ty_piv3)
+    spv_w(c, 3, v_wgid)
+    spv_w(c, 3, 1)
+    spv_op(c, 2, 71, 4)
+    spv_w(c, 2, v_wgid)
+    spv_w(c, 2, 11)
+    spv_w(c, 2, 26)
+
+    c.g_pool[GP_SCR + 62] = v_gid
+    c.g_pool[GP_SCR + 63] = v_lid
+    c.g_pool[GP_SCR + 64] = v_wgid
+    c.g_pool[GP_SCR + 65] = spv_c_u32(c, 0)
+    c.g_pool[GP_SCR + 66] = spv_c_u32(c, 1)
+    c.g_pool[GP_SCR + 67] = spv_c_u32(c, 2)
+    c.g_pool[GP_SCR + 68] = c.g_pool[GP_SCR + 67]
+    c.g_pool[GP_SCR + 69] = spv_c_u32(c, 264) // 0x108 AcquireRelease|WorkgroupMemory
+
+    i64 kcnt = c.g_pool[0]
+    for kid in 0..<kcnt {
+        i64 kb = GP_KBASE + kid * 12
+        i64 ps = c.g_pool[kb + 2]
+        i64 pc = c.g_pool[kb + 3]
+        i64 ls = c.g_pool[kb + 4]
+        i64 lc = c.g_pool[kb + 5]
+        i64 fid = spv_id(c)
+
+        for p in 0..<pc {
+            i64 pb = GP_PBASE + (ps + p) * 8
+            i64 sc = c.g_pool[pb + 2]
+            i64 et = spv_ty(c, sc)
+            i64 blk = spv_id(c)
+            i64 pblk = spv_id(c)
+            i64 pvar = spv_id(c)
+            if c.g_pool[pb + 3] != 0 {
+                i64 rt = spv_id(c)
+                spv_op(c, 3, 29, 3)
+                spv_w(c, 3, rt)
+                spv_w(c, 3, et)
+                spv_op(c, 2, 71, 4)
+                spv_w(c, 2, rt)
+                spv_w(c, 2, 6)
+                spv_w(c, 2, gpu_bytes(sc))
+                spv_op(c, 3, 30, 3)
+                spv_w(c, 3, blk)
+                spv_w(c, 3, rt)
+                spv_op(c, 2, 71, 3)
+                spv_w(c, 2, blk)
+                spv_w(c, 2, 2)
+                spv_op(c, 2, 72, 5)
+                spv_w(c, 2, blk)
+                spv_w(c, 2, 0)
+                spv_w(c, 2, 35)
+                spv_w(c, 2, 0)
+                spv_op(c, 3, 32, 4)
+                spv_w(c, 3, pblk)
+                spv_w(c, 3, 12)
+                spv_w(c, 3, blk)
+                spv_op(c, 3, 59, 4)
+                spv_w(c, 3, pblk)
+                spv_w(c, 3, pvar)
+                spv_w(c, 3, 12)
+            } else {
+                spv_op(c, 3, 30, 3)
+                spv_w(c, 3, blk)
+                spv_w(c, 3, et)
+                spv_op(c, 2, 71, 3)
+                spv_w(c, 2, blk)
+                spv_w(c, 2, 2)
+                spv_op(c, 2, 72, 5)
+                spv_w(c, 2, blk)
+                spv_w(c, 2, 0)
+                spv_w(c, 2, 35)
+                spv_w(c, 2, 0)
+                spv_op(c, 3, 32, 4)
+                spv_w(c, 3, pblk)
+                spv_w(c, 3, 2)
+                spv_w(c, 3, blk)
+                spv_op(c, 3, 59, 4)
+                spv_w(c, 3, pblk)
+                spv_w(c, 3, pvar)
+                spv_w(c, 3, 2)
+            }
+            spv_op(c, 2, 71, 4)
+            spv_w(c, 2, pvar)
+            spv_w(c, 2, 34)
+            spv_w(c, 2, kid)
+            spv_op(c, 2, 71, 4)
+            spv_w(c, 2, pvar)
+            spv_w(c, 2, 33)
+            spv_w(c, 2, c.g_pool[pb + 4])
+            c.g_pool[pb + 5] = pvar
+        }
+
+        // OpEntryPoint GLCompute %fid "name" %v_gid %v_lid %v_wgid ...params
+        i64 nw = (c.g_pool[kb + 1] + 4) / 4
+        spv_op(c, 0, 15, 3 + nw + 3 + pc)
+        spv_w(c, 0, 5)
+        spv_w(c, 0, fid)
+        spv_str(c, 0, c.g_pool[kb], c.g_pool[kb + 1])
+        spv_w(c, 0, v_gid)
+        spv_w(c, 0, v_lid)
+        spv_w(c, 0, v_wgid)
+        for p in 0..<pc {
+            spv_w(c, 0, c.g_pool[GP_PBASE + (ps + p) * 8 + 5])
+        }
+
+        // OpExecutionMode %fid LocalSize 64 1 1
+        spv_op(c, 1, 16, 6)
+        spv_w(c, 1, fid)
+        spv_w(c, 1, 17)
+        spv_w(c, 1, 64)
+        spv_w(c, 1, 1)
+        spv_w(c, 1, 1)
+
+        // Function body
+        spv_op(c, 4, 54, 5)
+        spv_w(c, 4, ty_void)
+        spv_w(c, 4, fid)
+        spv_w(c, 4, 0)
+        spv_w(c, 4, ty_fn)
+        i64 entry_l = spv_id(c)
+        spv_op(c, 4, 248, 2)
+        spv_w(c, 4, entry_l)
+
+        for l in 0..<lc {
+            i64 lb = GP_LBASE + (ls + l) * 8
+            i64 lvar = spv_id(c)
+            spv_op(c, 4, 59, 4)
+            spv_w(c, 4, spv_pfn(c, c.g_pool[lb + 2]))
+            spv_w(c, 4, lvar)
+            spv_w(c, 4, 7)
+            c.g_pool[lb + 3] = lvar
+        }
+
+        spv_emit_stmt(c, kid, c.g_pool[kb + 6])
+        spv_op(c, 4, 253, 1)
+        spv_op(c, 4, 56, 1)
+    }
+
+    // Final SPIR-V 1.3 binary header + Capability + MemoryModel + all 5 sections
+    ctx.out_u32(c, 0x07230203)
+    ctx.out_u32(c, 0x00010300)
+    ctx.out_u32(c, 0)
+    ctx.out_u32(c, c.g_pool[GP_SCR])
+    ctx.out_u32(c, 0)
+    ctx.out_u32(c, (2 << 16) | 17)
+    ctx.out_u32(c, 1) // Shader
+    if need_i64 {
+        ctx.out_u32(c, (2 << 16) | 17)
+        ctx.out_u32(c, 11) // Int64
+    }
+    if need_f64 {
+        ctx.out_u32(c, (2 << 16) | 17)
+        ctx.out_u32(c, 10) // Float64
+    }
+    ctx.out_u32(c, (3 << 16) | 14)
+    ctx.out_u32(c, 0)
+    ctx.out_u32(c, 1)
+
+    for s in 0..<5 {
+        i64 slen = c.g_pool[GP_SCR + 10 + s]
+        i64 base = s * 32768
+        for i in 0..<slen {
+            c.g_out[c.g_out_len] = c.g_sec[base + i]
+            c.g_out_len += 1
+        }
+    }
+}
+
+compile_gpu(*ctx.Ctx c, ascii backend, ascii out_path) {
+    gpu_parse_all_kernels(c)
+    if c.g_pool[0] == 0 { ctx.fail("no 'gpu' kernel functions found") }
+    c.g_out_len = 0
+    if backend == "spirv"     { emit_spirv(c) }
+    elif backend == "msl"     { emit_msl(c) }
+    elif backend == "ptx"     { emit_ptx(c) }
+    elif backend == "wgsl"    { emit_wgsl(c) }
+    else { ctx.fail("unknown GPU backend (expected: spirv, msl, ptx, wgsl)") }
+    bool ok = fs.write_file(out_path, ascii(c.g_out[0..<c.g_out_len]))
+    if !ok { ctx.fail("failed to write GPU output file") }
+}

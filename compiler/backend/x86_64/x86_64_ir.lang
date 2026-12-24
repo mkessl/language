@@ -1,0 +1,1659 @@
+// x86-64 SSA IR codegen (uses x86_64_ra linear-scan allocator).
+
+import frontend/ctx
+import frontend/types
+import ir/ir
+import backend/x86_64/x86_64
+import backend/x86_64/x86_64_os
+import backend/x86_64/x86_64_ra
+import tools/tools
+import mem
+
+// Per-function branch/label/cold-stub scratch in c.g_pool[150000..195000] & [464990..476000]
+const i64 XG_LBLOFF   = 150000 // lbl_off[l] (up to 4096 labels)
+const i64 XG_LBLSEEN  = 154200 // 1 if label l already emitted
+const i64 XG_JFIX     = 160000 // jfix[i*2+0]=patch_off, [+1]=target_lbl (up to 16384 fixups)
+const i64 XG_JCNT     = 159999
+const i64 XG_OVF_CNT  = 464996
+const i64 XG_BND_CNT  = 464997
+const i64 XG_DIV_CNT  = 464998
+const i64 XG_OVF_FIX  = 465000 // up to 3000 overflow branch fixups
+const i64 XG_BND_FIX  = 468000 // up to 3000 bounds branch fixups
+const i64 XG_DIV_FIX  = 471000 // up to 3000 div0 branch fixups
+
+private xg_add_jfix(*ctx.Ctx c, i64 patch_off, i64 lbl) {
+    i64 cnt = c.g_pool[XG_JCNT]
+    c.g_pool[XG_JCNT] = cnt + 1
+    c.g_pool[XG_JFIX + cnt * 2]     = patch_off
+    c.g_pool[XG_JFIX + cnt * 2 + 1] = lbl
+}
+
+private xg_add_ovf(*ctx.Ctx c, i64 cc) {
+    i64 p = x86_64.x_jcc(c, cc)
+    i64 cnt = c.g_pool[XG_OVF_CNT]
+    c.g_pool[XG_OVF_CNT] = cnt + 1
+    c.g_pool[XG_OVF_FIX + cnt] = p
+}
+
+private xg_add_bnd(*ctx.Ctx c, i64 cc) {
+    i64 p = x86_64.x_jcc(c, cc)
+    i64 cnt = c.g_pool[XG_BND_CNT]
+    c.g_pool[XG_BND_CNT] = cnt + 1
+    c.g_pool[XG_BND_FIX + cnt] = p
+}
+
+private xg_add_div0(*ctx.Ctx c, i64 cc) {
+    i64 p = x86_64.x_jcc(c, cc)
+    i64 cnt = c.g_pool[XG_DIV_CNT]
+    c.g_pool[XG_DIV_CNT] = cnt + 1
+    c.g_pool[XG_DIV_FIX + cnt] = p
+}
+
+// Emit jump to label lbl (using 2-byte rel8 when backward & within [-128..127])
+private xg_emit_jmp_lbl(*ctx.Ctx c, i64 lbl) {
+    if c.g_pool[XG_LBLSEEN + lbl] != 0 {
+        i64 rel = c.g_pool[XG_LBLOFF + lbl] - (c.code_len + 2)
+        if rel >= -128 and rel <= 127 {
+            x86_64.x_jmp_rel8(c, rel)
+            return
+        }
+    }
+    xg_add_jfix(c, x86_64.x_jmp(c), lbl)
+}
+
+// Emit conditional jump to label lbl (using 2-byte rel8 when backward & within [-128..127])
+private xg_emit_jcc_lbl(*ctx.Ctx c, i64 cc, i64 lbl) {
+    if c.g_pool[XG_LBLSEEN + lbl] != 0 {
+        i64 rel = c.g_pool[XG_LBLOFF + lbl] - (c.code_len + 2)
+        if rel >= -128 and rel <= 127 {
+            x86_64.x_jcc_rel8(c, cc, rel)
+            return
+        }
+    }
+    xg_add_jfix(c, x86_64.x_jcc(c, cc), lbl)
+}
+
+// Load SSA value v into hardware GP register reg (handles reg, imm, xmm, alloca, or spill)
+private xg_load_v(*ctx.Ctx c, i64 reg, i64 v) {
+    if v < 0 { return }
+    if c.g_pool[x86_64_ra.RA_VIMM + v] != 0 {
+        x86_64.x_mov_ri(c, reg, c.g_pool[x86_64_ra.RA_VIVAL + v])
+        return
+    }
+    i64 hr = c.g_pool[x86_64_ra.RA_VREG + v]
+    if hr >= 0 {
+        x86_64.x_mov_rr(c, reg, hr)
+        return
+    }
+    i64 xr = c.g_pool[x86_64_ra.RA_VXMM + v]
+    if xr >= 0 {
+        x86_64.x_movq_rx(c, reg, xr)
+        return
+    }
+    i64 disp = c.g_pool[x86_64_ra.RA_VOFF + v]
+    if c.g_pool[x86_64_ra.RA_VISALL + v] != 0 {
+        x86_64.x_lea(c, reg, ctx.RBP, disp)
+    } else {
+        x86_64.x_load(c, reg, ctx.RBP, disp, 8)
+    }
+}
+
+// Return hardware GP register holding v directly if available, else load into fallback scratch reg
+private i64 xg_as_reg(*ctx.Ctx c, i64 v, i64 fallback) {
+    if v >= 0 and c.g_pool[x86_64_ra.RA_VIMM + v] == 0 and c.g_pool[x86_64_ra.RA_VREG + v] >= 0 {
+        return c.g_pool[x86_64_ra.RA_VREG + v]
+    }
+    xg_load_v(c, fallback, v)
+    return fallback
+}
+
+// Store hardware GP register reg into SSA value v's home (reg, xmm, or spill)
+private xg_store_v(*ctx.Ctx c, i64 v, i64 reg) {
+    if v < 0 or c.g_pool[x86_64_ra.RA_UCNT + v] == 0 { return }
+    i64 hr = c.g_pool[x86_64_ra.RA_VREG + v]
+    if hr >= 0 {
+        x86_64.x_mov_rr(c, hr, reg)
+        return
+    }
+    i64 xr = c.g_pool[x86_64_ra.RA_VXMM + v]
+    if xr >= 0 {
+        x86_64.x_movq_xr(c, xr, reg)
+        return
+    }
+    x86_64.x_store(c, ctx.RBP, c.g_pool[x86_64_ra.RA_VOFF + v], reg, 8)
+}
+
+// Load float SSA value v into hardware XMM register xmm
+private xg_load_xmm(*ctx.Ctx c, i64 xmm, i64 v) {
+    if v < 0 { return }
+    i64 xr = c.g_pool[x86_64_ra.RA_VXMM + v]
+    if xr >= 0 {
+        x86_64.x_movapd_xx(c, xmm, xr)
+        return
+    }
+    i64 hr = c.g_pool[x86_64_ra.RA_VREG + v]
+    if hr >= 0 {
+        x86_64.x_movq_xr(c, xmm, hr)
+        return
+    }
+    i64 disp = c.g_pool[x86_64_ra.RA_VOFF + v]
+    if c.g_pool[x86_64_ra.RA_VF + v] == 2 {
+        x86_64.x_movss_ld(c, xmm, ctx.RBP, disp)
+    } else {
+        x86_64.x_movsd_ld(c, xmm, ctx.RBP, disp)
+    }
+}
+
+private i64 xg_as_xmm(*ctx.Ctx c, i64 v, i64 fallback) {
+    if v >= 0 and c.g_pool[x86_64_ra.RA_VXMM + v] >= 0 {
+        return c.g_pool[x86_64_ra.RA_VXMM + v]
+    }
+    xg_load_xmm(c, fallback, v)
+    return fallback
+}
+
+// Store hardware XMM register xmm into float SSA value v's home
+private xg_store_xmm(*ctx.Ctx c, i64 v, i64 xmm) {
+    if v < 0 or c.g_pool[x86_64_ra.RA_UCNT + v] == 0 { return }
+    i64 xr = c.g_pool[x86_64_ra.RA_VXMM + v]
+    if xr >= 0 {
+        x86_64.x_movapd_xx(c, xr, xmm)
+        return
+    }
+    i64 hr = c.g_pool[x86_64_ra.RA_VREG + v]
+    if hr >= 0 {
+        x86_64.x_movq_rx(c, hr, xmm)
+        return
+    }
+    i64 disp = c.g_pool[x86_64_ra.RA_VOFF + v]
+    if c.g_pool[x86_64_ra.RA_VF + v] == 2 {
+        x86_64.x_movss_st(c, ctx.RBP, disp, xmm)
+    } else {
+        x86_64.x_movsd_st(c, ctx.RBP, disp, xmm)
+    }
+}
+
+// Conflict-safe 2-argument load into (r0, r1) when v1 might live in r0
+private xg_load_pair(*ctx.Ctx c, i64 r0, i64 v0, i64 r1, i64 v1) {
+    i64 h1 = -1
+    if v1 >= 0 and c.g_pool[x86_64_ra.RA_VIMM + v1] == 0 { h1 = c.g_pool[x86_64_ra.RA_VREG + v1] }
+    if h1 == r0 {
+        xg_load_v(c, ctx.RAX, v1)
+        xg_load_v(c, r0, v0)
+        x86_64.x_mov_rr(c, r1, ctx.RAX)
+    } else {
+        xg_load_v(c, r0, v0)
+        xg_load_v(c, r1, v1)
+    }
+}
+
+// Conflict-safe 3-argument load into (RDI, RSI, RDX)
+private xg_load_triple(*ctx.Ctx c, i64 v0, i64 v1, i64 v2) {
+    i64 h1 = -1
+    i64 h2 = -1
+    if v1 >= 0 and c.g_pool[x86_64_ra.RA_VIMM + v1] == 0 { h1 = c.g_pool[x86_64_ra.RA_VREG + v1] }
+    if v2 >= 0 and c.g_pool[x86_64_ra.RA_VIMM + v2] == 0 { h2 = c.g_pool[x86_64_ra.RA_VREG + v2] }
+    if h1 == ctx.RDI or h2 == ctx.RDI or h2 == ctx.RSI {
+        xg_load_v(c, ctx.RAX, v0)
+        xg_load_v(c, ctx.RCX, v1)
+        xg_load_v(c, ctx.RDX, v2)
+        x86_64.x_mov_rr(c, ctx.RDI, ctx.RAX)
+        x86_64.x_mov_rr(c, ctx.RSI, ctx.RCX)
+    } else {
+        xg_load_v(c, ctx.RDI, v0)
+        xg_load_v(c, ctx.RSI, v1)
+        xg_load_v(c, ctx.RDX, v2)
+    }
+}
+
+private xg_norm_int(*ctx.Ctx c, i64 reg, i64 ty) {
+    i64 sz = types.ty_size(c, ty)
+    if sz >= 8 { return }
+    x86_64.x_extend_reg(c, reg, sz, types.ty_is_signed(c, ty))
+}
+
+private i64 xg_pow2_log(i64 x) {
+    if x <= 0 { return -1 }
+    if (x & (x - 1)) != 0 { return -1 }
+    i64 k = 0
+    i64 t = x
+    while t > 1 {
+        t = t >> 1
+        k += 1
+    }
+    return k
+}
+
+private i64 xg_cmp_cc(*ctx.Ctx c, i64 ty, i64 cop) {
+    if types.ty_is_float(c, ty) {
+        if cop == ir.CMP_NE   { return ctx.CC_NE }
+        if cop == ir.CMP_LT   { return ctx.CC_B }
+        if cop == ir.CMP_LE   { return ctx.CC_BE }
+        if cop == ir.CMP_GT   { return ctx.CC_A }
+        if cop == ir.CMP_GE   { return ctx.CC_AE }
+        return ctx.CC_E
+    }
+    bool sgn = types.ty_is_signed(c, ty)
+    if cop == ir.CMP_NE { return ctx.CC_NE }
+    if cop == ir.CMP_LT {
+        if sgn { return ctx.CC_L }
+        return ctx.CC_B
+    }
+    if cop == ir.CMP_LE {
+        if sgn { return ctx.CC_LE }
+        return ctx.CC_BE
+    }
+    if cop == ir.CMP_GT {
+        if sgn { return ctx.CC_G }
+        return ctx.CC_A
+    }
+    if cop == ir.CMP_GE {
+        if sgn { return ctx.CC_GE }
+        return ctx.CC_AE
+    }
+    return ctx.CC_E
+}
+
+private xg_emit_cmp_flags(*ctx.Ctx c, i64 ty, i64 a, i64 b) {
+    if types.ty_is_float(c, ty) {
+        i64 xa = xg_as_xmm(c, a, 0)
+        i64 xb = xg_as_xmm(c, b, 1)
+        if ty == types.T_F32 { x86_64.x_ucomiss(c, xa, xb) }
+        else                 { x86_64.x_ucomisd(c, xa, xb) }
+        return
+    }
+    i64 ra = xg_as_reg(c, a, ctx.RAX)
+    if b >= 0 and c.g_pool[x86_64_ra.RA_VIMM + b] != 0 {
+        i64 imm = c.g_pool[x86_64_ra.RA_VIVAL + b]
+        if imm == 0 {
+            x86_64.x_test_rr(c, ra, ra)
+        } else {
+            x86_64.x_cmp_ri(c, ra, imm)
+        }
+        return
+    }
+    i64 rb = xg_as_reg(c, b, ctx.RCX)
+    x86_64.x_cmp_rr(c, ra, rb)
+}
+
+private xg_check_narrow_ovf(*ctx.Ctx c, i64 reg, i64 ty) {
+    x86_64.x_mov_rr(c, ctx.RDX, reg)
+    xg_norm_int(c, ctx.RDX, ty)
+    x86_64.x_cmp_rr(c, reg, ctx.RDX)
+    xg_add_ovf(c, ctx.CC_NE)
+}
+
+private xg_emit_arith(*ctx.Ctx c, i64 ib) {
+    i64 op   = c.ir_buf[ib]
+    i64 dst  = c.ir_buf[ib + 1]
+    i64 ty   = c.ir_buf[ib + 2]
+    i64 a    = c.ir_buf[ib + 3]
+    i64 b    = c.ir_buf[ib + 4]
+    i64 wrap = c.ir_buf[ib + 6]
+
+    // Floating-point arithmetic directly in XMM2..XMM15
+    if types.ty_is_float(c, ty) {
+        bool is32 = (ty == types.T_F32)
+        i64 fop = 88
+        if op == ir.OP_SUB   { fop = 92 }
+        elif op == ir.OP_MUL { fop = 89 }
+        elif op == ir.OP_DIV { fop = 94 }
+        i64 dx = -1
+        if dst >= 0 { dx = c.g_pool[x86_64_ra.RA_VXMM + dst] }
+        i64 ax = -1
+        i64 bx = -1
+        if a >= 0 { ax = c.g_pool[x86_64_ra.RA_VXMM + a] }
+        if b >= 0 { bx = c.g_pool[x86_64_ra.RA_VXMM + b] }
+
+        // If dst has its own XMM reg and doesn't alias b, compute directly in dx
+        if dx >= 0 and dx != bx {
+            xg_load_xmm(c, dx, a)
+            i64 rbx = xg_as_xmm(c, b, 1)
+            if is32 { x86_64.x_ss_rr(c, fop, dx, rbx) }
+            else    { x86_64.x_sd_rr(c, fop, dx, rbx) }
+            return
+        }
+        if dx >= 0 and dx == bx and (op == ir.OP_ADD or op == ir.OP_MUL) {
+            i64 rax_x = xg_as_xmm(c, a, 0)
+            if is32 { x86_64.x_ss_rr(c, fop, dx, rax_x) }
+            else    { x86_64.x_sd_rr(c, fop, dx, rax_x) }
+            return
+        }
+        xg_load_xmm(c, 0, a)
+        i64 rbx2 = xg_as_xmm(c, b, 1)
+        if is32 { x86_64.x_ss_rr(c, fop, 0, rbx2) }
+        else    { x86_64.x_sd_rr(c, fop, 0, rbx2) }
+        xg_store_xmm(c, dst, 0)
+        if ax < -99 { return }
+        return
+    }
+
+    bool sgn = types.ty_is_signed(c, ty)
+    i64 sz   = types.ty_size(c, ty)
+    bool chk = (c.no_checks == 0 and wrap == 0)
+    bool b_imm = (b >= 0 and c.g_pool[x86_64_ra.RA_VIMM + b] != 0)
+    i64  b_val = 0
+    if b_imm { b_val = c.g_pool[x86_64_ra.RA_VIVAL + b] }
+
+    i64 dreg = -1
+    if dst >= 0 { dreg = c.g_pool[x86_64_ra.RA_VREG + dst] }
+    i64 breg = -1
+    if b >= 0 and !b_imm { breg = c.g_pool[x86_64_ra.RA_VREG + b] }
+
+    // Choose computation register: directly in dreg when safe, else RAX
+    i64 work = ctx.RAX
+    if dreg >= 0 and dreg != breg and op != ir.OP_DIV and op != ir.OP_MOD and !(op == ir.OP_MUL and !sgn) {
+        work = dreg
+    }
+
+    if op == ir.OP_ADD {
+        if b_imm {
+            i64 ra = xg_as_reg(c, a, work)
+            if !chk and sz == 8 and ra != work {
+                x86_64.x_lea(c, work, ra, b_val)
+            } else {
+                x86_64.x_mov_rr(c, work, ra)
+                x86_64.x_add_ri(c, work, b_val)
+                if chk and sz == 8 {
+                    if sgn { xg_add_ovf(c, x86_64.CC_O) }
+                    else   { xg_add_ovf(c, ctx.CC_B) }
+                } elif chk and sz < 8 {
+                    xg_check_narrow_ovf(c, work, ty)
+                }
+            }
+        } else {
+            if dreg >= 0 and dreg == breg {
+                i64 ra = xg_as_reg(c, a, ctx.RAX)
+                x86_64.x_add_rr(c, dreg, ra)
+                work = dreg
+            } else {
+                xg_load_v(c, work, a)
+                i64 rb = xg_as_reg(c, b, ctx.RCX)
+                x86_64.x_add_rr(c, work, rb)
+            }
+            if chk and sz == 8 {
+                if sgn { xg_add_ovf(c, x86_64.CC_O) }
+                else   { xg_add_ovf(c, ctx.CC_B) }
+            } elif chk and sz < 8 {
+                xg_check_narrow_ovf(c, work, ty)
+            }
+        }
+        xg_norm_int(c, work, ty)
+        xg_store_v(c, dst, work)
+        return
+    }
+
+    if op == ir.OP_SUB {
+        if b_imm {
+            i64 ra = xg_as_reg(c, a, work)
+            if !chk and sz == 8 and ra != work and b_val > -2147483647 {
+                x86_64.x_lea(c, work, ra, 0 - b_val)
+            } else {
+                x86_64.x_mov_rr(c, work, ra)
+                x86_64.x_sub_ri(c, work, b_val)
+                if chk and sz == 8 {
+                    if sgn { xg_add_ovf(c, x86_64.CC_O) }
+                    else   { xg_add_ovf(c, ctx.CC_B) }
+                } elif chk and sz < 8 {
+                    xg_check_narrow_ovf(c, work, ty)
+                }
+            }
+        } else {
+            xg_load_v(c, work, a)
+            i64 rb = xg_as_reg(c, b, ctx.RCX)
+            x86_64.x_sub_rr(c, work, rb)
+            if chk and sz == 8 {
+                if sgn { xg_add_ovf(c, x86_64.CC_O) }
+                else   { xg_add_ovf(c, ctx.CC_B) }
+            } elif chk and sz < 8 {
+                xg_check_narrow_ovf(c, work, ty)
+            }
+        }
+        xg_norm_int(c, work, ty)
+        xg_store_v(c, dst, work)
+        return
+    }
+
+    if op == ir.OP_MUL {
+        if b_imm and !chk {
+            i64 lg = xg_pow2_log(b_val)
+            if lg > 0 {
+                xg_load_v(c, work, a)
+                x86_64.x_shl_ri(c, work, lg)
+                xg_norm_int(c, work, ty)
+                xg_store_v(c, dst, work)
+                return
+            }
+        }
+        if sgn {
+            if b_imm {
+                i64 ra = xg_as_reg(c, a, work)
+                x86_64.x_imul_rri(c, work, ra, b_val)
+            } else {
+                xg_load_v(c, work, a)
+                i64 rb = xg_as_reg(c, b, ctx.RCX)
+                x86_64.x_imul_rr(c, work, rb)
+            }
+            if chk and sz == 8 { xg_add_ovf(c, x86_64.CC_O) }
+            elif chk and sz < 8 { xg_check_narrow_ovf(c, work, ty) }
+            xg_norm_int(c, work, ty)
+            xg_store_v(c, dst, work)
+            return
+        }
+        xg_load_v(c, ctx.RAX, a)
+        i64 rb = xg_as_reg(c, b, ctx.RCX)
+        x86_64.x_mul_u64(c, rb)
+        if chk and sz == 8 { xg_add_ovf(c, ctx.CC_B) }
+        elif chk and sz < 8 { xg_check_narrow_ovf(c, ctx.RAX, ty) }
+        xg_norm_int(c, ctx.RAX, ty)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+
+    if op == ir.OP_DIV or op == ir.OP_MOD {
+        // Fast power-of-2 unsigned division/modulo (zero div latency)
+        if b_imm and !sgn and b_val > 0 {
+            i64 lg = xg_pow2_log(b_val)
+            if lg >= 0 {
+                xg_load_v(c, work, a)
+                if op == ir.OP_DIV {
+                    if lg > 0 { x86_64.x_shr_ri(c, work, lg) }
+                } else {
+                    if lg == 0 { x86_64.x_mov_ri(c, work, 0) }
+                    elif lg < 31 { x86_64.x_and_ri(c, work, b_val - 1) }
+                    else {
+                        x86_64.x_mov_ri(c, ctx.RCX, b_val - 1)
+                        x86_64.x_and_rr(c, work, ctx.RCX)
+                    }
+                }
+                xg_norm_int(c, work, ty)
+                xg_store_v(c, dst, work)
+                return
+            }
+        }
+        // Fast unsigned divide/mod by 10 via 64-bit magic multiplier (0xCCCCCCCCCCCCCCCD >> 3)
+        if b_imm and !sgn and sz == 8 and b_val == 10 {
+            xg_load_v(c, ctx.RAX, a)
+            x86_64.x_mov_ri(c, ctx.RCX, -3689348814741910323) // 0xCCCCCCCCCCCCCCCD
+            x86_64.x_mul_u64(c, ctx.RCX)
+            x86_64.x_shr_ri(c, ctx.RDX, 3)
+            if op == ir.OP_DIV {
+                xg_store_v(c, dst, ctx.RDX)
+            } else {
+                xg_load_v(c, ctx.RAX, a)
+                x86_64.x_imul_rri(c, ctx.RCX, ctx.RDX, 10)
+                x86_64.x_sub_rr(c, ctx.RAX, ctx.RCX)
+                xg_store_v(c, dst, ctx.RAX)
+            }
+            return
+        }
+        xg_load_v(c, ctx.RAX, a)
+        i64 rdiv = xg_as_reg(c, b, ctx.RCX)
+        if c.no_checks == 0 {
+            if !b_imm or b_val == 0 {
+                x86_64.x_test_rr(c, rdiv, rdiv)
+                xg_add_div0(c, ctx.CC_E)
+            }
+        }
+        if sgn {
+            if c.no_checks == 0 and sz == 8 {
+                x86_64.x_cmp_ri(c, rdiv, -1)
+                i64 skip_min = x86_64.x_jcc(c, ctx.CC_NE)
+                x86_64.x_mov_ri(c, ctx.RDX, -9223372036854775807 - 1)
+                x86_64.x_cmp_rr(c, ctx.RAX, ctx.RDX)
+                xg_add_ovf(c, ctx.CC_E)
+                ctx.patch_rel32(c, skip_min, c.code_len)
+            }
+            x86_64.x_cqo(c)
+            x86_64.x_idiv(c, rdiv)
+        } else {
+            x86_64.x_mov_ri(c, ctx.RDX, 0)
+            x86_64.x_div(c, rdiv)
+        }
+        if op == ir.OP_MOD { x86_64.x_mov_rr(c, ctx.RAX, ctx.RDX) }
+        xg_norm_int(c, ctx.RAX, ty)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+
+    if op == ir.OP_AND {
+        xg_load_v(c, work, a)
+        if b_imm { x86_64.x_and_ri(c, work, b_val) }
+        else     { x86_64.x_and_rr(c, work, xg_as_reg(c, b, ctx.RCX)) }
+    } elif op == ir.OP_OR {
+        xg_load_v(c, work, a)
+        if b_imm { x86_64.x_or_ri(c, work, b_val) }
+        else     { x86_64.x_or_rr(c, work, xg_as_reg(c, b, ctx.RCX)) }
+    } elif op == ir.OP_XOR {
+        xg_load_v(c, work, a)
+        if b_imm { x86_64.x_xor_ri(c, work, b_val) }
+        else     { x86_64.x_xor_rr(c, work, xg_as_reg(c, b, ctx.RCX)) }
+    } elif op == ir.OP_SHL {
+        xg_load_v(c, work, a)
+        i64 bits = sz * 8
+        if b_imm {
+            if c.no_checks == 0 and (b_val < 0 or b_val >= bits) {
+                x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_OVF])
+            } else {
+                x86_64.x_shl_ri(c, work, b_val)
+            }
+        } else {
+            xg_load_v(c, ctx.RCX, b)
+            if c.no_checks == 0 {
+                x86_64.x_cmp_ri(c, ctx.RCX, bits)
+                xg_add_ovf(c, ctx.CC_AE)
+            }
+            x86_64.x_shl_cl(c, work)
+        }
+        xg_norm_int(c, work, ty)
+    } elif op == ir.OP_SHR {
+        xg_load_v(c, work, a)
+        i64 bits = sz * 8
+        if b_imm {
+            if c.no_checks == 0 and (b_val < 0 or b_val >= bits) {
+                x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_OVF])
+            } else {
+                if sgn { x86_64.x_sar_ri(c, work, b_val) }
+                else   { x86_64.x_shr_ri(c, work, b_val) }
+            }
+        } else {
+            xg_load_v(c, ctx.RCX, b)
+            if c.no_checks == 0 {
+                x86_64.x_cmp_ri(c, ctx.RCX, bits)
+                xg_add_ovf(c, ctx.CC_AE)
+            }
+            if sgn { x86_64.x_sar_cl(c, work) }
+            else   { x86_64.x_shr_cl(c, work) }
+        }
+    }
+    xg_store_v(c, dst, work)
+}
+
+private xg_emit_cast(*ctx.Ctx c, i64 dst, i64 dst_ty, i64 src_ty, i64 a) {
+    bool df = types.ty_is_float(c, dst_ty)
+    bool sf = types.ty_is_float(c, src_ty)
+    if sf and df {
+        i64 dx = 0
+        if dst >= 0 and c.g_pool[x86_64_ra.RA_VXMM + dst] >= 0 { dx = c.g_pool[x86_64_ra.RA_VXMM + dst] }
+        i64 ax = xg_as_xmm(c, a, 0)
+        if src_ty == types.T_F64 and dst_ty == types.T_F32 {
+            x86_64.x_cvtsd2ss(c, dx, ax)
+        } elif src_ty == types.T_F32 and dst_ty == types.T_F64 {
+            x86_64.x_cvtss2sd(c, dx, ax)
+        } else {
+            x86_64.x_movapd_xx(c, dx, ax)
+        }
+        xg_store_xmm(c, dst, dx)
+        return
+    }
+    if !sf and df {
+        i64 ra = xg_as_reg(c, a, ctx.RAX)
+        i64 dx = 0
+        if dst >= 0 and c.g_pool[x86_64_ra.RA_VXMM + dst] >= 0 { dx = c.g_pool[x86_64_ra.RA_VXMM + dst] }
+        if dst_ty == types.T_F32 { x86_64.x_cvtsi2ss(c, dx, ra) }
+        else                     { x86_64.x_cvtsi2sd(c, dx, ra) }
+        xg_store_xmm(c, dst, dx)
+        return
+    }
+    if sf and !df {
+        i64 ax = xg_as_xmm(c, a, 0)
+        i64 dr = ctx.RAX
+        if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+        if src_ty == types.T_F32 { x86_64.x_cvtss2si(c, dr, ax) }
+        else                     { x86_64.x_cvtsd2si(c, dr, ax) }
+        xg_norm_int(c, dr, dst_ty)
+        xg_store_v(c, dst, dr)
+        return
+    }
+    i64 dr = ctx.RAX
+    if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+    xg_load_v(c, dr, a)
+    xg_norm_int(c, dr, dst_ty)
+    xg_store_v(c, dst, dr)
+}
+
+private xg_emit_print(*ctx.Ctx c, i64 ty, i64 a, i64 flags) {
+    if (flags & 1) != 0 {
+        x86_64.x_lea_ro(c, ctx.RDI, c.ro_space)
+        x86_64.x_mov_ri(c, ctx.RSI, 1)
+        x86_64.x_call_at(c, c.rt_write)
+    }
+    if (flags & 2) != 0 {
+        x86_64.x_lea_ro(c, ctx.RDI, c.ro_nl)
+        x86_64.x_mov_ri(c, ctx.RSI, 1)
+        x86_64.x_call_at(c, c.rt_write)
+        return
+    }
+    if ty == types.T_VOID { return }
+    i64 uty = types.ty_unwrap(c, ty)
+    if uty == types.T_ASCII {
+        xg_load_v(c, ctx.RAX, a)
+        x86_64.x_load(c, ctx.RDI, ctx.RAX, 0, 8)
+        x86_64.x_load(c, ctx.RSI, ctx.RAX, 8, 8)
+        x86_64.x_call_at(c, c.rt_write)
+    } elif uty == types.T_UTF32 {
+        xg_load_v(c, ctx.RAX, a)
+        x86_64.x_load(c, ctx.RDI, ctx.RAX, 0, 8)
+        x86_64.x_load(c, ctx.RSI, ctx.RAX, 8, 8)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_PRINT_UTF32])
+    } elif uty == types.T_BOOL {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.rt_print_bool)
+    } elif uty == types.T_F64 {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_PRINT_F64])
+    } elif uty == types.T_F32 {
+        xg_load_xmm(c, 0, a)
+        x86_64.x_cvtss2sd(c, 0, 0)
+        x86_64.x_movq_rx(c, ctx.RDI, 0)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_PRINT_F64])
+    } elif types.ty_is_signed(c, uty) {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.rt_print_i64)
+    } else {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.rt_print_u64)
+    }
+}
+
+private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
+    i64 dst  = c.ir_buf[ib + 1]
+    i64 a    = c.ir_buf[ib + 3]
+    i64 b    = c.ir_buf[ib + 4]
+    i64 cv   = c.ir_buf[ib + 5]
+    i64 bop  = c.ir_buf[ib + 6]
+    i64 ext  = c.ir_buf[ib + 7]
+
+    if bop == ir.BI_ARENA_CREATE {
+        xg_load_pair(c, ctx.RDI, a, ctx.RSI, b)
+        x86_64.x_call_at(c, c.rt_arena_create)
+        return
+    }
+    if bop == ir.BI_ARENA_RESET {
+        i64 ra = xg_as_reg(c, a, ctx.RAX)
+        x86_64.x_mov_ri(c, ctx.RCX, 0)
+        x86_64.x_store(c, ra, 8, ctx.RCX, 8)
+        return
+    }
+    if bop == ir.BI_ARENA_DESTROY {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.rt_arena_destroy)
+        return
+    }
+    if bop == ir.BI_ARENA_USED {
+        i64 ra = xg_as_reg(c, a, ctx.RAX)
+        x86_64.x_load(c, ctx.RAX, ra, 8, 8)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_ARENA_ALLOC {
+        xg_load_triple(c, a, b, cv)
+        x86_64.x_mov_ri(c, ctx.RCX, ext)
+        x86_64.x_call_at(c, c.rt_arena_alloc)
+        return
+    }
+    if bop == ir.BI_FS_READ_FILE {
+        if c.target_os != ctx.OS_LINUX { ctx.fail("fs.read_bytes is only supported on linux targets yet") }
+        xg_load_triple(c, a, b, cv)
+        x86_64.x_call_at(c, c.rt_fs_read_file)
+        return
+    }
+    if bop == ir.BI_FS_WRITE_FILE or bop == ir.BI_FS_WRITE_EXEC {
+        if c.target_os != ctx.OS_LINUX { ctx.fail("fs.write_file/write_exec is only supported on linux targets yet") }
+        xg_load_pair(c, ctx.RDI, a, ctx.RSI, b)
+        if bop == ir.BI_FS_WRITE_EXEC { x86_64.x_call_at(c, c.rt_fs_write_exec) }
+        else                          { x86_64.x_call_at(c, c.rt_fs_write_file) }
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_OS_ARGC {
+        if c.target_os != ctx.OS_LINUX { ctx.fail("os.argc is only supported on linux targets yet") }
+        x86_64.x_call_at(c, c.rt_os_argc)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_OS_ARG {
+        if c.target_os != ctx.OS_LINUX { ctx.fail("os.arg is only supported on linux targets yet") }
+        xg_load_triple(c, a, b, cv)
+        x86_64.x_call_at(c, c.rt_os_arg)
+        return
+    }
+    if bop == ir.BI_OS_EXIT {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.rt_os_exit)
+        return
+    }
+    if bop == ir.BI_OS_CSTR {
+        if c.target_os != ctx.OS_LINUX { ctx.fail("os.cstr is only supported on x86_64-linux yet") }
+        xg_load_pair(c, ctx.RDI, a, ctx.RSI, b)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_OS_CSTR])
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_OS_RUN {
+        if c.target_os != ctx.OS_LINUX { ctx.fail("os.run is only supported on x86_64-linux yet") }
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.rt_os_run)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_TIME_NOW_NS {
+        x86_64.x_call_at(c, c.rt_time_now_ns)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_TIME_CYCLES {
+        x86_64.x_rdtsc(c)
+        x86_64.x_shl_ri(c, ctx.RDX, 32)
+        x86_64.x_or_rr(c, ctx.RAX, ctx.RDX)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_SYNC_LOAD {
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_load(c, ctx.RAX, ctx.RDI, 0, 8)
+        x86_64.x_mfence(c)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_SYNC_STORE {
+        xg_load_pair(c, ctx.RDI, a, ctx.RAX, b)
+        ctx.e8(c, 72)
+        ctx.e8(c, 135)
+        ctx.e8(c, 7)
+        return
+    }
+    if bop == ir.BI_SYNC_FADD {
+        xg_load_pair(c, ctx.RDI, a, ctx.RAX, b)
+        ctx.e8(c, 240)
+        ctx.e8(c, 72)
+        ctx.e8(c, 15)
+        ctx.e8(c, 193)
+        ctx.e8(c, 7)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_SYNC_CAS {
+        xg_load_v(c, ctx.RCX, b)
+        xg_load_pair(c, ctx.RDI, a, ctx.RDX, cv)
+        x86_64.x_mov_rr(c, ctx.RAX, ctx.RCX)
+        ctx.e8(c, 240)
+        ctx.e8(c, 72)
+        ctx.e8(c, 15)
+        ctx.e8(c, 177)
+        ctx.e8(c, 23)
+        x86_64.x_setcc(c, ctx.CC_E, ctx.RAX)
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_SYNC_FENCE {
+        x86_64.x_mfence(c)
+        return
+    }
+    if bop == ir.BI_SYNC_JOIN {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.join is not supported on freestanding") }
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_THREAD_JOIN])
+        return
+    }
+}
+
+private xg_emit_call(*ctx.Ctx c, i64 ib) {
+    i64 dst  = c.ir_buf[ib + 1]
+    i64 sret = c.ir_buf[ib + 3]
+    i64 as0  = c.ir_buf[ib + 4]
+    i64 ac0  = c.ir_buf[ib + 5]
+    i64 fid  = c.ir_buf[ib + 6]
+
+    i64 reg_base = 0
+    if sret >= 0 { reg_base = 1 }
+    i64 max_reg_args = 6 - reg_base
+    i64 extra = 0
+    if ac0 > max_reg_args { extra = ac0 - max_reg_args }
+    i64 stack_bytes = ((extra * 8) + 15) & -16
+    if stack_bytes > 0 {
+        x86_64.x_sub_ri(c, ctx.RSP, stack_bytes)
+        for e in 0..<extra {
+            i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + max_reg_args + e]
+            xg_load_v(c, ctx.RAX, av)
+            x86_64.x_store(c, ctx.RSP, e * 8, ctx.RAX, 8)
+        }
+    }
+
+    i64 nreg = ac0
+    if nreg > max_reg_args { nreg = max_reg_args }
+
+    // Check if any register argument lives in an earlier target arg register (RDI/RSI/R8/R9)
+    bool conflict = false
+    for r in 0..<nreg {
+        i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + r]
+        if av >= 0 and c.g_pool[x86_64_ra.RA_VIMM + av] == 0 {
+            i64 hr = c.g_pool[x86_64_ra.RA_VREG + av]
+            if hr >= 0 {
+                if sret >= 0 and hr == ctx.RDI { conflict = true }
+                for j in 0..<r {
+                    if hr == x86_64_ra.ra_arg_reg(reg_base + j) { conflict = true }
+                }
+            }
+        }
+    }
+
+    if conflict {
+        // Conflict-safe parallel load via temporary stack slots
+        i64 tot = nreg + reg_base
+        i64 pad = ((tot * 8) + 15) & -16
+        x86_64.x_sub_ri(c, ctx.RSP, pad)
+        if sret >= 0 {
+            xg_load_v(c, ctx.RAX, sret)
+            x86_64.x_store(c, ctx.RSP, 0, ctx.RAX, 8)
+        }
+        for r in 0..<nreg {
+            i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + r]
+            xg_load_v(c, ctx.RAX, av)
+            x86_64.x_store(c, ctx.RSP, (reg_base + r) * 8, ctx.RAX, 8)
+        }
+        if sret >= 0 { x86_64.x_load(c, ctx.RDI, ctx.RSP, 0, 8) }
+        for r in 0..<nreg {
+            x86_64.x_load(c, x86_64_ra.ra_arg_reg(reg_base + r), ctx.RSP, (reg_base + r) * 8, 8)
+        }
+        x86_64.x_add_ri(c, ctx.RSP, pad)
+    } else {
+        if sret >= 0 { xg_load_v(c, ctx.RDI, sret) }
+        for r in 0..<nreg {
+            i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + r]
+            xg_load_v(c, x86_64_ra.ra_arg_reg(reg_base + r), av)
+        }
+    }
+
+    i64 p = x86_64.x_call(c)
+    c.cf_patch[c.cf_cnt] = p
+    c.cf_fn[c.cf_cnt]    = fid
+    c.cf_cnt += 1
+    if stack_bytes > 0 { x86_64.x_add_ri(c, ctx.RSP, stack_bytes) }
+    if dst >= 0 { xg_store_v(c, dst, ctx.RAX) }
+}
+
+private xg_emit_call_ext(*ctx.Ctx c, i64 ib) {
+    i64 dst    = c.ir_buf[ib + 1]
+    i64 ret_ty = c.ir_buf[ib + 2]
+    i64 as0    = c.ir_buf[ib + 4]
+    i64 ac0    = c.ir_buf[ib + 5]
+    i64 aux1   = c.ir_buf[ib + 6]
+    i64 is_asm = c.ir_buf[ib + 7]
+
+    i64 fid = aux1
+    if is_asm == 0 {
+        fid = c.ir_buf[ir.IB_ESYM_BASE + aux1 * 8 + 3]
+    }
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 ps = c.ir_buf[fb + 5]
+
+    // Conflict-safe arg marshaling: load XMM args first (uses RAX/XMM only), then GP args
+    i64 xmm_i = 0
+    for k in 0..<ac0 {
+        i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + k]
+        i64 pty = c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]
+        if types.ty_is_float(c, pty) {
+            xg_load_xmm(c, xmm_i, av)
+            xmm_i += 1
+        }
+    }
+    i64 gp_i = 0
+    for k in 0..<ac0 {
+        i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + k]
+        i64 pty = c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]
+        if !types.ty_is_float(c, pty) {
+            xg_load_v(c, x86_64_ra.ra_arg_reg(gp_i), av)
+            gp_i += 1
+        }
+    }
+
+    if is_asm != 0 {
+        i64 tgt = tools.tools_asm_find_sym(c, c.ir_buf[fb], c.ir_buf[fb + 1])
+        if tgt < 0 { ctx.fail("extern asm symbol not found (pass --asm <file.asm>)") }
+        x86_64.x_call_at(c, tgt)
+    } else {
+        x86_64.x_mov_ri(c, ctx.RAX, xmm_i)
+        x86_64.x_call_bss(c, 256 + aux1 * 8)
+    }
+
+    if dst >= 0 {
+        if types.ty_is_float(c, ret_ty) {
+            xg_store_xmm(c, dst, 0)
+        } else {
+            xg_store_v(c, dst, ctx.RAX)
+        }
+    }
+}
+
+private xg_emit_prologue(*ctx.Ctx c) {
+    i64 need_rbp    = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_NEED_RBP]
+    i64 callee_mask = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_CALLEE_MASK]
+    i64 frame_sz    = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_FRAME_SZ]
+    i64 align_pad   = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_ALIGN_PAD]
+    if need_rbp != 0 {
+        x86_64.x_push(c, ctx.RBP)
+        x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    }
+    for ci in 0..<5 {
+        if (callee_mask & (1 << ci)) != 0 {
+            x86_64.x_push(c, x86_64_ra.ra_callee_reg(ci))
+        }
+    }
+    if need_rbp != 0 and frame_sz > 0 {
+        x86_64.x_sub_ri(c, ctx.RSP, frame_sz)
+    } elif need_rbp == 0 and align_pad > 0 {
+        x86_64.x_sub_ri(c, ctx.RSP, align_pad)
+    }
+}
+
+private xg_emit_epilogue(*ctx.Ctx c) {
+    i64 need_rbp    = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_NEED_RBP]
+    i64 callee_mask = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_CALLEE_MASK]
+    i64 frame_sz    = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_FRAME_SZ]
+    i64 align_pad   = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_ALIGN_PAD]
+    if need_rbp != 0 and frame_sz > 0 {
+        x86_64.x_add_ri(c, ctx.RSP, frame_sz)
+    } elif need_rbp == 0 and align_pad > 0 {
+        x86_64.x_add_ri(c, ctx.RSP, align_pad)
+    }
+    i64 ci = 4
+    while ci >= 0 {
+        if (callee_mask & (1 << ci)) != 0 {
+            x86_64.x_pop(c, x86_64_ra.ra_callee_reg(ci))
+        }
+        ci -= 1
+    }
+    if need_rbp != 0 { x86_64.x_pop(c, ctx.RBP) }
+    x86_64.x_ret(c)
+}
+
+// Return label id if the next non-NOP instruction after k is OP_LABEL, else -1
+private i64 xg_next_label(*ctx.Ctx c, i64 is, i64 ic, i64 k) {
+    i64 nk = k + 1
+    while nk < ic and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8] == ir.OP_NOP { nk += 1 }
+    if nk < ic and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8] == ir.OP_LABEL {
+        return c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8 + 6]
+    }
+    return -1
+}
+
+// Strict IEEE-754 4x SSE2 SIMD vectorizer (2x movupd + 2x mulpd + strict left-to-right addsd)
+// for canonical bottom-tested f64 dot-product loops (s += a[i] * b[i], step +1, bounds hoisted).
+// Emits vector loop right before L_body; original L_body serves as exact 1..3-element scalar tail
+private xg_try_simd_dot(*ctx.Ctx c, i64 is, i64 ic, i64 k, i64 body_lbl) {
+    // Require entry fallthrough from immediately preceding OP_BR ? body_lbl : exit_lbl
+    i64 pk = k - 1
+    while pk >= 0 and c.ir_buf[ir.IB_IN_BASE + (is + pk) * 8] == ir.OP_NOP { pk -= 1 }
+    if pk < 0 or c.ir_buf[ir.IB_IN_BASE + (is + pk) * 8] != ir.OP_BR { return }
+    if c.ir_buf[ir.IB_IN_BASE + (is + pk) * 8 + 6] != body_lbl { return }
+    i64 exit_lbl = c.ir_buf[ir.IB_IN_BASE + (is + pk) * 8 + 7]
+
+    // Find bottom-tested OP_BR ? body_lbl : exit_lbl within 24 instructions
+    i64 br_k = -1
+    i64 scan = k + 1
+    while scan < ic and scan <= k + 24 {
+        i64 op = c.ir_buf[ir.IB_IN_BASE + (is + scan) * 8]
+        if op == ir.OP_BR {
+            if c.ir_buf[ir.IB_IN_BASE + (is + scan) * 8 + 6] == body_lbl and c.ir_buf[ir.IB_IN_BASE + (is + scan) * 8 + 7] == exit_lbl {
+                br_k = scan
+            }
+            break
+        }
+        if op == ir.OP_LABEL or op == ir.OP_JMP or op == ir.OP_RET or op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_STORE or op == ir.OP_BOUNDS or op == ir.OP_TRAP or op == ir.OP_PRINT or op == ir.OP_BUILTIN {
+            return
+        }
+        scan += 1
+    }
+    if br_k < 0 { return }
+
+    // Ensure no other branch in function targets body_lbl
+    for j in 0..<ic {
+        if j == pk or j == br_k { continue }
+        i64 jb = ir.IB_IN_BASE + (is + j) * 8
+        i64 jop = c.ir_buf[jb]
+        if jop == ir.OP_JMP and c.ir_buf[jb + 6] == body_lbl { return }
+        if jop == ir.OP_BR and (c.ir_buf[jb + 6] == body_lbl or c.ir_buf[jb + 7] == body_lbl) { return }
+    }
+
+    // Match the exact pattern inside (k .. br_k):
+    //   2 OP_PTR_ADD(baseA/B, i, 8) + 2 f64 OP_LOAD + 1 f64 OP_MUL + 1 f64 OP_ADD(s, prod) + OP_SLOT_STORE s
+    //   + 1 i64 OP_ADD(i, 1) + OP_SLOT_STORE i + fused OP_CMP_LT(i2, lim)
+    i64 ptr_a = -1
+    i64 ptr_b = -1
+    i64 ld_a  = -1
+    i64 ld_b  = -1
+    i64 mul_v = -1
+    i64 s_sl  = -1
+    i64 i_sl  = -1
+    i64 lim_v = -1
+    i64 s_add_v = -1
+    i64 i_add_v = -1
+    i64 pa_cnt = 0
+    i64 ld_cnt = 0
+    i64 st_cnt = 0
+
+    for j in (k + 1)..<br_k {
+        i64 b = ir.IB_IN_BASE + (is + j) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        i64 ty  = c.ir_buf[b + 2]
+        i64 a   = c.ir_buf[b + 3]
+        i64 bv  = c.ir_buf[b + 4]
+        i64 aux = c.ir_buf[b + 6]
+        if op == ir.OP_NOP or op == ir.OP_CONST_I { continue }
+        if op == ir.OP_SLOT_LOAD { continue }
+        if op == ir.OP_PTR_ADD {
+            if aux != 8 { return }
+            if pa_cnt == 0      { ptr_a = a }
+            elif pa_cnt == 1    { ptr_b = a }
+            else                { return }
+            pa_cnt += 1
+        } elif op == ir.OP_LOAD {
+            if ty != types.T_F64 or aux != 0 { return }
+            if ld_cnt == 0      { ld_a = dst }
+            elif ld_cnt == 1    { ld_b = dst }
+            else                { return }
+            ld_cnt += 1
+        } elif op == ir.OP_MUL {
+            if ty != types.T_F64 or mul_v >= 0 { return }
+            if !((a == ld_a and bv == ld_b) or (a == ld_b and bv == ld_a)) { return }
+            mul_v = dst
+        } elif op == ir.OP_ADD {
+            if ty == types.T_F64 {
+                if s_add_v >= 0 or (a != mul_v and bv != mul_v) { return }
+                s_add_v = dst
+            } elif ty == types.T_I64 {
+                if i_add_v >= 0 { return }
+                if bv < 0 or c.g_pool[x86_64_ra.RA_VIMM + bv] == 0 or c.g_pool[x86_64_ra.RA_VIVAL + bv] != 1 { return }
+                i_add_v = dst
+            } else { return }
+        } elif op == ir.OP_SLOT_STORE {
+            st_cnt += 1
+            if a == s_add_v      { s_sl = aux }
+            elif a == i_add_v    { i_sl = aux }
+            else                 { return }
+        } elif op == ir.OP_CMP {
+            if ty != types.T_I64 or aux != ir.CMP_LT or a != i_add_v { return }
+            lim_v = bv
+        } else {
+            return
+        }
+    }
+
+    if pa_cnt != 2 or ld_cnt != 2 or st_cnt != 2 or mul_v < 0 or s_sl < 0 or i_sl < 0 or lim_v < 0 { return }
+    if ptr_a < 0 or ptr_b < 0 { return }
+
+    // All key operands must live in distinct GP / XMM registers (after scalarization + x86_64_ra).
+    i64 ra    = c.g_pool[x86_64_ra.RA_VREG + ptr_a]
+    i64 rb    = c.g_pool[x86_64_ra.RA_VREG + ptr_b]
+    i64 ri    = c.g_pool[x86_64_ra.RA_SREG + i_sl]
+    i64 rlim  = c.g_pool[x86_64_ra.RA_VREG + lim_v]
+    i64 xmms  = c.g_pool[x86_64_ra.RA_SXMM + s_sl]
+    if ra < 0 or rb < 0 or ri < 0 or rlim < 0 or xmms < 0 { return }
+    if ra == ri or rb == ri or rlim == ri or ra == rlim or rb == rlim { return }
+    if xmms == 14 or xmms == 15 { return }
+
+    // Emit 4-wide (2x movupd + 2x mulpd + strict IEEE-754 left-to-right addsd) SIMD pre-loop
+    // Uses only RAX (limit - 4) and XMM0, XMM1, XMM14, XMM15 (all scratch / free)
+    x86_64.x_lea(c, ctx.RAX, rlim, -4)
+    x86_64.x_cmp_rr(c, ri, ctx.RAX)
+    i64 j_skip = x86_64.x_jcc(c, ctx.CC_G)
+
+    i64 vec_top = c.code_len
+    x86_64.x_movupd_ld_sib(c, 0, ra, ri, 8, 0)
+    x86_64.x_movupd_ld_sib(c, 1, rb, ri, 8, 0)
+    x86_64.x_mulpd_xx(c, 0, 1)
+    x86_64.x_movupd_ld_sib(c, 14, ra, ri, 8, 16)
+    x86_64.x_movupd_ld_sib(c, 15, rb, ri, 8, 16)
+    x86_64.x_mulpd_xx(c, 14, 15)
+    x86_64.x_unpckhpd_xx(c, 1, 0)
+    x86_64.x_sd_rr(c, 88, xmms, 0)
+    x86_64.x_sd_rr(c, 88, xmms, 1)
+    x86_64.x_unpckhpd_xx(c, 15, 14)
+    x86_64.x_sd_rr(c, 88, xmms, 14)
+    x86_64.x_sd_rr(c, 88, xmms, 15)
+    x86_64.x_add_ri(c, ri, 4)
+    x86_64.x_cmp_rr(c, ri, ctx.RAX)
+    i64 rel = vec_top - (c.code_len + 2)
+    if rel >= -128 and rel <= 127 {
+        x86_64.x_jcc_rel8(c, ctx.CC_LE, rel)
+    } else {
+        i64 jb = x86_64.x_jcc(c, ctx.CC_LE)
+        ctx.patch_rel32(c, jb, vec_top)
+    }
+
+    ctx.patch_rel32(c, j_skip, c.code_len)
+    x86_64.x_cmp_rr(c, ri, rlim)
+    xg_emit_jcc_lbl(c, ctx.CC_GE, exit_lbl)
+}
+
+private xg_emit_func(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 fl = c.ir_buf[fb + 11]
+    if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { return }
+
+    c.fn_code_off[fid] = c.code_len
+
+    x86_64_ra.ra_run_func(c, fid)
+
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 lc = c.ir_buf[fb + 10]
+    i64 ret_ty = c.ir_buf[fb + 4]
+    bool has_sret = types.ty_is_agg(c, ret_ty)
+
+    for l in 0..<lc {
+        c.g_pool[XG_LBLOFF + l]  = 0
+        c.g_pool[XG_LBLSEEN + l] = 0
+    }
+    c.g_pool[XG_JCNT]    = 0
+    c.g_pool[XG_OVF_CNT] = 0
+    c.g_pool[XG_BND_CNT] = 0
+    c.g_pool[XG_DIV_CNT] = 0
+
+    i64 sw_active = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_SW_ACTIVE]
+    i64 k_start = 0
+
+    if sw_active != 0 {
+        // Shrink-wrapped frameless fast path BEFORE saving any callee-saved registers
+        i64 cmp_k  = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_SW_CMP_K]
+        i64 ret_k  = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_SW_RET_K]
+        i64 slow_l = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_SW_SLOW_LBL]
+        i64 slow_k = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_SW_SLOW_K]
+
+        i64 cb = ir.IB_IN_BASE + (is + cmp_k) * 8
+        i64 cop = c.ir_buf[cb + 6]
+        i64 imm = c.g_pool[x86_64_ra.RA_VIVAL + c.ir_buf[cb + 4]]
+        i64 cc_fast = xg_cmp_cc(c, c.ir_buf[cb + 2], cop)
+        x86_64.x_cmp_ri(c, ctx.RDI, imm)
+        // Jump to slow path on inverted condition (using rel8 since fast path is only 4 bytes)
+        i64 rv = c.ir_buf[ir.IB_IN_BASE + (is + ret_k) * 8 + 3]
+        if c.g_pool[x86_64_ra.RA_VIMM + rv] != 0 {
+            xg_add_jfix(c, x86_64.x_jcc(c, cc_fast ^ 1), slow_l)
+            x86_64.x_mov_ri(c, ctx.RAX, c.g_pool[x86_64_ra.RA_VIVAL + rv])
+            x86_64.x_ret(c)
+        } else {
+            // Fast path is literally: mov rax, rdi (3 B) + ret (1 B) = 4 bytes -> 2-byte rel8
+            x86_64.x_jcc_rel8(c, cc_fast ^ 1, 4)
+            x86_64.x_mov_rr(c, ctx.RAX, ctx.RDI)
+            x86_64.x_ret(c)
+        }
+        // Slow path label + callee-saved prologue
+        c.g_pool[XG_LBLOFF + slow_l]  = c.code_len
+        c.g_pool[XG_LBLSEEN + slow_l] = 1
+        xg_emit_prologue(c)
+        k_start = slow_k + 1
+    } else {
+        xg_emit_prologue(c)
+        // Move incoming parameters to their assigned homes (conflict-free by x86_64_ra).
+        i64 reg_base = 0
+        if has_sret { reg_base = 1 }
+        for k in 0..<ic {
+            i64 b = ir.IB_IN_BASE + (is + k) * 8
+            i64 op = c.ir_buf[b]
+            if op == ir.OP_SRET_PTR {
+                xg_store_v(c, c.ir_buf[b + 1], ctx.RDI)
+            } elif op == ir.OP_PARAM {
+                i64 p = c.ir_buf[b + 6]
+                i64 v = c.ir_buf[b + 1]
+                i64 ridx = reg_base + p
+                if ridx < 6 {
+                    xg_store_v(c, v, x86_64_ra.ra_arg_reg(ridx))
+                } else {
+                    i64 off_up = 16 + (ridx - 6) * 8
+                    x86_64.x_load(c, ctx.RAX, ctx.RBP, off_up, 8)
+                    xg_store_v(c, v, ctx.RAX)
+                }
+            }
+        }
+    }
+
+    // Track fused PTR_ADD state for immediately following LOAD/STORE
+    i64 fptr_dst   = -1
+    i64 fptr_base  = -1
+    i64 fptr_idx   = -1
+    i64 fptr_scale = 1
+    // Track fused CMP state for immediately following BR
+    i64 fcmp_dst   = -1
+    i64 fcmp_ty    = 0
+    i64 fcmp_a     = -1
+    i64 fcmp_b     = -1
+    i64 fcmp_op    = 0
+
+    i64 k = k_start
+    while k < ic {
+        i64 b   = ir.IB_IN_BASE + (is + k) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        i64 ty  = c.ir_buf[b + 2]
+        i64 a   = c.ir_buf[b + 3]
+        i64 bv  = c.ir_buf[b + 4]
+        i64 aux = c.ir_buf[b + 6]
+
+        if op == ir.OP_NOP or op == ir.OP_ALLOCA or op == ir.OP_PARAM or op == ir.OP_SRET_PTR {
+            k += 1
+            continue
+        }
+        if op == ir.OP_CONST_I and dst >= 0 and c.g_pool[x86_64_ra.RA_VIMM + dst] != 0 {
+            k += 1
+            continue
+        }
+
+        if op == ir.OP_LABEL {
+            xg_try_simd_dot(c, is, ic, k, aux)
+            c.g_pool[XG_LBLOFF + aux]  = c.code_len
+            c.g_pool[XG_LBLSEEN + aux] = 1
+            k += 1
+            continue
+        }
+        if op == ir.OP_CONST_I {
+            i64 dr = ctx.RAX
+            if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+            x86_64.x_mov_ri(c, dr, aux)
+            xg_store_v(c, dst, dr)
+            k += 1
+            continue
+        }
+        if op == ir.OP_CONST_F {
+            i64 bits = aux
+            if ty == types.T_F32 { bits = ctx.f64_to_f32_bits(aux) }
+            if bits == 0 and dst >= 0 and c.g_pool[x86_64_ra.RA_VXMM + dst] >= 0 {
+                i64 dx = c.g_pool[x86_64_ra.RA_VXMM + dst]
+                x86_64.x_xorpd_xx(c, dx, dx)
+            } else {
+                x86_64.x_mov_ri(c, ctx.RAX, bits)
+                xg_store_v(c, dst, ctx.RAX)
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_CONST_STR {
+            i64 rp = xg_as_reg(c, a, ctx.RCX)
+            x86_64.x_lea_ro(c, ctx.RAX, aux)
+            x86_64.x_store(c, rp, 0, ctx.RAX, 8)
+            x86_64.x_mov_ri(c, ctx.RAX, c.ir_buf[b + 7])
+            x86_64.x_store(c, rp, 8, ctx.RAX, 8)
+            k += 1
+            continue
+        }
+        if op == ir.OP_SLOT_LOAD {
+            if c.g_pool[x86_64_ra.RA_SF + aux] != 0 {
+                i64 sx = c.g_pool[x86_64_ra.RA_SXMM + aux]
+                if sx >= 0 {
+                    xg_store_xmm(c, dst, sx)
+                } else {
+                    i64 dx = 0
+                    if dst >= 0 and c.g_pool[x86_64_ra.RA_VXMM + dst] >= 0 { dx = c.g_pool[x86_64_ra.RA_VXMM + dst] }
+                    if c.g_pool[x86_64_ra.RA_SF + aux] == 2 { x86_64.x_movss_ld(c, dx, ctx.RBP, c.g_pool[x86_64_ra.RA_SOFF + aux]) }
+                    else                                 { x86_64.x_movsd_ld(c, dx, ctx.RBP, c.g_pool[x86_64_ra.RA_SOFF + aux]) }
+                    xg_store_xmm(c, dst, dx)
+                }
+            } else {
+                i64 sr = c.g_pool[x86_64_ra.RA_SREG + aux]
+                if sr >= 0 {
+                    xg_store_v(c, dst, sr)
+                } else {
+                    i64 dr = ctx.RAX
+                    if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+                    x86_64.x_load(c, dr, ctx.RBP, c.g_pool[x86_64_ra.RA_SOFF + aux], 8)
+                    xg_store_v(c, dst, dr)
+                }
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_SLOT_STORE {
+            if c.g_pool[x86_64_ra.RA_SF + aux] != 0 {
+                i64 sx = c.g_pool[x86_64_ra.RA_SXMM + aux]
+                if sx >= 0 {
+                    xg_load_xmm(c, sx, a)
+                } else {
+                    i64 ax = xg_as_xmm(c, a, 0)
+                    if c.g_pool[x86_64_ra.RA_SF + aux] == 2 { x86_64.x_movss_st(c, ctx.RBP, c.g_pool[x86_64_ra.RA_SOFF + aux], ax) }
+                    else                                 { x86_64.x_movsd_st(c, ctx.RBP, c.g_pool[x86_64_ra.RA_SOFF + aux], ax) }
+                }
+            } else {
+                i64 sr = c.g_pool[x86_64_ra.RA_SREG + aux]
+                if sr >= 0 {
+                    xg_load_v(c, sr, a)
+                } else {
+                    i64 ra = xg_as_reg(c, a, ctx.RAX)
+                    x86_64.x_store(c, ctx.RBP, c.g_pool[x86_64_ra.RA_SOFF + aux], ra, 8)
+                }
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_PTR_ADD {
+            if c.g_pool[x86_64_ra.RA_FUSED + k] == 2 {
+                fptr_dst   = dst
+                fptr_base  = a
+                fptr_idx   = bv
+                fptr_scale = aux
+                k += 1
+                continue
+            }
+            i64 dr = ctx.RAX
+            if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+            if aux == 1 or aux == 2 or aux == 4 or aux == 8 {
+                i64 rb = xg_as_reg(c, a, ctx.RAX)
+                i64 ri = xg_as_reg(c, bv, ctx.RCX)
+                x86_64.x_lea_sib(c, dr, rb, ri, aux, 0)
+            } else {
+                i64 ri = xg_as_reg(c, bv, ctx.RCX)
+                x86_64.x_imul_rri(c, ctx.RCX, ri, aux)
+                i64 rb = xg_as_reg(c, a, ctx.RAX)
+                x86_64.x_lea_sib(c, dr, rb, ctx.RCX, 1, 0)
+            }
+            xg_store_v(c, dst, dr)
+            k += 1
+            continue
+        }
+        if op == ir.OP_LOAD {
+            if a == fptr_dst and aux == 0 {
+                i64 rb = xg_as_reg(c, fptr_base, ctx.RAX)
+                i64 ri = xg_as_reg(c, fptr_idx, ctx.RCX)
+                fptr_dst = -1
+                if types.ty_is_float(c, ty) {
+                    i64 dx = 0
+                    if dst >= 0 and c.g_pool[x86_64_ra.RA_VXMM + dst] >= 0 { dx = c.g_pool[x86_64_ra.RA_VXMM + dst] }
+                    if ty == types.T_F32 { x86_64.x_movss_ld_sib(c, dx, rb, ri, fptr_scale, 0) }
+                    else                 { x86_64.x_movsd_ld_sib(c, dx, rb, ri, fptr_scale, 0) }
+                    xg_store_xmm(c, dst, dx)
+                } else {
+                    i64 dr = ctx.RAX
+                    if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+                    i64 sz = types.ty_size(c, ty)
+                    if types.ty_is_signed(c, ty) { x86_64.x_load_sib_s(c, dr, rb, ri, fptr_scale, sz) }
+                    else                         { x86_64.x_load_sib_u(c, dr, rb, ri, fptr_scale, sz) }
+                    xg_store_v(c, dst, dr)
+                }
+                k += 1
+                continue
+            }
+            i64 rp = xg_as_reg(c, a, ctx.RCX)
+            if types.ty_is_float(c, ty) {
+                i64 dx = 0
+                if dst >= 0 and c.g_pool[x86_64_ra.RA_VXMM + dst] >= 0 { dx = c.g_pool[x86_64_ra.RA_VXMM + dst] }
+                if ty == types.T_F32 { x86_64.x_movss_ld(c, dx, rp, aux) }
+                else                 { x86_64.x_movsd_ld(c, dx, rp, aux) }
+                xg_store_xmm(c, dst, dx)
+            } else {
+                i64 dr = ctx.RAX
+                if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+                i64 sz = types.ty_size(c, ty)
+                if types.ty_is_signed(c, ty) { x86_64.x_load_sx(c, dr, rp, aux, sz) }
+                else                         { x86_64.x_load_zx(c, dr, rp, aux, sz) }
+                xg_store_v(c, dst, dr)
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_STORE {
+            i64 sz = types.ty_size(c, ty)
+            if a == fptr_dst and aux == 0 {
+                i64 rb = xg_as_reg(c, fptr_base, ctx.RAX)
+                i64 ri = xg_as_reg(c, fptr_idx, ctx.RCX)
+                fptr_dst = -1
+                if types.ty_is_float(c, ty) {
+                    i64 vx = xg_as_xmm(c, bv, 0)
+                    if ty == types.T_F32 { x86_64.x_movss_st_sib(c, rb, ri, fptr_scale, 0, vx) }
+                    else                 { x86_64.x_movsd_st_sib(c, rb, ri, fptr_scale, 0, vx) }
+                } elif sz == 1 and bv >= 0 and c.g_pool[x86_64_ra.RA_VIMM + bv] != 0 {
+                    // Single 4-byte instruction: mov byte [base + idx*scale], imm8 (Sieve inner loop)
+                    x86_64.x_store_sib_imm8(c, rb, ri, fptr_scale, c.g_pool[x86_64_ra.RA_VIVAL + bv])
+                } else {
+                    i64 rv = xg_as_reg(c, bv, ctx.RDX)
+                    x86_64.x_store_sib(c, rb, ri, fptr_scale, rv, sz)
+                }
+                k += 1
+                continue
+            }
+            i64 rp = xg_as_reg(c, a, ctx.RCX)
+            if types.ty_is_float(c, ty) {
+                i64 vx = xg_as_xmm(c, bv, 0)
+                if ty == types.T_F32 { x86_64.x_movss_st(c, rp, aux, vx) }
+                else                 { x86_64.x_movsd_st(c, rp, aux, vx) }
+            } else {
+                i64 rv = xg_as_reg(c, bv, ctx.RAX)
+                x86_64.x_store_sz(c, rp, aux, rv, sz)
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_MEMCPY {
+            xg_load_pair(c, ctx.RDI, a, ctx.RSI, bv)
+            x86_64.emit_copy_agg(c, ctx.RDI, ctx.RSI, aux)
+            k += 1
+            continue
+        }
+        if op == ir.OP_MEMZERO {
+            xg_load_v(c, ctx.RDI, a)
+            x86_64.x_mov_ri(c, ctx.RCX, aux)
+            x86_64.x_mov_ri(c, ctx.RAX, 0)
+            ctx.e8(c, 243)
+            ctx.e8(c, 170)
+            k += 1
+            continue
+        }
+        if op == ir.OP_PTR_OFF {
+            i64 dr = ctx.RAX
+            if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+            i64 ra = xg_as_reg(c, a, dr)
+            if aux != 0 { x86_64.x_lea(c, dr, ra, aux) }
+            else        { x86_64.x_mov_rr(c, dr, ra) }
+            xg_store_v(c, dst, dr)
+            k += 1
+            continue
+        }
+        if op >= ir.OP_ADD and op <= ir.OP_SHR {
+            xg_emit_arith(c, b)
+            k += 1
+            continue
+        }
+        if op == ir.OP_NEG {
+            if types.ty_is_float(c, ty) {
+                xg_load_v(c, ctx.RAX, a)
+                if ty == types.T_F32 {
+                    x86_64.x_mov_ri(c, ctx.RCX, 0x80000000)
+                } else {
+                    x86_64.x_mov_ri(c, ctx.RCX, 1)
+                    x86_64.x_shl_ri(c, ctx.RCX, 63)
+                }
+                x86_64.x_xor_rr(c, ctx.RAX, ctx.RCX)
+                xg_store_v(c, dst, ctx.RAX)
+            } else {
+                i64 dr = ctx.RAX
+                if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+                xg_load_v(c, dr, a)
+                x86_64.x_neg(c, dr)
+                xg_norm_int(c, dr, ty)
+                xg_store_v(c, dst, dr)
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_NOT {
+            i64 ra = xg_as_reg(c, a, ctx.RAX)
+            i64 dr = ctx.RAX
+            if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+            x86_64.x_test_rr(c, ra, ra)
+            x86_64.x_setcc(c, ctx.CC_E, dr)
+            xg_store_v(c, dst, dr)
+            k += 1
+            continue
+        }
+        if op == ir.OP_BITNOT {
+            i64 dr = ctx.RAX
+            if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+            xg_load_v(c, dr, a)
+            x86_64.x_not(c, dr)
+            xg_norm_int(c, dr, ty)
+            xg_store_v(c, dst, dr)
+            k += 1
+            continue
+        }
+        if op == ir.OP_CMP {
+            if c.g_pool[x86_64_ra.RA_FUSED + k] == 1 {
+                fcmp_dst = dst
+                fcmp_ty  = ty
+                fcmp_a   = a
+                fcmp_b   = bv
+                fcmp_op  = aux
+                k += 1
+                continue
+            }
+            xg_emit_cmp_flags(c, ty, a, bv)
+            i64 cc = xg_cmp_cc(c, ty, aux)
+            i64 dr = ctx.RAX
+            if dst >= 0 and c.g_pool[x86_64_ra.RA_VREG + dst] >= 0 { dr = c.g_pool[x86_64_ra.RA_VREG + dst] }
+            x86_64.x_setcc(c, cc, dr)
+            xg_store_v(c, dst, dr)
+            k += 1
+            continue
+        }
+        if op == ir.OP_CAST {
+            xg_emit_cast(c, dst, ty, aux, a)
+            k += 1
+            continue
+        }
+        if op == ir.OP_JMP {
+            i64 nl = xg_next_label(c, is, ic, k)
+            if aux != nl { xg_emit_jmp_lbl(c, aux) }
+            k += 1
+            continue
+        }
+        if op == ir.OP_BR {
+            i64 t_lbl = aux
+            i64 f_lbl = c.ir_buf[b + 7]
+            i64 nl = xg_next_label(c, is, ic, k)
+            i64 cc = ctx.CC_NE
+            bool is_flt_cmp = false
+            if a == fcmp_dst {
+                xg_emit_cmp_flags(c, fcmp_ty, fcmp_a, fcmp_b)
+                cc = xg_cmp_cc(c, fcmp_ty, fcmp_op)
+                is_flt_cmp = types.ty_is_float(c, fcmp_ty)
+                fcmp_dst = -1
+            } else {
+                i64 ra = xg_as_reg(c, a, ctx.RAX)
+                x86_64.x_test_rr(c, ra, ra)
+            }
+            if f_lbl == nl {
+                xg_emit_jcc_lbl(c, cc, t_lbl)
+            } elif t_lbl == nl and !is_flt_cmp {
+                xg_emit_jcc_lbl(c, cc ^ 1, f_lbl)
+            } else {
+                xg_emit_jcc_lbl(c, cc, t_lbl)
+                xg_emit_jmp_lbl(c, f_lbl)
+            }
+            k += 1
+            continue
+        }
+        if op == ir.OP_RET {
+            if a >= 0 { xg_load_v(c, ctx.RAX, a) }
+            xg_emit_epilogue(c)
+            k += 1
+            continue
+        }
+        if op == ir.OP_TRAP {
+            if aux == ir.TRAP_ASSERT     { x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_ASSERT]) }
+            elif aux == ir.TRAP_BOUNDS   { x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_BND]) }
+            elif aux == ir.TRAP_OVERFLOW { x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_OVF]) }
+            else                         { x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_DIV0]) }
+            k += 1
+            continue
+        }
+        if op == ir.OP_BOUNDS {
+            i64 ra = xg_as_reg(c, a, ctx.RAX)
+            if bv >= 0 and c.g_pool[x86_64_ra.RA_VIMM + bv] != 0 {
+                x86_64.x_cmp_ri(c, ra, c.g_pool[x86_64_ra.RA_VIVAL + bv])
+            } else {
+                i64 rb = xg_as_reg(c, bv, ctx.RCX)
+                x86_64.x_cmp_rr(c, ra, rb)
+            }
+            xg_add_bnd(c, ctx.CC_AE)
+            k += 1
+            continue
+        }
+        if op == ir.OP_STR_EQ {
+            xg_load_pair(c, ctx.RDI, a, ctx.RSI, bv)
+            if aux == 4 { x86_64.x_call_at(c, c.g_pool[x86_64.RT_UTF32_EQ]) }
+            else        { x86_64.x_call_at(c, c.rt_str_eq) }
+            xg_store_v(c, dst, ctx.RAX)
+            k += 1
+            continue
+        }
+        if op == ir.OP_PRINT {
+            xg_emit_print(c, ty, a, aux)
+            k += 1
+            continue
+        }
+        if op == ir.OP_BUILTIN {
+            xg_emit_builtin(c, b)
+            k += 1
+            continue
+        }
+        if op == ir.OP_CALL {
+            xg_emit_call(c, b)
+            k += 1
+            continue
+        }
+        if op == ir.OP_CALL_EXT {
+            if c.target_os != ctx.OS_LINUX { ctx.fail("extern FFI is only supported on x86_64-linux") }
+            xg_emit_call_ext(c, b)
+            k += 1
+            continue
+        }
+        if op == ir.OP_SPAWN {
+            if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.spawn is not supported on freestanding") }
+            xg_load_v(c, ctx.RSI, a)
+            x86_64.x_lea_fn(c, ctx.RDI, aux)
+            x86_64.x_call_at(c, c.g_pool[x86_64.RT_THREAD_SPAWN])
+            xg_store_v(c, dst, ctx.RAX)
+            k += 1
+            continue
+        }
+        k += 1
+    }
+
+    // Emit cold out-of-line panic stubs at end of function (zero hot-path jmp/call overhead)
+    i64 ovf_cnt = c.g_pool[XG_OVF_CNT]
+    if ovf_cnt > 0 {
+        i64 tgt = c.code_len
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_OVF])
+        for i in 0..<ovf_cnt { ctx.patch_rel32(c, c.g_pool[XG_OVF_FIX + i], tgt) }
+    }
+    i64 bnd_cnt = c.g_pool[XG_BND_CNT]
+    if bnd_cnt > 0 {
+        i64 tgt = c.code_len
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_BND])
+        for i in 0..<bnd_cnt { ctx.patch_rel32(c, c.g_pool[XG_BND_FIX + i], tgt) }
+    }
+    i64 div_cnt = c.g_pool[XG_DIV_CNT]
+    if div_cnt > 0 {
+        i64 tgt = c.code_len
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_PANIC_DIV0])
+        for i in 0..<div_cnt { ctx.patch_rel32(c, c.g_pool[XG_DIV_FIX + i], tgt) }
+    }
+
+    // Patch intra-function forward label branches
+    i64 jcnt = c.g_pool[XG_JCNT]
+    for ji in 0..<jcnt {
+        i64 poff = c.g_pool[XG_JFIX + ji * 2]
+        i64 lbl  = c.g_pool[XG_JFIX + ji * 2 + 1]
+        ctx.patch_rel32(c, poff, c.g_pool[XG_LBLOFF + lbl])
+    }
+}
+
+x64_compile_ir(*ctx.Ctx c, *mem.Arena arena, ascii asm_path) {
+    c.main_fn_id = c.ir_buf[ir.IB_MAIN_FN]
+    x86_64_os.x64_emit_os_runtime(c)
+    if i64(asm_path.len) > 0 {
+        tools.tools_assemble_asm(c, arena, asm_path)
+    }
+    i64 n = c.ir_buf[ir.IB_FN_CNT]
+    for fid in 0..<n {
+        xg_emit_func(c, fid)
+    }
+}

@@ -1,0 +1,1385 @@
+// AArch64 (ARM64) machine-code backend (Linux and freestanding).
+
+import frontend/ctx
+import frontend/types
+import ir/ir
+import backend/format/format
+import mem
+
+// AArch64 Registers
+const i64 A64_X0  = 0
+const i64 A64_X1  = 1
+const i64 A64_X2  = 2
+const i64 A64_X3  = 3
+const i64 A64_X4  = 4
+const i64 A64_X5  = 5
+const i64 A64_X6  = 6
+const i64 A64_X7  = 7
+const i64 A64_X8  = 8
+const i64 A64_X9  = 9
+const i64 A64_X10 = 10
+const i64 A64_X11 = 11
+const i64 A64_X12 = 12
+const i64 A64_X13 = 13
+const i64 A64_X14 = 14
+const i64 A64_X15 = 15
+const i64 A64_X16 = 16
+const i64 A64_X19 = 19
+const i64 A64_X20 = 20
+const i64 A64_X21 = 21
+const i64 A64_X22 = 22
+const i64 A64_X23 = 23
+const i64 A64_FP  = 29
+const i64 A64_LR  = 30
+const i64 A64_SP  = 31
+const i64 A64_XZR = 31
+
+// Condition codes
+const i64 A64_EQ = 0
+const i64 A64_NE = 1
+const i64 A64_CS = 2
+const i64 A64_CC = 3
+const i64 A64_MI = 4
+const i64 A64_HI = 8
+const i64 A64_LS = 9
+const i64 A64_GE = 10
+const i64 A64_LT = 11
+const i64 A64_GT = 12
+const i64 A64_LE = 13
+
+// Scratch pools in c.g_pool[100000..] (zero overlap with IR 0..89999)
+const i64 AG_VOFF   = 100000
+const i64 AG_VISALL = 120000
+const i64 AG_SLOC   = 140000
+const i64 AG_LBLOFF = 150000
+const i64 AG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind(0=B,1=B.cond), cond]
+const i64 AG_RFREG  = 200000 // up to 16384 rodata reloc dest regs
+const i64 AG_BFREG  = 220000 // up to 1024 bss reloc dest regs
+
+// ===== AArch64 32-bit Instruction Encoder =====
+
+private a64_w(*ctx.Ctx c, i64 insn) {
+    ctx.e32(c, insn)
+}
+
+private a64_patch_w(*ctx.Ctx c, i64 off, i64 insn) {
+    ctx.patch32(c, off, insn)
+}
+
+private a64_stp_pre(*ctx.Ctx c, i64 r1, i64 r2) {
+    a64_w(c, 0xA9BF0000 | ((r2 & 31) << 10) | (31 << 5) | (r1 & 31))
+}
+
+private a64_ldp_post(*ctx.Ctx c, i64 r1, i64 r2) {
+    a64_w(c, 0xA8C10000 | ((r2 & 31) << 10) | (31 << 5) | (r1 & 31))
+}
+
+private a64_ret(*ctx.Ctx c) { a64_w(c, 0xD65F03C0) }
+
+private a64_svc(*ctx.Ctx c, i64 nr) {
+    a64_mov_imm(c, A64_X8, nr)
+    a64_w(c, 0xD4000001) // svc #0
+}
+
+private a64_mov_rr(*ctx.Ctx c, i64 rd, i64 rm) {
+    if rd == rm { return }
+    if rd == A64_SP or rm == A64_SP {
+        a64_w(c, 0x91000000 | ((rm & 31) << 5) | (rd & 31))
+    } else {
+        a64_w(c, 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31))
+    }
+}
+
+private a64_mov_imm(*ctx.Ctx c, i64 rd, i64 imm) {
+    i64 w0 = imm & 65535
+    a64_w(c, 0xD2800000 | (w0 << 5) | (rd & 31))
+    i64 w1 = (imm >> 16) & 65535
+    if w1 != 0 { a64_w(c, 0xF2A00000 | (w1 << 5) | (rd & 31)) }
+    i64 w2 = (imm >> 32) & 65535
+    if w2 != 0 { a64_w(c, 0xF2C00000 | (w2 << 5) | (rd & 31)) }
+    i64 w3 = (imm >> 48) & 65535
+    if w3 != 0 { a64_w(c, 0xF2E00000 | (w3 << 5) | (rd & 31)) }
+}
+
+private a64_add_rr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) {
+    a64_w(c, 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+private a64_sub_rr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) {
+    a64_w(c, 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+private a64_add_imm(*ctx.Ctx c, i64 rd, i64 rn, i64 imm) {
+    if imm == 0 {
+        a64_mov_rr(c, rd, rn)
+        return
+    }
+    if imm > 0 and imm < 4096 {
+        a64_w(c, 0x91000000 | ((imm & 4095) << 10) | ((rn & 31) << 5) | (rd & 31))
+    } elif imm < 0 and (0 - imm) < 4096 {
+        a64_w(c, 0xD1000000 | (((0 - imm) & 4095) << 10) | ((rn & 31) << 5) | (rd & 31))
+    } else {
+        a64_mov_imm(c, A64_X12, imm)
+        if rd == A64_SP or rn == A64_SP {
+            // ADD Xd/SP, Xn/SP, X12 (extended register UXTX)
+            a64_w(c, 0x8B206000 | (A64_X12 << 16) | ((rn & 31) << 5) | (rd & 31))
+        } else {
+            a64_add_rr(c, rd, rn, A64_X12)
+        }
+    }
+}
+
+private a64_mul(*ctx.Ctx c, i64 rd, i64 rn, i64 rm)  { a64_w(c, 0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_sdiv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC00C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_udiv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC00800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_msub(*ctx.Ctx c, i64 rd, i64 rn, i64 rm, i64 ra) {
+    a64_w(c, 0x9B008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+
+private a64_and(*ctx.Ctx c, i64 rd, i64 rn, i64 rm)  { a64_w(c, 0x8A000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_orr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm)  { a64_w(c, 0xAA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_eor(*ctx.Ctx c, i64 rd, i64 rn, i64 rm)  { a64_w(c, 0xCA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_mvn(*ctx.Ctx c, i64 rd, i64 rm)          { a64_w(c, 0xAA2003E0 | ((rm & 31) << 16) | (rd & 31)) }
+private a64_lslv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC02000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_lsrv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC02400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_asrv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC02800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_cmp(*ctx.Ctx c, i64 rn, i64 rm)          { a64_w(c, 0xEB00001F | ((rm & 31) << 16) | ((rn & 31) << 5)) }
+private a64_cset(*ctx.Ctx c, i64 rd, i64 cond)       { a64_w(c, 0x9A9F07E0 | (((cond ^ 1) & 15) << 12) | (rd & 31)) }
+
+private a64_norm_int(*ctx.Ctx c, i64 r, i64 ty) {
+    i64 sz = types.ty_size(c, ty)
+    if sz >= 8 { return }
+    bool sgn = types.ty_is_signed(c, ty)
+    if sz == 1 {
+        if sgn { a64_w(c, 0x93401C00 | ((r & 31) << 5) | (r & 31)) }
+        else   { a64_w(c, 0xD3401C00 | ((r & 31) << 5) | (r & 31)) }
+    } elif sz == 2 {
+        if sgn { a64_w(c, 0x93403C00 | ((r & 31) << 5) | (r & 31)) }
+        else   { a64_w(c, 0xD3403C00 | ((r & 31) << 5) | (r & 31)) }
+    } elif sz == 4 {
+        if sgn { a64_w(c, 0x93407C00 | ((r & 31) << 5) | (r & 31)) }
+        else   { a64_w(c, 0xD3407C00 | ((r & 31) << 5) | (r & 31)) }
+    }
+}
+
+private a64_ldr(*ctx.Ctx c, i64 rt, i64 rn, i64 off, i64 sz, bool sgn) {
+    i64 base = rn
+    i64 d = off
+    i64 max_d = 4095 * sz
+    if d < 0 or d > max_d or (d & (sz - 1)) != 0 {
+        a64_add_imm(c, A64_X11, rn, d)
+        base = A64_X11
+        d = 0
+    }
+    i64 imm12 = (d / sz) & 4095
+    if sz == 1 {
+        if sgn { a64_w(c, 0x39800000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+        else   { a64_w(c, 0x39400000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+    } elif sz == 2 {
+        if sgn { a64_w(c, 0x79800000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+        else   { a64_w(c, 0x79400000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+    } elif sz == 4 {
+        if sgn { a64_w(c, 0xB9800000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+        else   { a64_w(c, 0xB9400000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+    } else {
+        a64_w(c, 0xF9400000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31))
+    }
+}
+
+private a64_str(*ctx.Ctx c, i64 rt, i64 rn, i64 off, i64 sz) {
+    i64 base = rn
+    i64 d = off
+    i64 max_d = 4095 * sz
+    if d < 0 or d > max_d or (d & (sz - 1)) != 0 {
+        a64_add_imm(c, A64_X11, rn, d)
+        base = A64_X11
+        d = 0
+    }
+    i64 imm12 = (d / sz) & 4095
+    if sz == 1      { a64_w(c, 0x39000000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+    elif sz == 2    { a64_w(c, 0x79000000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+    elif sz == 4    { a64_w(c, 0xB9000000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+    else            { a64_w(c, 0xF9000000 | (imm12 << 10) | ((base & 31) << 5) | (rt & 31)) }
+}
+
+private i64 a64_b_ph(*ctx.Ctx c) {
+    i64 p = c.code_len
+    a64_w(c, 0x14000000)
+    return p
+}
+
+private i64 a64_bl_ph(*ctx.Ctx c) {
+    i64 p = c.code_len
+    a64_w(c, 0x94000000)
+    return p
+}
+
+private a64_bl_at(*ctx.Ctx c, i64 target) {
+    i64 rel = (target - c.code_len) >> 2
+    a64_w(c, 0x94000000 | (rel & 0x03FFFFFF))
+}
+
+private a64_patch_b(*ctx.Ctx c, i64 patch_off, i64 target, bool is_bl) {
+    i64 rel = (target - patch_off) >> 2
+    i64 op = 0x14000000
+    if is_bl { op = 0x94000000 }
+    a64_patch_w(c, patch_off, op | (rel & 0x03FFFFFF))
+}
+
+private a64_patch_bcond(*ctx.Ctx c, i64 patch_off, i64 target, i64 cond) {
+    i64 rel = (target - patch_off) >> 2
+    a64_patch_w(c, patch_off, 0x54000000 | ((rel & 0x7FFFF) << 5) | (cond & 15))
+}
+
+private i64 a64_cbz_ph(*ctx.Ctx c, i64 rt) {
+    i64 p = c.code_len
+    a64_w(c, 0xB4000000 | (rt & 31))
+    return p
+}
+
+private a64_patch_cbz(*ctx.Ctx c, i64 patch_off, i64 target, i64 rt, bool is_nz) {
+    i64 rel = (target - patch_off) >> 2
+    i64 op = 0xB4000000
+    if is_nz { op = 0xB5000000 }
+    a64_patch_w(c, patch_off, op | ((rel & 0x7FFFF) << 5) | (rt & 31))
+}
+
+private a64_lea_ro(*ctx.Ctx c, i64 rd, i64 ro_off) {
+    c.rf_patch[c.rf_cnt] = c.code_len
+    c.rf_ro[c.rf_cnt]    = ro_off
+    c.g_pool[AG_RFREG + c.rf_cnt] = rd
+    c.rf_cnt += 1
+    a64_w(c, 0x90000000 | (rd & 31))
+    a64_w(c, 0x91000000 | ((rd & 31) << 5) | (rd & 31))
+}
+
+private a64_lea_bss(*ctx.Ctx c, i64 rd, i64 boff) {
+    c.bf_patch[c.bf_cnt] = c.code_len
+    c.bf_off[c.bf_cnt]   = boff
+    c.g_pool[AG_BFREG + c.bf_cnt] = rd
+    c.bf_cnt += 1
+    a64_w(c, 0x90000000 | (rd & 31))
+    a64_w(c, 0x91000000 | ((rd & 31) << 5) | (rd & 31))
+}
+
+// ===== ARM64 Multi-OS Runtime =====
+
+private a64_emit_runtime(*ctx.Ctx c) {
+    c.ro_nl    = ctx.ro_add_str(c, "\n")
+    c.ro_space = ctx.ro_add_str(c, " ")
+    i64 ro_minus = ctx.ro_add_str(c, "-")
+    i64 ro_dot   = ctx.ro_add_str(c, ".")
+    i64 ro_true  = ctx.ro_add_str(c, "true")
+    i64 ro_false = ctx.ro_add_str(c, "false")
+    i64 ro_panic = ctx.ro_add_str(c, "PANIC: runtime trap\n")
+
+    // Linux AArch64 syscall numbers
+    i64 sys_read    = 63
+    i64 sys_write   = 64
+    i64 sys_close   = 57
+    i64 sys_lseek   = 62
+    i64 sys_openat  = 56
+    i64 sys_mmap    = 222
+    i64 sys_munmap  = 215
+    i64 sys_exit    = 93
+    i64 sys_clock   = 113
+    i64 at_fdcwd    = -100
+    i64 o_wrcrtr    = 0x241
+    i64 map_anon    = 0x22
+    i64 clock_mono  = 1
+
+    // __rt_exit(x0=code)
+    c.rt_os_exit = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_w(c, 0xD503205F) // wfi
+        a64_patch_b(c, a64_b_ph(c), c.rt_os_exit, false)
+    } else {
+        a64_svc(c, sys_exit)
+        a64_ret(c)
+    }
+
+    // __rt_write(x0=ptr, x1=len)
+    c.rt_write = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_ret(c)
+    } else {
+        a64_mov_rr(c, A64_X2, A64_X1)
+        a64_mov_rr(c, A64_X1, A64_X0)
+        a64_mov_imm(c, A64_X0, 1)
+        a64_svc(c, sys_write)
+        a64_ret(c)
+    }
+
+    // __rt_panic()
+    c.rt_panic = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_w(c, 0xD4200020) // brk #1
+    } else {
+        a64_lea_ro(c, A64_X1, ro_panic)
+        a64_mov_imm(c, A64_X2, 20)
+        a64_mov_imm(c, A64_X0, 2)
+        a64_svc(c, sys_write)
+        a64_mov_imm(c, A64_X0, 1)
+        a64_patch_b(c, a64_b_ph(c), c.rt_os_exit, false)
+    }
+
+    // __rt_print_u64(x0=val)
+    c.rt_print_u64 = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_add_imm(c, A64_SP, A64_SP, -32)
+    a64_add_imm(c, A64_X1, A64_SP, 32)
+    a64_mov_imm(c, A64_X2, 10)
+    i64 pu_lp = c.code_len
+    a64_udiv(c, A64_X3, A64_X0, A64_X2)
+    a64_msub(c, A64_X4, A64_X3, A64_X2, A64_X0)
+    a64_add_imm(c, A64_X4, A64_X4, 48)
+    a64_add_imm(c, A64_X1, A64_X1, -1)
+    a64_str(c, A64_X4, A64_X1, 0, 1)
+    a64_mov_rr(c, A64_X0, A64_X3)
+    i64 pu_j = a64_cbz_ph(c, A64_X0)
+    a64_patch_cbz(c, pu_j, pu_lp, A64_X0, true)
+    a64_mov_rr(c, A64_X0, A64_X1)
+    a64_add_imm(c, A64_X2, A64_SP, 32)
+    a64_sub_rr(c, A64_X1, A64_X2, A64_X0)
+    a64_bl_at(c, c.rt_write)
+    a64_add_imm(c, A64_SP, A64_SP, 32)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_print_i64(x0=val)
+    c.rt_print_i64 = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_mov_rr(c, A64_X19, A64_X0)
+    a64_cmp(c, A64_X19, A64_XZR)
+    i64 pi_ge = c.code_len
+    a64_w(c, 0x54000000)
+    a64_lea_ro(c, A64_X0, ro_minus)
+    a64_mov_imm(c, A64_X1, 1)
+    a64_bl_at(c, c.rt_write)
+    a64_sub_rr(c, A64_X19, A64_XZR, A64_X19)
+    a64_patch_bcond(c, pi_ge, c.code_len, A64_GE)
+    a64_mov_rr(c, A64_X0, A64_X19)
+    a64_bl_at(c, c.rt_print_u64)
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_print_bool(x0=val)
+    c.rt_print_bool = c.code_len
+    i64 pb_f = a64_cbz_ph(c, A64_X0)
+    a64_lea_ro(c, A64_X0, ro_true)
+    a64_mov_imm(c, A64_X1, 4)
+    a64_patch_b(c, a64_b_ph(c), c.rt_write, false)
+    a64_patch_cbz(c, pb_f, c.code_len, A64_X0, false)
+    a64_lea_ro(c, A64_X0, ro_false)
+    a64_mov_imm(c, A64_X1, 5)
+    a64_patch_b(c, a64_b_ph(c), c.rt_write, false)
+
+    // __rt_print_f64(x0=bits)
+    c.rt_print_f64 = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_add_imm(c, A64_SP, A64_SP, -16)
+    a64_mov_rr(c, A64_X19, A64_X0)
+    a64_cmp(c, A64_X19, A64_XZR)
+    i64 fp_ge = c.code_len
+    a64_w(c, 0x54000000)
+    a64_lea_ro(c, A64_X0, ro_minus)
+    a64_mov_imm(c, A64_X1, 1)
+    a64_bl_at(c, c.rt_write)
+    a64_mov_imm(c, A64_X9, 0x7FFFFFFFFFFFFFFF)
+    a64_and(c, A64_X19, A64_X19, A64_X9)
+    a64_patch_bcond(c, fp_ge, c.code_len, A64_GE)
+    a64_w(c, 0x9E670000 | (A64_X19 << 5) | 0) // FMOV D0, X19
+    a64_w(c, 0x9E780000 | A64_X20)            // FCVTZS X20, D0
+    a64_mov_rr(c, A64_X0, A64_X20)
+    a64_bl_at(c, c.rt_print_u64)
+    a64_lea_ro(c, A64_X0, ro_dot)
+    a64_mov_imm(c, A64_X1, 1)
+    a64_bl_at(c, c.rt_write)
+    a64_w(c, 0x9E670000 | (A64_X19 << 5) | 0) // FMOV D0, X19
+    a64_w(c, 0x9E620000 | (A64_X20 << 5) | 1) // SCVTF D1, X20
+    a64_w(c, 0x1E613800)                      // FSUB D0, D0, D1
+    a64_mov_imm(c, A64_X9, 1000000)
+    a64_w(c, 0x9E620000 | (A64_X9 << 5) | 1)  // SCVTF D1, X9
+    a64_w(c, 0x1E610800)                      // FMUL D0, D0, D1
+    a64_w(c, 0x9E780000 | A64_X9)             // FCVTZS X9, D0
+    a64_mov_imm(c, A64_X10, 10)
+    a64_mov_imm(c, A64_X13, 6)
+    a64_add_imm(c, A64_X14, A64_SP, 6)
+    i64 fdl = c.code_len
+    a64_udiv(c, A64_X15, A64_X9, A64_X10)
+    a64_msub(c, A64_X1, A64_X15, A64_X10, A64_X9)
+    a64_add_imm(c, A64_X1, A64_X1, 48)
+    a64_add_imm(c, A64_X14, A64_X14, -1)
+    a64_str(c, A64_X1, A64_X14, 0, 1)
+    a64_mov_rr(c, A64_X9, A64_X15)
+    a64_add_imm(c, A64_X13, A64_X13, -1)
+    i64 fdj = a64_cbz_ph(c, A64_X13)
+    a64_patch_cbz(c, fdj, fdl, A64_X13, true)
+    a64_mov_rr(c, A64_X0, A64_SP)
+    a64_mov_imm(c, A64_X1, 6)
+    a64_bl_at(c, c.rt_write)
+    a64_add_imm(c, A64_SP, A64_SP, 16)
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_str_eq(x0=a_ptr, x1=b_ptr, x2=elem_size) -> x0
+    c.rt_str_eq = c.code_len
+    a64_ldr(c, A64_X9, A64_X0, 8, 8, false)
+    a64_ldr(c, A64_X10, A64_X1, 8, 8, false)
+    a64_cmp(c, A64_X9, A64_X10)
+    i64 seq_ne = c.code_len
+    a64_w(c, 0x54000000)
+    a64_mul(c, A64_X9, A64_X9, A64_X2)
+    a64_ldr(c, A64_X10, A64_X0, 0, 8, false)
+    a64_ldr(c, A64_X13, A64_X1, 0, 8, false)
+    i64 seq_lp = c.code_len
+    i64 seq_yes = a64_cbz_ph(c, A64_X9)
+    a64_ldr(c, A64_X14, A64_X10, 0, 1, false)
+    a64_ldr(c, A64_X15, A64_X13, 0, 1, false)
+    a64_cmp(c, A64_X14, A64_X15)
+    i64 seq_no = c.code_len
+    a64_w(c, 0x54000000)
+    a64_add_imm(c, A64_X10, A64_X10, 1)
+    a64_add_imm(c, A64_X13, A64_X13, 1)
+    a64_add_imm(c, A64_X9, A64_X9, -1)
+    a64_patch_b(c, a64_b_ph(c), seq_lp, false)
+    a64_patch_cbz(c, seq_yes, c.code_len, A64_X9, false)
+    a64_mov_imm(c, A64_X0, 1)
+    a64_ret(c)
+    a64_patch_bcond(c, seq_ne, c.code_len, A64_NE)
+    a64_patch_bcond(c, seq_no, c.code_len, A64_NE)
+    a64_mov_imm(c, A64_X0, 0)
+    a64_ret(c)
+
+    // __rt_arena_alloc(x0=dst_slice, x1=arena_ptr, x2=count, x3=elem_size) (zero-filled)
+    c.rt_arena_alloc = c.code_len
+    a64_mul(c, A64_X9, A64_X2, A64_X3)
+    a64_ldr(c, A64_X10, A64_X1, 8, 8, false)
+    a64_add_imm(c, A64_X10, A64_X10, 7)
+    a64_mov_imm(c, A64_X13, -8)
+    a64_and(c, A64_X10, A64_X10, A64_X13)
+    a64_add_rr(c, A64_X14, A64_X10, A64_X9)
+    a64_ldr(c, A64_X15, A64_X1, 16, 8, false)
+    a64_cmp(c, A64_X14, A64_X15)
+    i64 aa_ok = c.code_len
+    a64_w(c, 0x54000000)
+    a64_patch_b(c, a64_b_ph(c), c.rt_panic, false)
+    a64_patch_bcond(c, aa_ok, c.code_len, A64_LS)
+    a64_str(c, A64_X14, A64_X1, 8, 8)
+    a64_ldr(c, A64_X13, A64_X1, 0, 8, false)
+    a64_add_rr(c, A64_X13, A64_X13, A64_X10)
+    a64_str(c, A64_X13, A64_X0, 0, 8)
+    a64_str(c, A64_X2, A64_X0, 8, 8)
+    // Zero-fill 8 bytes at a time, then 1 byte tail
+    i64 z8_lp = c.code_len
+    a64_mov_imm(c, A64_X14, 8)
+    a64_cmp(c, A64_X9, A64_X14)
+    i64 z8_dn = c.code_len
+    a64_w(c, 0x54000000)
+    a64_str(c, A64_XZR, A64_X13, 0, 8)
+    a64_add_imm(c, A64_X13, A64_X13, 8)
+    a64_add_imm(c, A64_X9, A64_X9, -8)
+    a64_patch_b(c, a64_b_ph(c), z8_lp, false)
+    a64_patch_bcond(c, z8_dn, c.code_len, A64_CC)
+    i64 z1_lp = c.code_len
+    i64 z1_dn = a64_cbz_ph(c, A64_X9)
+    a64_str(c, A64_XZR, A64_X13, 0, 1)
+    a64_add_imm(c, A64_X13, A64_X13, 1)
+    a64_add_imm(c, A64_X9, A64_X9, -1)
+    a64_patch_b(c, a64_b_ph(c), z1_lp, false)
+    a64_patch_cbz(c, z1_dn, c.code_len, A64_X9, false)
+    a64_ret(c)
+
+    // __rt_arena_create(x0=dst_arena, x1=cap)
+    c.rt_arena_create = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_mov_rr(c, A64_X19, A64_X0)
+    a64_add_imm(c, A64_X1, A64_X1, 4095)
+    a64_mov_imm(c, A64_X9, -4096)
+    a64_and(c, A64_X20, A64_X1, A64_X9)
+    i64 ac_nz = a64_cbz_ph(c, A64_X20)
+    a64_patch_cbz(c, ac_nz, c.code_len + 8, A64_X20, true)
+    a64_mov_imm(c, A64_X20, 4096)
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_lea_bss(c, A64_X0, 4096)
+    } else {
+        a64_mov_imm(c, A64_X0, 0)
+        a64_mov_rr(c, A64_X1, A64_X20)
+        a64_mov_imm(c, A64_X2, 3)
+        a64_mov_imm(c, A64_X3, map_anon)
+        a64_mov_imm(c, A64_X4, -1)
+        a64_mov_imm(c, A64_X5, 0)
+        a64_svc(c, sys_mmap)
+        a64_mov_imm(c, A64_X9, -4096)
+        a64_cmp(c, A64_X0, A64_X9)
+        i64 mm_ok = c.code_len
+        a64_w(c, 0x54000000)
+        a64_patch_b(c, a64_b_ph(c), c.rt_panic, false)
+        a64_patch_bcond(c, mm_ok, c.code_len, A64_CC)
+    }
+    a64_str(c, A64_X0, A64_X19, 0, 8)
+    a64_str(c, A64_XZR, A64_X19, 8, 8)
+    a64_str(c, A64_X20, A64_X19, 16, 8)
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_arena_destroy(x0=arena_ptr)
+    c.rt_arena_destroy = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_mov_rr(c, A64_X19, A64_X0)
+    a64_ldr(c, A64_X0, A64_X19, 0, 8, false)
+    i64 ad_dn = a64_cbz_ph(c, A64_X0)
+    if c.target_os != ctx.OS_FREESTANDING {
+        a64_ldr(c, A64_X1, A64_X19, 16, 8, false)
+        a64_svc(c, sys_munmap)
+    }
+    a64_str(c, A64_XZR, A64_X19, 0, 8)
+    a64_str(c, A64_XZR, A64_X19, 8, 8)
+    a64_str(c, A64_XZR, A64_X19, 16, 8)
+    a64_patch_cbz(c, ad_dn, c.code_len, A64_X0, false)
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_time_now_ns() -> x0
+    c.rt_time_now_ns = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_w(c, 0xD53BE020 | A64_X0) // mrs x0, cntvct_el0
+        a64_ret(c)
+    } else {
+        a64_add_imm(c, A64_SP, A64_SP, -16)
+        a64_mov_imm(c, A64_X0, clock_mono)
+        a64_mov_rr(c, A64_X1, A64_SP)
+        a64_svc(c, sys_clock)
+        a64_ldr(c, A64_X0, A64_SP, 0, 8, false)
+        a64_mov_imm(c, A64_X9, 1000000000)
+        a64_mul(c, A64_X0, A64_X0, A64_X9)
+        a64_ldr(c, A64_X1, A64_SP, 8, 8, false)
+        a64_add_rr(c, A64_X0, A64_X0, A64_X1)
+        a64_add_imm(c, A64_SP, A64_SP, 16)
+        a64_ret(c)
+    }
+
+    // __rt_fs_write_file / __rt_fs_write_exec(x0=path, x1=data) -> x0 (bool)
+    c.rt_fs_write_file = c.code_len
+    a64_mov_imm(c, A64_X2, 0x1A4)
+    i64 fwb = a64_b_ph(c)
+    c.rt_fs_write_exec = c.code_len
+    a64_mov_imm(c, A64_X2, 0x1ED)
+    a64_patch_b(c, fwb, c.code_len, false)
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_mov_imm(c, A64_X0, 0)
+        a64_ret(c)
+    } else {
+        a64_stp_pre(c, A64_FP, A64_LR)
+        a64_stp_pre(c, A64_X19, A64_X20)
+        a64_stp_pre(c, A64_X21, A64_X22)
+        a64_add_imm(c, A64_SP, A64_SP, -1040)
+        a64_mov_rr(c, A64_X19, A64_X1) // data slice
+        a64_mov_rr(c, A64_X20, A64_X2) // mode
+        a64_ldr(c, A64_X9, A64_X0, 0, 8, false)
+        a64_ldr(c, A64_X10, A64_X0, 8, 8, false)
+        a64_mov_rr(c, A64_X13, A64_SP)
+        i64 cp1 = c.code_len
+        i64 cd1 = a64_cbz_ph(c, A64_X10)
+        a64_ldr(c, A64_X14, A64_X9, 0, 1, false)
+        a64_str(c, A64_X14, A64_X13, 0, 1)
+        a64_add_imm(c, A64_X9, A64_X9, 1)
+        a64_add_imm(c, A64_X13, A64_X13, 1)
+        a64_add_imm(c, A64_X10, A64_X10, -1)
+        a64_patch_b(c, a64_b_ph(c), cp1, false)
+        a64_patch_cbz(c, cd1, c.code_len, A64_X10, false)
+        a64_str(c, A64_XZR, A64_X13, 0, 1)
+        a64_mov_imm(c, A64_X0, at_fdcwd)
+        a64_mov_rr(c, A64_X1, A64_SP)
+        a64_mov_imm(c, A64_X2, o_wrcrtr)
+        a64_mov_rr(c, A64_X3, A64_X20)
+        a64_svc(c, sys_openat)
+        a64_cmp(c, A64_X0, A64_XZR)
+        i64 fwf = c.code_len
+        a64_w(c, 0x54000000)
+        a64_mov_rr(c, A64_X21, A64_X0)
+        // Write loop handling partial writes
+        a64_ldr(c, A64_X20, A64_X19, 0, 8, false) // ptr
+        a64_ldr(c, A64_X22, A64_X19, 8, 8, false) // rem
+        i64 wlp = c.code_len
+        i64 wdn = a64_cbz_ph(c, A64_X22)
+        a64_mov_rr(c, A64_X0, A64_X21)
+        a64_mov_rr(c, A64_X1, A64_X20)
+        a64_mov_rr(c, A64_X2, A64_X22)
+        a64_svc(c, sys_write)
+        a64_cmp(c, A64_X0, A64_XZR)
+        i64 werr = c.code_len
+        a64_w(c, 0x54000000)
+        a64_add_rr(c, A64_X20, A64_X20, A64_X0)
+        a64_sub_rr(c, A64_X22, A64_X22, A64_X0)
+        a64_patch_b(c, a64_b_ph(c), wlp, false)
+        a64_patch_cbz(c, wdn, c.code_len, A64_X22, false)
+        a64_patch_bcond(c, werr, c.code_len, A64_LE)
+        a64_mov_rr(c, A64_X0, A64_X21)
+        a64_svc(c, sys_close)
+        a64_mov_imm(c, A64_X0, 1)
+        i64 fwe = a64_b_ph(c)
+        a64_patch_bcond(c, fwf, c.code_len, A64_LT)
+        a64_mov_imm(c, A64_X0, 0)
+        a64_patch_b(c, fwe, c.code_len, false)
+        a64_add_imm(c, A64_SP, A64_SP, 1040)
+        a64_ldp_post(c, A64_X21, A64_X22)
+        a64_ldp_post(c, A64_X19, A64_X20)
+        a64_ldp_post(c, A64_FP, A64_LR)
+        a64_ret(c)
+    }
+
+    // __rt_fs_read_file(x0=dst_slice, x1=arena, x2=path_slice)
+    c.rt_fs_read_file = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_str(c, A64_XZR, A64_X0, 0, 8)
+        a64_str(c, A64_XZR, A64_X0, 8, 8)
+        a64_ret(c)
+    } else {
+        a64_stp_pre(c, A64_FP, A64_LR)
+        a64_stp_pre(c, A64_X19, A64_X20)
+        a64_stp_pre(c, A64_X21, A64_X22)
+        a64_add_imm(c, A64_SP, A64_SP, -1040)
+        a64_mov_rr(c, A64_X19, A64_X0) // dst
+        a64_mov_rr(c, A64_X20, A64_X1) // arena
+        a64_ldr(c, A64_X9, A64_X2, 0, 8, false)
+        a64_ldr(c, A64_X10, A64_X2, 8, 8, false)
+        a64_mov_rr(c, A64_X13, A64_SP)
+        i64 cp2 = c.code_len
+        i64 cd2 = a64_cbz_ph(c, A64_X10)
+        a64_ldr(c, A64_X14, A64_X9, 0, 1, false)
+        a64_str(c, A64_X14, A64_X13, 0, 1)
+        a64_add_imm(c, A64_X9, A64_X9, 1)
+        a64_add_imm(c, A64_X13, A64_X13, 1)
+        a64_add_imm(c, A64_X10, A64_X10, -1)
+        a64_patch_b(c, a64_b_ph(c), cp2, false)
+        a64_patch_cbz(c, cd2, c.code_len, A64_X10, false)
+        a64_str(c, A64_XZR, A64_X13, 0, 1)
+        a64_mov_imm(c, A64_X0, at_fdcwd)
+        a64_mov_rr(c, A64_X1, A64_SP)
+        a64_mov_imm(c, A64_X2, 0)
+        a64_mov_imm(c, A64_X3, 0)
+        a64_svc(c, sys_openat)
+        a64_cmp(c, A64_X0, A64_XZR)
+        i64 frf = c.code_len
+        a64_w(c, 0x54000000)
+        a64_mov_rr(c, A64_X21, A64_X0)
+        a64_mov_imm(c, A64_X1, 0)
+        a64_mov_imm(c, A64_X2, 2)
+        a64_svc(c, sys_lseek)
+        a64_mov_rr(c, A64_X22, A64_X0)
+        a64_mov_rr(c, A64_X0, A64_X21)
+        a64_mov_imm(c, A64_X1, 0)
+        a64_mov_imm(c, A64_X2, 0)
+        a64_svc(c, sys_lseek)
+        a64_mov_rr(c, A64_X0, A64_X19)
+        a64_mov_rr(c, A64_X1, A64_X20)
+        a64_mov_rr(c, A64_X2, A64_X22)
+        a64_mov_imm(c, A64_X3, 1)
+        a64_bl_at(c, c.rt_arena_alloc)
+        a64_mov_rr(c, A64_X0, A64_X21)
+        a64_ldr(c, A64_X1, A64_X19, 0, 8, false)
+        a64_mov_rr(c, A64_X2, A64_X22)
+        a64_svc(c, sys_read)
+        a64_str(c, A64_X0, A64_X19, 8, 8)
+        a64_mov_rr(c, A64_X0, A64_X21)
+        a64_svc(c, sys_close)
+        i64 fre = a64_b_ph(c)
+        a64_patch_bcond(c, frf, c.code_len, A64_LT)
+        a64_str(c, A64_XZR, A64_X19, 0, 8)
+        a64_str(c, A64_XZR, A64_X19, 8, 8)
+        a64_patch_b(c, fre, c.code_len, false)
+        a64_add_imm(c, A64_SP, A64_SP, 1040)
+        a64_ldp_post(c, A64_X21, A64_X22)
+        a64_ldp_post(c, A64_X19, A64_X20)
+        a64_ldp_post(c, A64_FP, A64_LR)
+        a64_ret(c)
+    }
+
+    // __rt_os_argc() -> x0
+    c.rt_os_argc = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_mov_imm(c, A64_X0, 0)
+        a64_ret(c)
+    } else {
+        a64_lea_bss(c, A64_X9, 0)
+        a64_ldr(c, A64_X0, A64_X9, 0, 8, false)
+        a64_ret(c)
+    }
+
+    // __rt_os_arg(x0=dst_slice, x1=arena, x2=idx)
+    c.rt_os_arg = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_str(c, A64_XZR, A64_X0, 0, 8)
+        a64_str(c, A64_XZR, A64_X0, 8, 8)
+        a64_ret(c)
+    } else {
+        a64_stp_pre(c, A64_FP, A64_LR)
+        a64_stp_pre(c, A64_X19, A64_X20)
+        a64_stp_pre(c, A64_X21, A64_X22)
+        a64_mov_rr(c, A64_X19, A64_X0)
+        a64_mov_rr(c, A64_X20, A64_X1)
+        a64_lea_bss(c, A64_X9, 0)
+        a64_ldr(c, A64_X10, A64_X9, 0, 8, false)
+        a64_cmp(c, A64_X2, A64_X10)
+        i64 aoob = c.code_len
+        a64_w(c, 0x54000000)
+        a64_ldr(c, A64_X10, A64_X9, 8, 8, false)
+        i64 anull = a64_cbz_ph(c, A64_X10)
+        a64_mov_imm(c, A64_X13, 3)
+        a64_lslv(c, A64_X13, A64_X2, A64_X13)
+        a64_add_rr(c, A64_X10, A64_X10, A64_X13)
+        a64_ldr(c, A64_X21, A64_X10, 0, 8, false)
+        i64 apnull = a64_cbz_ph(c, A64_X21)
+        a64_mov_imm(c, A64_X22, 0)
+        i64 sl_l = c.code_len
+        a64_add_rr(c, A64_X9, A64_X21, A64_X22)
+        a64_ldr(c, A64_X10, A64_X9, 0, 1, false)
+        i64 sl_d = a64_cbz_ph(c, A64_X10)
+        a64_add_imm(c, A64_X22, A64_X22, 1)
+        a64_patch_b(c, a64_b_ph(c), sl_l, false)
+        a64_patch_cbz(c, sl_d, c.code_len, A64_X10, false)
+        a64_mov_rr(c, A64_X0, A64_X19)
+        a64_mov_rr(c, A64_X1, A64_X20)
+        a64_mov_rr(c, A64_X2, A64_X22)
+        a64_mov_imm(c, A64_X3, 1)
+        a64_bl_at(c, c.rt_arena_alloc)
+        a64_ldr(c, A64_X9, A64_X19, 0, 8, false)
+        a64_mov_rr(c, A64_X10, A64_X21)
+        a64_mov_rr(c, A64_X13, A64_X22)
+        i64 acp = c.code_len
+        i64 acd = a64_cbz_ph(c, A64_X13)
+        a64_ldr(c, A64_X14, A64_X10, 0, 1, false)
+        a64_str(c, A64_X14, A64_X9, 0, 1)
+        a64_add_imm(c, A64_X9, A64_X9, 1)
+        a64_add_imm(c, A64_X10, A64_X10, 1)
+        a64_add_imm(c, A64_X13, A64_X13, -1)
+        a64_patch_b(c, a64_b_ph(c), acp, false)
+        a64_patch_cbz(c, acd, c.code_len, A64_X13, false)
+        i64 aend = a64_b_ph(c)
+        a64_patch_bcond(c, aoob, c.code_len, A64_CS)
+        a64_patch_cbz(c, anull, c.code_len, A64_X10, false)
+        a64_patch_cbz(c, apnull, c.code_len, A64_X21, false)
+        a64_str(c, A64_XZR, A64_X19, 0, 8)
+        a64_str(c, A64_XZR, A64_X19, 8, 8)
+        a64_patch_b(c, aend, c.code_len, false)
+        a64_ldp_post(c, A64_X21, A64_X22)
+        a64_ldp_post(c, A64_X19, A64_X20)
+        a64_ldp_post(c, A64_FP, A64_LR)
+        a64_ret(c)
+    }
+
+    // _start
+    c.rt_start = c.code_len
+    if c.target_os != ctx.OS_FREESTANDING {
+        a64_ldr(c, A64_X10, A64_SP, 0, 8, false)
+        a64_add_imm(c, A64_X13, A64_SP, 8)
+        a64_lea_bss(c, A64_X9, 0)
+        a64_str(c, A64_X10, A64_X9, 0, 8)
+        a64_str(c, A64_X13, A64_X9, 8, 8)
+    }
+    i64 cm = a64_bl_ph(c)
+    c.cf_patch[c.cf_cnt] = cm
+    c.cf_fn[c.cf_cnt]    = c.main_fn_id
+    c.cf_cnt += 1
+    a64_mov_imm(c, A64_X0, 0)
+    a64_patch_b(c, a64_b_ph(c), c.rt_os_exit, false)
+}
+
+// ===== SSA IR -> ARM64 Codegen =====
+
+private a64_load_v(*ctx.Ctx c, i64 reg, i64 v) {
+    if v < 0 { return }
+    i64 off = c.g_pool[AG_VOFF + v]
+    if c.g_pool[AG_VISALL + v] != 0 {
+        a64_add_imm(c, reg, A64_SP, off)
+    } else {
+        a64_ldr(c, reg, A64_SP, off, 8, false)
+    }
+}
+
+private a64_store_v(*ctx.Ctx c, i64 v, i64 reg) {
+    if v < 0 { return }
+    a64_str(c, reg, A64_SP, c.g_pool[AG_VOFF + v], 8)
+}
+
+private a64_add_jfix(*ctx.Ctx c, i64 poff, i64 lbl, i64 kind, i64 cond) {
+    i64 cnt = c.g_pool[159999]
+    c.g_pool[159999] = cnt + 1
+    i64 b = AG_JFIX + cnt * 4
+    c.g_pool[b]     = poff
+    c.g_pool[b + 1] = lbl
+    c.g_pool[b + 2] = kind
+    c.g_pool[b + 3] = cond
+}
+
+private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
+    i64 dst = c.ir_buf[ib + 1]
+    i64 a   = c.ir_buf[ib + 3]
+    i64 bv  = c.ir_buf[ib + 4]
+    i64 cv  = c.ir_buf[ib + 5]
+    i64 bop = c.ir_buf[ib + 6]
+    i64 ext = c.ir_buf[ib + 7]
+
+    if bop == ir.BI_ARENA_CREATE {
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_bl_at(c, c.rt_arena_create)
+    } elif bop == ir.BI_ARENA_RESET {
+        a64_load_v(c, A64_X9, a)
+        a64_str(c, A64_XZR, A64_X9, 8, 8)
+    } elif bop == ir.BI_ARENA_DESTROY {
+        a64_load_v(c, A64_X0, a)
+        a64_bl_at(c, c.rt_arena_destroy)
+    } elif bop == ir.BI_ARENA_USED {
+        a64_load_v(c, A64_X9, a)
+        a64_ldr(c, A64_X9, A64_X9, 8, 8, false)
+        a64_store_v(c, dst, A64_X9)
+    } elif bop == ir.BI_ARENA_ALLOC {
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_load_v(c, A64_X2, cv)
+        a64_mov_imm(c, A64_X3, ext)
+        a64_bl_at(c, c.rt_arena_alloc)
+    } elif bop == ir.BI_FS_READ_FILE {
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_load_v(c, A64_X2, cv)
+        a64_bl_at(c, c.rt_fs_read_file)
+    } elif bop == ir.BI_FS_WRITE_FILE {
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_bl_at(c, c.rt_fs_write_file)
+        a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_FS_WRITE_EXEC {
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_bl_at(c, c.rt_fs_write_exec)
+        a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_OS_ARGC {
+        a64_bl_at(c, c.rt_os_argc)
+        a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_OS_ARG {
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_load_v(c, A64_X2, cv)
+        a64_bl_at(c, c.rt_os_arg)
+    } elif bop == ir.BI_OS_EXIT {
+        a64_load_v(c, A64_X0, a)
+        a64_bl_at(c, c.rt_os_exit)
+    } elif bop == ir.BI_TIME_NOW_NS {
+        a64_bl_at(c, c.rt_time_now_ns)
+        a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_TIME_CYCLES {
+        a64_w(c, 0xD53BE020 | A64_X0)
+        a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_SYNC_LOAD {
+        a64_load_v(c, A64_X9, a)
+        a64_w(c, 0xD5033BBF) // dmb ish
+        a64_ldr(c, A64_X9, A64_X9, 0, 8, false)
+        a64_w(c, 0xD5033BBF)
+        a64_store_v(c, dst, A64_X9)
+    } elif bop == ir.BI_SYNC_STORE {
+        a64_load_v(c, A64_X9, a)
+        a64_load_v(c, A64_X10, bv)
+        a64_w(c, 0xD5033BBF)
+        a64_str(c, A64_X10, A64_X9, 0, 8)
+        a64_w(c, 0xD5033BBF)
+    } elif bop == ir.BI_SYNC_FADD {
+        a64_load_v(c, A64_X10, a)
+        a64_load_v(c, A64_X13, bv)
+        i64 fa_lp = c.code_len
+        a64_w(c, 0xC85FFC00 | (A64_X10 << 5) | A64_X9)
+        a64_add_rr(c, A64_X14, A64_X9, A64_X13)
+        a64_w(c, 0xC800FC00 | (A64_X15 << 16) | (A64_X10 << 5) | A64_X14)
+        i64 fa_j = a64_cbz_ph(c, A64_X15)
+        a64_patch_cbz(c, fa_j, fa_lp, A64_X15, true)
+        a64_store_v(c, dst, A64_X9)
+    } elif bop == ir.BI_SYNC_CAS {
+        a64_load_v(c, A64_X10, a)
+        a64_load_v(c, A64_X13, bv)
+        a64_load_v(c, A64_X14, cv)
+        i64 cas_lp = c.code_len
+        a64_w(c, 0xC85FFC00 | (A64_X10 << 5) | A64_X9)
+        a64_cmp(c, A64_X9, A64_X13)
+        i64 cas_fail = c.code_len
+        a64_w(c, 0x54000000)
+        a64_w(c, 0xC800FC00 | (A64_X15 << 16) | (A64_X10 << 5) | A64_X14)
+        i64 cas_retry = a64_cbz_ph(c, A64_X15)
+        a64_patch_cbz(c, cas_retry, cas_lp, A64_X15, true)
+        a64_mov_imm(c, A64_X9, 1)
+        i64 cas_end = a64_b_ph(c)
+        a64_patch_bcond(c, cas_fail, c.code_len, A64_NE)
+        a64_mov_imm(c, A64_X9, 0)
+        a64_patch_b(c, cas_end, c.code_len, false)
+        a64_store_v(c, dst, A64_X9)
+    } elif bop == ir.BI_SYNC_FENCE {
+        a64_w(c, 0xD5033BBF) // dmb ish
+    } elif bop == ir.BI_OS_RUN {
+        a64_bl_at(c, c.rt_panic)
+    } elif bop == ir.BI_OS_CSTR {
+        ctx.fail("os.cstr is not supported on arm64 yet")
+    } elif bop == ir.BI_SYNC_JOIN {
+        ctx.fail("sync.join is not supported on arm64 yet")
+    } else {
+        if dst >= 0 {
+            a64_mov_imm(c, A64_X9, 0)
+            a64_store_v(c, dst, A64_X9)
+        }
+    }
+}
+
+private a64_emit_func(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 fl = c.ir_buf[fb + 11]
+    if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { return }
+
+    c.fn_code_off[fid] = c.code_len
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    i64 lc = c.ir_buf[fb + 10]
+    i64 sc = c.ir_buf[fb + 15]
+    bool has_sret = types.ty_is_agg(c, c.ir_buf[fb + 4])
+
+    i64 stk = 0
+    for s in 0..<sc {
+        c.g_pool[AG_SLOC + s] = stk
+        stk += 8
+    }
+    for v in 0..<vc {
+        c.g_pool[AG_VOFF + v]   = 0
+        c.g_pool[AG_VISALL + v] = 0
+    }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        if op == ir.OP_NOP or dst < 0 { continue }
+        if op == ir.OP_ALLOCA {
+            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
+            c.g_pool[AG_VOFF + dst]   = stk
+            c.g_pool[AG_VISALL + dst] = 1
+            stk += sz
+        } else {
+            c.g_pool[AG_VOFF + dst]   = stk
+            c.g_pool[AG_VISALL + dst] = 0
+            stk += 8
+        }
+    }
+    i64 frame_sz = types.ty_align_up(stk, 16)
+
+    // Prologue
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_mov_rr(c, A64_FP, A64_SP)
+    if frame_sz > 0 { a64_add_imm(c, A64_SP, A64_SP, 0 - frame_sz) }
+
+    i64 pbase = 0
+    if has_sret { pbase = 1 }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        if c.ir_buf[b] == ir.OP_SRET_PTR {
+            a64_store_v(c, c.ir_buf[b + 1], A64_X0)
+        } elif c.ir_buf[b] == ir.OP_PARAM {
+            i64 p = pbase + c.ir_buf[b + 6]
+            if p < 8 { a64_store_v(c, c.ir_buf[b + 1], p) }
+        }
+    }
+
+    for l in 0..<lc { c.g_pool[AG_LBLOFF + l] = 0 }
+    c.g_pool[159999] = 0
+
+    for k in 0..<ic {
+        i64 b   = ir.IB_IN_BASE + (is + k) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        i64 ty  = c.ir_buf[b + 2]
+        i64 a   = c.ir_buf[b + 3]
+        i64 bv  = c.ir_buf[b + 4]
+        i64 aux = c.ir_buf[b + 6]
+
+        if op == ir.OP_NOP or op == ir.OP_ALLOCA or op == ir.OP_PARAM or op == ir.OP_SRET_PTR { continue }
+        if op == ir.OP_LABEL {
+            c.g_pool[AG_LBLOFF + aux] = c.code_len
+            continue
+        }
+        if op == ir.OP_CONST_I or op == ir.OP_CONST_F {
+            a64_mov_imm(c, A64_X9, aux)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_CONST_STR {
+            a64_load_v(c, A64_X10, a)
+            a64_lea_ro(c, A64_X9, aux)
+            a64_str(c, A64_X9, A64_X10, 0, 8)
+            a64_mov_imm(c, A64_X9, c.ir_buf[b + 7])
+            a64_str(c, A64_X9, A64_X10, 8, 8)
+            continue
+        }
+        if op == ir.OP_SLOT_LOAD {
+            a64_ldr(c, A64_X9, A64_SP, c.g_pool[AG_SLOC + aux], 8, false)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_SLOT_STORE {
+            a64_load_v(c, A64_X9, a)
+            a64_str(c, A64_X9, A64_SP, c.g_pool[AG_SLOC + aux], 8)
+            continue
+        }
+        if op == ir.OP_LOAD {
+            a64_load_v(c, A64_X10, a)
+            a64_ldr(c, A64_X9, A64_X10, aux, types.ty_size(c, ty), types.ty_is_signed(c, ty))
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_STORE {
+            a64_load_v(c, A64_X10, a)
+            a64_load_v(c, A64_X9, bv)
+            a64_str(c, A64_X9, A64_X10, aux, types.ty_size(c, ty))
+            continue
+        }
+        if op == ir.OP_MEMCPY {
+            a64_load_v(c, A64_X9, a)
+            a64_load_v(c, A64_X10, bv)
+            i64 rem = aux
+            i64 off = 0
+            while rem >= 8 {
+                a64_ldr(c, A64_X13, A64_X10, off, 8, false)
+                a64_str(c, A64_X13, A64_X9, off, 8)
+                off += 8
+                rem -= 8
+            }
+            while rem > 0 {
+                a64_ldr(c, A64_X13, A64_X10, off, 1, false)
+                a64_str(c, A64_X13, A64_X9, off, 1)
+                off += 1
+                rem -= 1
+            }
+            continue
+        }
+        if op == ir.OP_MEMZERO {
+            a64_load_v(c, A64_X9, a)
+            i64 rem = aux
+            i64 off = 0
+            while rem >= 8 {
+                a64_str(c, A64_XZR, A64_X9, off, 8)
+                off += 8
+                rem -= 8
+            }
+            while rem > 0 {
+                a64_str(c, A64_XZR, A64_X9, off, 1)
+                off += 1
+                rem -= 1
+            }
+            continue
+        }
+        if op == ir.OP_PTR_OFF {
+            a64_load_v(c, A64_X9, a)
+            a64_add_imm(c, A64_X9, A64_X9, aux)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_PTR_ADD {
+            a64_load_v(c, A64_X9, a)
+            a64_load_v(c, A64_X10, bv)
+            a64_mov_imm(c, A64_X13, aux)
+            a64_mul(c, A64_X10, A64_X10, A64_X13)
+            a64_add_rr(c, A64_X9, A64_X9, A64_X10)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op >= ir.OP_ADD and op <= ir.OP_SHR {
+            a64_load_v(c, A64_X9, a)
+            a64_load_v(c, A64_X10, bv)
+            if types.ty_is_float(c, ty) {
+                a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)  // FMOV D0, X9
+                a64_w(c, 0x9E670000 | (A64_X10 << 5) | 1) // FMOV D1, X10
+                if op == ir.OP_ADD   { a64_w(c, 0x1E612800) }
+                elif op == ir.OP_SUB { a64_w(c, 0x1E613800) }
+                elif op == ir.OP_MUL { a64_w(c, 0x1E610800) }
+                else                 { a64_w(c, 0x1E611800) }
+                a64_w(c, 0x9E660000 | A64_X9)             // FMOV X9, D0
+                a64_store_v(c, dst, A64_X9)
+                continue
+            }
+            bool sgn = types.ty_is_signed(c, ty)
+            if op == ir.OP_ADD       { a64_add_rr(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_SUB     { a64_sub_rr(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_MUL     { a64_mul(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_DIV {
+                if c.no_checks == 0 {
+                    i64 dz_ok = a64_cbz_ph(c, A64_X10)
+                    a64_bl_at(c, c.rt_panic)
+                    a64_patch_cbz(c, dz_ok, c.code_len, A64_X10, true)
+                }
+                if sgn { a64_sdiv(c, A64_X9, A64_X9, A64_X10) }
+                else   { a64_udiv(c, A64_X9, A64_X9, A64_X10) }
+            } elif op == ir.OP_MOD {
+                if c.no_checks == 0 {
+                    i64 dz_ok = a64_cbz_ph(c, A64_X10)
+                    a64_bl_at(c, c.rt_panic)
+                    a64_patch_cbz(c, dz_ok, c.code_len, A64_X10, true)
+                }
+                if sgn { a64_sdiv(c, A64_X13, A64_X9, A64_X10) }
+                else   { a64_udiv(c, A64_X13, A64_X9, A64_X10) }
+                a64_msub(c, A64_X9, A64_X13, A64_X10, A64_X9)
+            } elif op == ir.OP_AND   { a64_and(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_OR      { a64_orr(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_XOR     { a64_eor(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_SHL     { a64_lslv(c, A64_X9, A64_X9, A64_X10) }
+            elif op == ir.OP_SHR {
+                if sgn { a64_asrv(c, A64_X9, A64_X9, A64_X10) }
+                else   { a64_lsrv(c, A64_X9, A64_X9, A64_X10) }
+            }
+            a64_norm_int(c, A64_X9, ty)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_NEG {
+            a64_load_v(c, A64_X10, a)
+            if types.ty_is_float(c, ty) {
+                a64_w(c, 0x9E670000 | (A64_X10 << 5) | 0)
+                a64_w(c, 0x1E614000) // FNEG D0, D0
+                a64_w(c, 0x9E660000 | A64_X9)
+            } else {
+                a64_sub_rr(c, A64_X9, A64_XZR, A64_X10)
+                a64_norm_int(c, A64_X9, ty)
+            }
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_NOT {
+            a64_load_v(c, A64_X9, a)
+            a64_cmp(c, A64_X9, A64_XZR)
+            a64_cset(c, A64_X9, A64_EQ)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_BITNOT {
+            a64_load_v(c, A64_X9, a)
+            a64_mvn(c, A64_X9, A64_X9)
+            a64_norm_int(c, A64_X9, ty)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_CMP {
+            a64_load_v(c, A64_X9, a)
+            a64_load_v(c, A64_X10, bv)
+            if types.ty_is_float(c, ty) {
+                a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)
+                a64_w(c, 0x9E670000 | (A64_X10 << 5) | 1)
+                a64_w(c, 0x1E612000) // FCMP D0, D1
+                i64 fcc = A64_EQ
+                if aux == ir.CMP_NE   { fcc = A64_NE }
+                elif aux == ir.CMP_LT { fcc = A64_MI }
+                elif aux == ir.CMP_LE { fcc = A64_LS }
+                elif aux == ir.CMP_GT { fcc = A64_GT }
+                elif aux == ir.CMP_GE { fcc = A64_GE }
+                a64_cset(c, A64_X9, fcc)
+                a64_store_v(c, dst, A64_X9)
+                continue
+            }
+            a64_cmp(c, A64_X9, A64_X10)
+            bool sgn = types.ty_is_signed(c, ty)
+            i64 cc = A64_EQ
+            if aux == ir.CMP_NE   { cc = A64_NE }
+            elif aux == ir.CMP_LT {
+                if sgn { cc = A64_LT } else { cc = A64_CC }
+            } elif aux == ir.CMP_LE {
+                if sgn { cc = A64_LE } else { cc = A64_LS }
+            } elif aux == ir.CMP_GT {
+                if sgn { cc = A64_GT } else { cc = A64_HI }
+            } elif aux == ir.CMP_GE {
+                if sgn { cc = A64_GE } else { cc = A64_CS }
+            }
+            a64_cset(c, A64_X9, cc)
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_CAST {
+            a64_load_v(c, A64_X9, a)
+            bool df = types.ty_is_float(c, ty)
+            bool sf = types.ty_is_float(c, aux)
+            if df and !sf {
+                if types.ty_is_signed(c, aux) { a64_w(c, 0x9E620000 | (A64_X9 << 5) | 0) }
+                else                          { a64_w(c, 0x9E630000 | (A64_X9 << 5) | 0) }
+                a64_w(c, 0x9E660000 | A64_X9)
+            } elif !df and sf {
+                a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)
+                if types.ty_is_signed(c, ty) { a64_w(c, 0x9E780000 | A64_X9) }
+                else                         { a64_w(c, 0x9E790000 | A64_X9) }
+                a64_norm_int(c, A64_X9, ty)
+            } elif !df and !sf {
+                a64_norm_int(c, A64_X9, ty)
+            }
+            a64_store_v(c, dst, A64_X9)
+            continue
+        }
+        if op == ir.OP_STR_EQ {
+            a64_load_v(c, A64_X0, a)
+            a64_load_v(c, A64_X1, bv)
+            a64_mov_imm(c, A64_X2, aux)
+            a64_bl_at(c, c.rt_str_eq)
+            a64_store_v(c, dst, A64_X0)
+            continue
+        }
+        if op == ir.OP_BOUNDS {
+            if c.no_checks == 0 {
+                a64_load_v(c, A64_X9, a)
+                a64_load_v(c, A64_X10, bv)
+                a64_cmp(c, A64_X9, A64_X10)
+                i64 ok = c.code_len
+                a64_w(c, 0x54000000)
+                a64_bl_at(c, c.rt_panic)
+                a64_patch_bcond(c, ok, c.code_len, A64_CC)
+            }
+            continue
+        }
+        if op == ir.OP_BUILTIN {
+            a64_emit_builtin(c, b)
+            continue
+        }
+        if op == ir.OP_JMP {
+            a64_add_jfix(c, a64_b_ph(c), aux, 0, 0)
+            continue
+        }
+        if op == ir.OP_BR {
+            a64_load_v(c, A64_X9, a)
+            a64_cmp(c, A64_X9, A64_XZR)
+            i64 p1 = c.code_len
+            a64_w(c, 0x54000000)
+            a64_add_jfix(c, p1, aux, 1, A64_NE)
+            a64_add_jfix(c, a64_b_ph(c), c.ir_buf[b + 7], 0, 0)
+            continue
+        }
+        if op == ir.OP_RET {
+            if a >= 0 { a64_load_v(c, A64_X0, a) }
+            if frame_sz > 0 { a64_add_imm(c, A64_SP, A64_SP, frame_sz) }
+            a64_ldp_post(c, A64_FP, A64_LR)
+            a64_ret(c)
+            continue
+        }
+        if op == ir.OP_TRAP {
+            a64_bl_at(c, c.rt_panic)
+            continue
+        }
+        if op == ir.OP_CALL_EXT {
+            ctx.fail("extern FFI is not supported on arm64 yet")
+        }
+        if op == ir.OP_SPAWN {
+            ctx.fail("sync.spawn is not supported on arm64 yet")
+        }
+        if op == ir.OP_CALL {
+            i64 rb = 0
+            if a >= 0 {
+                a64_load_v(c, A64_X0, a)
+                rb = 1
+            }
+            i64 as0 = bv
+            i64 ac0 = c.ir_buf[b + 5]
+            for j in 0..<ac0 {
+                if rb + j < 8 {
+                    a64_load_v(c, rb + j, c.ir_buf[ir.IB_ARG_BASE + as0 + j])
+                }
+            }
+            i64 p = a64_bl_ph(c)
+            c.cf_patch[c.cf_cnt] = p
+            c.cf_fn[c.cf_cnt]    = aux
+            c.cf_cnt += 1
+            if dst >= 0 { a64_store_v(c, dst, A64_X0) }
+            continue
+        }
+        if op == ir.OP_PRINT {
+            if (aux & 1) != 0 {
+                a64_lea_ro(c, A64_X0, c.ro_space)
+                a64_mov_imm(c, A64_X1, 1)
+                a64_bl_at(c, c.rt_write)
+            }
+            if (aux & 2) != 0 {
+                a64_lea_ro(c, A64_X0, c.ro_nl)
+                a64_mov_imm(c, A64_X1, 1)
+                a64_bl_at(c, c.rt_write)
+                continue
+            }
+            i64 uty = types.ty_unwrap(c, ty)
+            if uty == types.T_ASCII {
+                a64_load_v(c, A64_X9, a)
+                a64_ldr(c, A64_X0, A64_X9, 0, 8, false)
+                a64_ldr(c, A64_X1, A64_X9, 8, 8, false)
+                a64_bl_at(c, c.rt_write)
+            } elif uty == types.T_BOOL {
+                a64_load_v(c, A64_X0, a)
+                a64_bl_at(c, c.rt_print_bool)
+            } elif types.ty_is_float(c, uty) {
+                a64_load_v(c, A64_X0, a)
+                a64_bl_at(c, c.rt_print_f64)
+            } elif types.ty_is_signed(c, uty) {
+                a64_load_v(c, A64_X0, a)
+                a64_bl_at(c, c.rt_print_i64)
+            } else {
+                a64_load_v(c, A64_X0, a)
+                a64_bl_at(c, c.rt_print_u64)
+            }
+            continue
+        }
+    }
+
+    // Patch intra-function branches
+    i64 jcnt = c.g_pool[159999]
+    for ji in 0..<jcnt {
+        i64 b = AG_JFIX + ji * 4
+        i64 tgt = c.g_pool[AG_LBLOFF + c.g_pool[b + 1]]
+        if c.g_pool[b + 2] == 0 {
+            a64_patch_b(c, c.g_pool[b], tgt, false)
+        } else {
+            a64_patch_bcond(c, c.g_pool[b], tgt, c.g_pool[b + 3])
+        }
+    }
+}
+
+private a64_patch_adrp(*ctx.Ctx c, i64 poff, i64 rd, i64 code_off, i64 tgt_addr) {
+    i64 pc_page  = (code_off + poff) & -4096
+    i64 tgt_page = tgt_addr & -4096
+    i64 pdelta   = (tgt_page - pc_page) >> 12
+    i64 immlo = pdelta & 3
+    i64 immhi = (pdelta >> 2) & 0x7FFFF
+    a64_patch_w(c, poff, 0x90000000 | (immlo << 29) | (immhi << 5) | (rd & 31))
+    a64_patch_w(c, poff + 4, 0x91000000 | ((tgt_addr & 4095) << 10) | ((rd & 31) << 5) | (rd & 31))
+}
+
+arm64_compile_and_emit(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    c.main_fn_id = c.ir_buf[ir.IB_MAIN_FN]
+    a64_emit_runtime(c)
+    i64 n = c.ir_buf[ir.IB_FN_CNT]
+    for fid in 0..<n {
+        a64_emit_func(c, fid)
+    }
+
+    // Patch all function BL calls
+    for i in 0..<c.cf_cnt {
+        a64_patch_b(c, c.cf_patch[i], c.fn_code_off[c.cf_fn[i]], true)
+    }
+
+    // Compute exact code_off, ro_off, bss_off matching format.lang
+    i64 code_off = 240
+    if c.target_os == ctx.OS_FREESTANDING { code_off = 0 }
+    i64 ro_off   = ((code_off + c.code_len) + 4095) & -4096
+    i64 bss_off  = ((ro_off + c.ro_len) + 4095) & -4096
+
+    for i in 0..<c.rf_cnt {
+        a64_patch_adrp(c, c.rf_patch[i], c.g_pool[AG_RFREG + i], code_off, ro_off + c.rf_ro[i])
+    }
+    for i in 0..<c.bf_cnt {
+        a64_patch_adrp(c, c.bf_patch[i], c.g_pool[AG_BFREG + i], code_off, bss_off + c.bf_off[i])
+    }
+
+    format.fmt_emit_binary(c, arena, out_path)
+}

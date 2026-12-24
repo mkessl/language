@@ -1,0 +1,700 @@
+// x86-64 linear-scan register allocator (11 GP + 14 XMM).
+
+import frontend/ctx
+import frontend/types
+import ir/ir
+
+// Disjoint c.g_pool[200000..465000] register allocator tables
+const i64 RA_VREG   = 200000  // GP reg (0..15) for SSA val v, or -1 (up to 16384 vals)
+const i64 RA_VXMM   = 216384  // XMM reg (2..15) for float SSA val v, or -1
+const i64 RA_VOFF   = 232768  // stack [rbp + off] for spilled val v or OP_ALLOCA buffer
+const i64 RA_VISALL = 249152  // 1 if v is OP_ALLOCA stack buffer address
+const i64 RA_VIMM   = 265536  // 1 if v is zero-emission i32-fitting OP_CONST_I
+const i64 RA_VIVAL  = 281920  // immediate value of v
+const i64 RA_VF     = 298304  // 0=int, 1=f64, 2=f32
+const i64 RA_SREG   = 314700  // GP reg for promoted slot s, or -1 (up to 4096 slots)
+const i64 RA_SXMM   = 318800  // XMM reg for float slot s, or -1
+const i64 RA_SOFF   = 322900  // stack [rbp + off] for spilled slot s
+const i64 RA_SF     = 327000  // 0=int, 1=f64, 2=f32 for slot s
+const i64 RA_DEF    = 331100  // def inst index k of val v (-1 if none)
+const i64 RA_LAST   = 347500  // last-use inst index k of val v
+const i64 RA_UCNT   = 363900  // use count of val v
+const i64 RA_FUSED  = 380300  // per-inst fusion: 0=none, 1=cmp->br, 2=ptr_add->load/store (up to 32768 insts)
+const i64 RA_CALLAT = 413100  // 1 if inst k clobbers caller-saved GP/XMM regs
+const i64 RA_SFIRST = 445900  // first inst index touching slot s
+const i64 RA_SLAST  = 450000  // last inst index touching slot s
+const i64 RA_LPOS   = 454100  // inst index of label l (up to 4096 labels)
+const i64 RA_ORDER  = 458200  // sorted slot indices (up to 4096)
+const i64 RA_META   = 462300  // summary scalars
+
+// Indices inside RA_META
+const i64 RM_CALLEE_MASK = 0  // bitmask of CALLEE_REGS[0..4] used
+const i64 RM_NSAVED      = 1  // popcount of callee_mask
+const i64 RM_FRAME_SZ    = 2  // sub rsp, frame_sz
+const i64 RM_NEED_RBP    = 3  // 1 if push rbp; mov rbp, rsp needed
+const i64 RM_HAS_CALLS   = 4  // 1 if function executes any call
+const i64 RM_SW_ACTIVE   = 5  // 1 if shrink-wrap fast path enabled
+const i64 RM_SW_BR_K     = 6  // inst index of fast-path OP_BR
+const i64 RM_SW_CMP_K    = 7  // inst index of fast-path OP_CMP
+const i64 RM_SW_RET_K    = 8  // inst index of fast-path OP_RET
+const i64 RM_SW_FAST_LBL = 9  // fast-path label id
+const i64 RM_SW_SLOW_LBL = 10 // slow-path label id
+const i64 RM_SW_SLOW_K   = 11 // inst index of slow-path label
+const i64 RM_ALIGN_PAD   = 12 // stack pad when need_rbp == 0 (0 or 8)
+
+i64 ra_caller_reg(i64 idx) {
+    if idx == 0 { return ctx.R8 }
+    if idx == 1 { return ctx.R9 }
+    if idx == 2 { return ctx.R10 }
+    if idx == 3 { return ctx.R11 }
+    if idx == 4 { return ctx.RSI }
+    return ctx.RDI
+}
+
+i64 ra_callee_reg(i64 idx) {
+    if idx == 0 { return ctx.RBX }
+    if idx == 1 { return ctx.R12 }
+    if idx == 2 { return ctx.R13 }
+    if idx == 3 { return ctx.R14 }
+    return ctx.R15
+}
+
+i64 ra_arg_reg(i64 idx) {
+    if idx == 0 { return ctx.RDI }
+    if idx == 1 { return ctx.RSI }
+    if idx == 2 { return ctx.RDX }
+    if idx == 3 { return ctx.RCX }
+    if idx == 4 { return ctx.R8 }
+    return ctx.R9
+}
+
+private i64 ra_caller_idx_of(i64 hw) {
+    if hw == ctx.R8  { return 0 }
+    if hw == ctx.R9  { return 1 }
+    if hw == ctx.R10 { return 2 }
+    if hw == ctx.R11 { return 3 }
+    if hw == ctx.RSI { return 4 }
+    if hw == ctx.RDI { return 5 }
+    return -1
+}
+
+private bool ra_fits_i32(i64 v) {
+    return v >= -2147483648 and v <= 2147483647
+}
+
+private bool ra_is_call_clobber(i64 op, i64 aux1) {
+    if op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_PRINT or op == ir.OP_STR_EQ or op == ir.OP_MEMCPY or op == ir.OP_MEMZERO or op == ir.OP_SPAWN {
+        return true
+    }
+    if op == ir.OP_BUILTIN {
+        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_FENCE {
+            return false
+        }
+        return true
+    }
+    return false
+}
+
+private bool ra_op_has_real_call(i64 op, i64 aux1) {
+    if op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_PRINT or op == ir.OP_STR_EQ or op == ir.OP_TRAP or op == ir.OP_BOUNDS or op == ir.OP_SPAWN {
+        return true
+    }
+    if op == ir.OP_BUILTIN {
+        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_LOAD or aux1 == ir.BI_SYNC_STORE or aux1 == ir.BI_SYNC_FADD or aux1 == ir.BI_SYNC_CAS or aux1 == ir.BI_SYNC_FENCE {
+            return false
+        }
+        return true
+    }
+    return false
+}
+
+private ra_mark_use(*ctx.Ctx c, i64 v, i64 k, i64 vc) {
+    if v >= 0 and v < vc {
+        c.g_pool[RA_UCNT + v] += 1
+        if k > c.g_pool[RA_LAST + v] { c.g_pool[RA_LAST + v] = k }
+    }
+}
+
+private bool ra_range_crosses_call(*ctx.Ctx c, i64 lo, i64 hi) {
+    if hi >= 0 and c.g_pool[RA_CALLAT + hi] == 2 { return true }
+    i64 i = lo + 1
+    while i < hi {
+        if c.g_pool[RA_CALLAT + i] != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+private bool ra_slot_crosses_call(*ctx.Ctx c, i64 lo, i64 hi) {
+    i64 i = lo
+    while i <= hi {
+        if c.g_pool[RA_CALLAT + i] != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+ra_run_func(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    i64 lc = c.ir_buf[fb + 10]
+    i64 sc = c.ir_buf[fb + 15]
+    i64 pcnt = c.ir_buf[fb + 6]
+    i64 ret_ty = c.ir_buf[fb + 4]
+    bool has_sret = types.ty_is_agg(c, ret_ty)
+
+    for m in 0..<16 { c.g_pool[RA_META + m] = 0 }
+    if vc >= 16384 or ic >= 32768 or sc >= 4096 or lc >= 4096 {
+        ctx.fail("function exceeds x86_64_ra limits")
+    }
+
+    for v in 0..<vc {
+        c.g_pool[RA_VREG + v]   = -1
+        c.g_pool[RA_VXMM + v]   = -1
+        c.g_pool[RA_VOFF + v]   = 0
+        c.g_pool[RA_VISALL + v] = 0
+        c.g_pool[RA_VIMM + v]   = 0
+        c.g_pool[RA_VIVAL + v]  = 0
+        c.g_pool[RA_VF + v]     = 0
+        c.g_pool[RA_DEF + v]    = -1
+        c.g_pool[RA_LAST + v]   = -1
+        c.g_pool[RA_UCNT + v]   = 0
+    }
+    for s in 0..<sc {
+        c.g_pool[RA_SREG + s]   = -1
+        c.g_pool[RA_SXMM + s]   = -1
+        c.g_pool[RA_SOFF + s]   = 0
+        c.g_pool[RA_SF + s]     = 0
+        c.g_pool[RA_SFIRST + s] = 999999999
+        c.g_pool[RA_SLAST + s]  = -1
+    }
+    for l in 0..<lc { c.g_pool[RA_LPOS + l] = -1 }
+
+    bool has_calls = false
+    bool has_alloca = false
+    bool need_rbp = false
+    i64 reg_base = 0
+    if has_sret { reg_base = 1 }
+    if pcnt + reg_base > 6 { need_rbp = true }
+
+    // 1. Scan instructions: defs, uses, labels, call clobbers, float types, i32 immediates, slot ranges
+    for k in 0..<ic {
+        c.g_pool[RA_FUSED + k]  = 0
+        c.g_pool[RA_CALLAT + k] = 0
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_NOP { continue }
+        i64 dst  = c.ir_buf[b + 1]
+        i64 ty   = c.ir_buf[b + 2]
+        i64 a    = c.ir_buf[b + 3]
+        i64 bv   = c.ir_buf[b + 4]
+        i64 cv   = c.ir_buf[b + 5]
+        i64 aux1 = c.ir_buf[b + 6]
+
+        if op == ir.OP_LABEL {
+            if aux1 >= 0 and aux1 < lc { c.g_pool[RA_LPOS + aux1] = k }
+            continue
+        }
+        if ra_is_call_clobber(op, aux1) {
+            if op == ir.OP_PRINT and (aux1 & 1) != 0 { c.g_pool[RA_CALLAT + k] = 2 }
+            else                                     { c.g_pool[RA_CALLAT + k] = 1 }
+        }
+        if ra_op_has_real_call(op, aux1) { has_calls = true }
+        // Checked 64-bit arithmetic can call RT_PANIC_OVF or RT_PANIC_DIV0 (which needs aligned RSP)
+        if c.no_checks == 0 {
+            if (op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL) and aux1 == 0 and types.ty_is_int(c, ty) and types.ty_size(c, ty) == 8 {
+                has_calls = true
+            }
+            if op == ir.OP_DIV or op == ir.OP_MOD { has_calls = true }
+        }
+
+        if op == ir.OP_CALL or op == ir.OP_CALL_EXT {
+            if op == ir.OP_CALL { ra_mark_use(c, a, k, vc) }
+            for j in 0..<cv {
+                ra_mark_use(c, c.ir_buf[ir.IB_ARG_BASE + bv + j], k, vc)
+            }
+        } else {
+            ra_mark_use(c, a, k, vc)
+            ra_mark_use(c, bv, k, vc)
+            ra_mark_use(c, cv, k, vc)
+        }
+
+        if op == ir.OP_SLOT_LOAD or op == ir.OP_SLOT_STORE {
+            if aux1 >= 0 and aux1 < sc {
+                if k < c.g_pool[RA_SFIRST + aux1] { c.g_pool[RA_SFIRST + aux1] = k }
+                if k > c.g_pool[RA_SLAST + aux1]  { c.g_pool[RA_SLAST + aux1]  = k }
+                if ty == types.T_F64   { c.g_pool[RA_SF + aux1] = 1 }
+                elif ty == types.T_F32 { c.g_pool[RA_SF + aux1] = 2 }
+            }
+        }
+
+        if dst >= 0 and dst < vc {
+            c.g_pool[RA_DEF + dst] = k
+            if op == ir.OP_ALLOCA {
+                c.g_pool[RA_VISALL + dst] = 1
+                has_alloca = true
+                need_rbp = true
+            } elif op == ir.OP_CONST_I and ra_fits_i32(aux1) {
+                c.g_pool[RA_VIMM + dst]  = 1
+                c.g_pool[RA_VIVAL + dst] = aux1
+            } elif types.ty_is_float(c, ty) {
+                if ty == types.T_F32 { c.g_pool[RA_VF + dst] = 2 }
+                else                 { c.g_pool[RA_VF + dst] = 1 }
+            }
+        }
+    }
+
+    // 2. Detect fusable OP_CMP -> OP_BR and OP_PTR_ADD(stride 1|2|4|8) -> OP_LOAD/OP_STORE
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        if op == ir.OP_CMP and dst >= 0 and c.g_pool[RA_UCNT + dst] == 1 {
+            i64 nk = k + 1
+            while nk < ic and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8] == ir.OP_NOP { nk += 1 }
+            if nk < ic and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8] == ir.OP_BR and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8 + 3] == dst {
+                c.g_pool[RA_FUSED + k] = 1
+                // Extend operands of OP_CMP to nk
+                i64 ca = c.ir_buf[b + 3]
+                i64 cb = c.ir_buf[b + 4]
+                if ca >= 0 and nk > c.g_pool[RA_LAST + ca] { c.g_pool[RA_LAST + ca] = nk }
+                if cb >= 0 and nk > c.g_pool[RA_LAST + cb] { c.g_pool[RA_LAST + cb] = nk }
+            }
+            continue
+        }
+        if op == ir.OP_PTR_ADD and dst >= 0 and c.g_pool[RA_UCNT + dst] == 1 {
+            i64 sc_val = c.ir_buf[b + 6]
+            if sc_val == 1 or sc_val == 2 or sc_val == 4 or sc_val == 8 {
+                i64 nk = k + 1
+                while nk < ic {
+                    i64 nop = c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8]
+                    i64 ndst = c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8 + 1]
+                    if nop == ir.OP_NOP { nk += 1 }
+                    elif nop == ir.OP_CONST_I and ndst >= 0 and c.g_pool[RA_VIMM + ndst] != 0 { nk += 1 }
+                    else { break }
+                }
+                if nk < ic {
+                    i64 nb = ir.IB_IN_BASE + (is + nk) * 8
+                    i64 nop = c.ir_buf[nb]
+                    bool is_ld = (nop == ir.OP_LOAD and c.ir_buf[nb + 3] == dst and c.ir_buf[nb + 6] == 0)
+                    bool is_st = (nop == ir.OP_STORE and c.ir_buf[nb + 3] == dst and c.ir_buf[nb + 4] != dst and c.ir_buf[nb + 6] == 0)
+                    if is_ld or is_st {
+                        c.g_pool[RA_FUSED + k] = 2
+                        i64 pa = c.ir_buf[b + 3]
+                        i64 pb = c.ir_buf[b + 4]
+                        if pa >= 0 and nk > c.g_pool[RA_LAST + pa] { c.g_pool[RA_LAST + pa] = nk }
+                        if pb >= 0 and nk > c.g_pool[RA_LAST + pb] { c.g_pool[RA_LAST + pb] = nk }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Extend live ranges across backward jumps (both OP_JMP and OP_BR) until fixed point
+    bool changed = true
+    while changed {
+        changed = false
+        for k in 0..<ic {
+            i64 b = ir.IB_IN_BASE + (is + k) * 8
+            i64 op = c.ir_buf[b]
+            if op != ir.OP_JMP and op != ir.OP_BR { continue }
+            i64 tc = 1
+            if op == ir.OP_BR { tc = 2 }
+            for ti in 0..<tc {
+                i64 tl = c.ir_buf[b + 6 + ti]
+                if tl < 0 or tl >= lc { continue }
+                i64 lp = c.g_pool[RA_LPOS + tl]
+                if lp >= 0 and lp < k {
+                    for v in 0..<vc {
+                        i64 dp = c.g_pool[RA_DEF + v]
+                        i64 lu = c.g_pool[RA_LAST + v]
+                        if dp >= 0 and dp <= lp and lu >= lp and lu < k {
+                            c.g_pool[RA_LAST + v] = k
+                            changed = true
+                        }
+                    }
+                    for s in 0..<sc {
+                        i64 sf = c.g_pool[RA_SFIRST + s]
+                        i64 sl = c.g_pool[RA_SLAST + s]
+                        if sf <= lp and sl >= lp and sl < k {
+                            c.g_pool[RA_SLAST + s] = k
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Register free-at timestamps (stored in local arrays via g_pool[RA_META+16..63])
+    // [16..21] = caller_free_at[0..5], [22..26] = callee_free_at[0..4], [28..41] = xmm_free_at[0..13]
+    for r in 0..<6  { c.g_pool[RA_META + 16 + r] = 0 }
+    for r in 0..<5  { c.g_pool[RA_META + 22 + r] = 0 }
+    for r in 0..<14 { c.g_pool[RA_META + 28 + r] = 0 }
+
+    i64 callee_mask = 0
+
+    // 4. First allocate incoming OP_PARAM / OP_SRET_PTR values cleanly with zero parallel-copy conflict:
+    //    Each incoming param can claim its OWN incoming register (RDI/RSI/R8/R9), R10/R11, or a callee-saved reg
+    //    Reserve any incoming register until k = param_end so earlier params don't steal a later param's input reg.
+    i64 param_end = 0
+    for k in 0..<ic {
+        i64 op = c.ir_buf[ir.IB_IN_BASE + (is + k) * 8]
+        if op == ir.OP_PARAM or op == ir.OP_SRET_PTR { param_end = k + 1 }
+    }
+
+    for k in 0..<param_end {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op != ir.OP_PARAM and op != ir.OP_SRET_PTR { continue }
+        i64 v = c.ir_buf[b + 1]
+        if v < 0 or v >= vc or c.g_pool[RA_UCNT + v] == 0 { continue }
+        i64 lu = c.g_pool[RA_LAST + v]
+        if lu < 0 { continue }
+        // Incoming params are live from function entry (0), so any earlier call/memcpy clobbers caller-saved regs
+        bool cross = ra_range_crosses_call(c, -1, lu)
+
+        if c.g_pool[RA_VF + v] != 0 {
+            if !cross {
+                for xi in 0..<14 {
+                    if c.g_pool[RA_META + 28 + xi] <= 0 {
+                        c.g_pool[RA_VXMM + v] = xi + 2
+                        c.g_pool[RA_META + 28 + xi] = lu + 1
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        i64 ridx = 0
+        if op == ir.OP_PARAM { ridx = reg_base + c.ir_buf[b + 6] }
+        bool got = false
+        if !cross {
+            // Try own incoming register first (0 moves) if it's in CALLER_REGS (RDI/RSI/R8/R9)
+            if ridx < 6 {
+                i64 own_hw = ra_arg_reg(ridx)
+                i64 ci = ra_caller_idx_of(own_hw)
+                if ci >= 0 and c.g_pool[RA_META + 16 + ci] <= 0 {
+                    c.g_pool[RA_VREG + v] = own_hw
+                    c.g_pool[RA_META + 16 + ci] = lu + 1
+                    got = true
+                }
+            }
+            // Otherwise try R10 (idx 2) or R11 (idx 3), avoiding incoming arg regs.
+            if !got {
+                for ci in 2..<4 {
+                    if c.g_pool[RA_META + 16 + ci] <= 0 {
+                        c.g_pool[RA_VREG + v] = ra_caller_reg(ci)
+                        c.g_pool[RA_META + 16 + ci] = lu + 1
+                        got = true
+                        break
+                    }
+                }
+            }
+        }
+        if !got {
+            for ci in 0..<5 {
+                if c.g_pool[RA_META + 22 + ci] <= 0 {
+                    c.g_pool[RA_VREG + v] = ra_callee_reg(ci)
+                    c.g_pool[RA_META + 22 + ci] = lu + 1
+                    callee_mask = callee_mask | (1 << ci)
+                    got = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Block unused incoming caller-saved arg regs until param_end so no early non-param clobbers them
+    for r in 0..<6 {
+        if c.g_pool[RA_META + 16 + r] < param_end {
+            c.g_pool[RA_META + 16 + r] = param_end
+        }
+    }
+
+    // 5. Allocate promoted mutable slots sorted by RA_SFIRST[s] so disjoint loops reuse registers
+    i64 ord_cnt = 0
+    for s in 0..<sc {
+        if c.g_pool[RA_SLAST + s] < 0 { continue }
+        i64 pos = ord_cnt
+        ord_cnt += 1
+        while pos > 0 and c.g_pool[RA_SFIRST + c.g_pool[RA_ORDER + pos - 1]] > c.g_pool[RA_SFIRST + s] {
+            c.g_pool[RA_ORDER + pos] = c.g_pool[RA_ORDER + pos - 1]
+            pos -= 1
+        }
+        c.g_pool[RA_ORDER + pos] = s
+    }
+
+    for oi in 0..<ord_cnt {
+        i64 s  = c.g_pool[RA_ORDER + oi]
+        i64 sf = c.g_pool[RA_SFIRST + s]
+        i64 sl = c.g_pool[RA_SLAST + s]
+        bool cross = ra_slot_crosses_call(c, sf, sl)
+        if c.g_pool[RA_SF + s] != 0 {
+            if !cross {
+                for xi in 0..<14 {
+                    if c.g_pool[RA_META + 28 + xi] <= sf {
+                        c.g_pool[RA_SXMM + s] = xi + 2
+                        c.g_pool[RA_META + 28 + xi] = sl + 1
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        bool got = false
+        if !cross {
+            for ci in 0..<6 {
+                if c.g_pool[RA_META + 16 + ci] <= sf {
+                    c.g_pool[RA_SREG + s] = ra_caller_reg(ci)
+                    c.g_pool[RA_META + 16 + ci] = sl + 1
+                    got = true
+                    break
+                }
+            }
+        }
+        if !got {
+            for ci in 0..<5 {
+                if c.g_pool[RA_META + 22 + ci] <= sf {
+                    c.g_pool[RA_SREG + s] = ra_callee_reg(ci)
+                    c.g_pool[RA_META + 22 + ci] = sl + 1
+                    callee_mask = callee_mask | (1 << ci)
+                    got = true
+                    break
+                }
+            }
+        }
+    }
+
+    // 6. Linear-scan allocation for remaining SSA values (with sound slot-to-SSA coalescing)
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_NOP or op == ir.OP_PARAM or op == ir.OP_SRET_PTR or op == ir.OP_ALLOCA { continue }
+        if c.g_pool[RA_FUSED + k] != 0 { continue }
+        i64 v = c.ir_buf[b + 1]
+        if v < 0 or v >= vc { continue }
+        if c.g_pool[RA_VIMM + v] != 0 or c.g_pool[RA_UCNT + v] == 0 { continue }
+        i64 lu = c.g_pool[RA_LAST + v]
+        if lu <= k { continue }
+
+        // Coalesce Case A: OP_SLOT_LOAD v = slot sl -> reuse sl's hw reg directly when sl is unmodified in (k..lu]
+        if op == ir.OP_SLOT_LOAD {
+            i64 sl = c.ir_buf[b + 6]
+            if sl >= 0 and sl < sc and lu <= c.g_pool[RA_SLAST + sl] {
+                i64 sr = c.g_pool[RA_SREG + sl]
+                i64 sx = c.g_pool[RA_SXMM + sl]
+                if sr >= 0 or sx >= 0 {
+                    bool safe = true
+                    i64 j = k + 1
+                    while j <= lu {
+                        i64 jb = ir.IB_IN_BASE + (is + j) * 8
+                        i64 jop = c.ir_buf[jb]
+                        if jop == ir.OP_LABEL or (jop == ir.OP_SLOT_STORE and c.ir_buf[jb + 6] == sl) {
+                            safe = false
+                            break
+                        }
+                        if j < lu and (jop == ir.OP_JMP or jop == ir.OP_BR) {
+                            safe = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if safe {
+                        if sr >= 0 { c.g_pool[RA_VREG + v] = sr }
+                        else       { c.g_pool[RA_VXMM + v] = sx }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Coalesce Case B: in-place op(a, b) -> v immediately followed by OP_SLOT_STORE sl, v
+        if (op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL or op == ir.OP_AND or op == ir.OP_OR or op == ir.OP_XOR or op == ir.OP_SHL or op == ir.OP_SHR) {
+            i64 kst = k + 1
+            while kst < ic and c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8] == ir.OP_NOP { kst += 1 }
+            if kst < ic and c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8] == ir.OP_SLOT_STORE and c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8 + 3] == v {
+                i64 sl = c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8 + 6]
+                i64 av = c.ir_buf[b + 3]
+                i64 bv = c.ir_buf[b + 4]
+                if sl >= 0 and sl < sc and lu <= c.g_pool[RA_SLAST + sl] and av >= 0 and c.g_pool[RA_LAST + av] == k {
+                    i64 sr = c.g_pool[RA_SREG + sl]
+                    i64 sx = c.g_pool[RA_SXMM + sl]
+                    bool match_a = (sr >= 0 and c.g_pool[RA_VREG + av] == sr) or (sx >= 0 and c.g_pool[RA_VXMM + av] == sx)
+                    bool b_diff = true
+                    if bv >= 0 and c.g_pool[RA_VIMM + bv] == 0 {
+                        if sr >= 0 and c.g_pool[RA_VREG + bv] == sr { b_diff = false }
+                        if sx >= 0 and c.g_pool[RA_VXMM + bv] == sx { b_diff = false }
+                    }
+                    bool ok_mul = !(op == ir.OP_MUL and !types.ty_is_float(c, c.ir_buf[b + 2]) and !types.ty_is_signed(c, c.ir_buf[b + 2]))
+                    if match_a and b_diff and ok_mul {
+                        bool safe = true
+                        i64 j = kst + 1
+                        while j <= lu {
+                            i64 jb = ir.IB_IN_BASE + (is + j) * 8
+                            i64 jop = c.ir_buf[jb]
+                            if jop == ir.OP_LABEL or (jop == ir.OP_SLOT_STORE and c.ir_buf[jb + 6] == sl) {
+                                safe = false
+                                break
+                            }
+                            if j < lu and (jop == ir.OP_JMP or jop == ir.OP_BR) {
+                                safe = false
+                                break
+                            }
+                            j += 1
+                        }
+                        if safe {
+                            if sr >= 0 { c.g_pool[RA_VREG + v] = sr }
+                            else       { c.g_pool[RA_VXMM + v] = sx }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // Allocate register for SSA value v over [k .. lu]
+        bool cross = ra_range_crosses_call(c, k, lu)
+
+        if c.g_pool[RA_VF + v] != 0 {
+            if !cross {
+                for xi in 0..<14 {
+                    if c.g_pool[RA_META + 28 + xi] <= k {
+                        c.g_pool[RA_VXMM + v] = xi + 2
+                        c.g_pool[RA_META + 28 + xi] = lu + 1
+                        break
+                    }
+                }
+            }
+            continue
+        }
+
+        bool got = false
+        if !cross {
+            for ci in 0..<6 {
+                if c.g_pool[RA_META + 16 + ci] <= k {
+                    c.g_pool[RA_VREG + v] = ra_caller_reg(ci)
+                    c.g_pool[RA_META + 16 + ci] = lu + 1
+                    got = true
+                    break
+                }
+            }
+        }
+        if !got {
+            for ci in 0..<5 {
+                if c.g_pool[RA_META + 22 + ci] <= k {
+                    c.g_pool[RA_VREG + v] = ra_callee_reg(ci)
+                    c.g_pool[RA_META + 22 + ci] = lu + 1
+                    callee_mask = callee_mask | (1 << ci)
+                    got = true
+                    break
+                }
+            }
+        }
+    }
+
+    // 7. Assign stack offsets ONLY for OP_ALLOCA buffers and actually-spilled slots/values
+    i64 nsaved = 0
+    for ci in 0..<5 {
+        if (callee_mask & (1 << ci)) != 0 { nsaved += 1 }
+    }
+    i64 stk = nsaved * 8
+
+    for s in 0..<sc {
+        if c.g_pool[RA_SLAST + s] < 0 { continue }
+        if c.g_pool[RA_SREG + s] < 0 and c.g_pool[RA_SXMM + s] < 0 {
+            stk += 8
+            c.g_pool[RA_SOFF + s] = 0 - stk
+            need_rbp = true
+        }
+    }
+
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        i64 v = c.ir_buf[b + 1]
+        if op == ir.OP_NOP or v < 0 or v >= vc { continue }
+        if c.g_pool[RA_FUSED + k] != 0 { continue }
+        if op == ir.OP_ALLOCA {
+            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
+            stk += sz
+            c.g_pool[RA_VOFF + v] = 0 - stk
+            need_rbp = true
+        } elif c.g_pool[RA_VIMM + v] == 0 and c.g_pool[RA_UCNT + v] > 0 and c.g_pool[RA_VREG + v] < 0 and c.g_pool[RA_VXMM + v] < 0 {
+            stk += 8
+            c.g_pool[RA_VOFF + v] = 0 - stk
+            need_rbp = true
+        }
+    }
+
+    i64 frame_sz = 0
+    i64 align_pad = 0
+    if need_rbp {
+        i64 total_stk = types.ty_align_up(stk, 16)
+        frame_sz = total_stk - nsaved * 8
+    } elif has_calls {
+        // Entry RSP % 16 == 8. After nsaved pushes: if nsaved even -> need 8-byte align pad
+        if (nsaved & 1) == 0 { align_pad = 8 }
+    }
+
+    c.g_pool[RA_META + RM_CALLEE_MASK] = callee_mask
+    c.g_pool[RA_META + RM_NSAVED]      = nsaved
+    c.g_pool[RA_META + RM_FRAME_SZ]    = frame_sz
+    c.g_pool[RA_META + RM_ALIGN_PAD]   = align_pad
+    if need_rbp  { c.g_pool[RA_META + RM_NEED_RBP]  = 1 }
+    if has_calls { c.g_pool[RA_META + RM_HAS_CALLS] = 1 }
+
+    // 8. Shrink-wrapping check for frameless callee-saving recursive functions (e.g. fib)
+    //    Pattern: entry has 1 i64 param p0 in RDI, fused cmp(p0, imm) + br ? l_fast : l_slow,
+    //    l_fast: ret p0 (or ret imm), l_slow: slow path body starts
+    if !need_rbp and !has_alloca and nsaved > 0 and pcnt == 1 and !has_sret {
+        i64 k0 = 0
+        while k0 < ic and c.ir_buf[ir.IB_IN_BASE + (is + k0) * 8] == ir.OP_NOP { k0 += 1 }
+        if k0 < ic and c.ir_buf[ir.IB_IN_BASE + (is + k0) * 8] == ir.OP_PARAM {
+            i64 p0 = c.ir_buf[ir.IB_IN_BASE + (is + k0) * 8 + 1]
+            if p0 >= 0 and c.g_pool[RA_VREG + p0] == ctx.RDI {
+                i64 k1 = k0 + 1
+                while k1 < ic {
+                    i64 o1 = c.ir_buf[ir.IB_IN_BASE + (is + k1) * 8]
+                    i64 d1 = c.ir_buf[ir.IB_IN_BASE + (is + k1) * 8 + 1]
+                    if o1 == ir.OP_NOP { k1 += 1 }
+                    elif o1 == ir.OP_CONST_I and d1 >= 0 and c.g_pool[RA_VIMM + d1] != 0 { k1 += 1 }
+                    else { break }
+                }
+                if k1 < ic and c.g_pool[RA_FUSED + k1] == 1 {
+                    i64 cb = ir.IB_IN_BASE + (is + k1) * 8
+                    if c.ir_buf[cb] == ir.OP_CMP and c.ir_buf[cb + 3] == p0 and c.g_pool[RA_VIMM + c.ir_buf[cb + 4]] != 0 {
+                        i64 k2 = k1 + 1
+                        while k2 < ic and c.ir_buf[ir.IB_IN_BASE + (is + k2) * 8] == ir.OP_NOP { k2 += 1 }
+                        if k2 < ic and c.ir_buf[ir.IB_IN_BASE + (is + k2) * 8] == ir.OP_BR {
+                            i64 brb = ir.IB_IN_BASE + (is + k2) * 8
+                            i64 l_fast = c.ir_buf[brb + 6]
+                            i64 l_slow = c.ir_buf[brb + 7]
+                            i64 fpos = c.g_pool[RA_LPOS + l_fast]
+                            i64 spos = c.g_pool[RA_LPOS + l_slow]
+                            if fpos > k2 and spos > fpos {
+                                i64 rk = fpos + 1
+                                while rk < spos and c.ir_buf[ir.IB_IN_BASE + (is + rk) * 8] == ir.OP_NOP { rk += 1 }
+                                if rk < spos and c.ir_buf[ir.IB_IN_BASE + (is + rk) * 8] == ir.OP_RET {
+                                    i64 rv = c.ir_buf[ir.IB_IN_BASE + (is + rk) * 8 + 3]
+                                    if rv == p0 or (rv >= 0 and c.g_pool[RA_VIMM + rv] != 0) {
+                                        c.g_pool[RA_META + RM_SW_ACTIVE]   = 1
+                                        c.g_pool[RA_META + RM_SW_CMP_K]    = k1
+                                        c.g_pool[RA_META + RM_SW_BR_K]     = k2
+                                        c.g_pool[RA_META + RM_SW_RET_K]    = rk
+                                        c.g_pool[RA_META + RM_SW_FAST_LBL] = l_fast
+                                        c.g_pool[RA_META + RM_SW_SLOW_LBL] = l_slow
+                                        c.g_pool[RA_META + RM_SW_SLOW_K]   = spos
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

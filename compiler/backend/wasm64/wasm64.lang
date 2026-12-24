@@ -1,0 +1,1299 @@
+// WebAssembly 64 (memory64 + WASI / freestanding) binary backend.
+
+import frontend/ctx
+import frontend/types
+import ir/ir
+import mem
+import fs
+
+// Memory64 layout:
+//   0..255:    WASI scratch (iov at 0..7, nwritten at 16, clock at 24)
+//   256..319:  decimal/float formatting scratch
+//   1024..:    .rodata bytes
+//   1048576:   $sp (Global 0, grows downward)
+//   2097152:   $heap (Global 1, grows upward for arenas)
+const i64 W_RODATA_BASE = 1024
+const i64 W_STACK_INIT  = 1048576
+const i64 W_HEAP_INIT   = 2097152
+
+// Scratch indices in c.g_pool[100000..]
+const i64 WP_FN_WIDX  = 100000  // ir_fid -> wasm func idx
+const i64 WP_FN_TIDX  = 104096  // ir_fid -> wasm type idx
+const i64 WP_BODY_OFF = 108192  // body_i -> start off in c.code
+const i64 WP_BODY_LEN = 112288  // body_i -> byte len in c.code
+const i64 WP_LBL_BLK  = 116384  // lbl_id -> block_idx
+const i64 WP_BLK_ST   = 120480  // blk_i  -> inst start (relative)
+const i64 WP_BLK_EN   = 124576  // blk_i  -> inst end (relative)
+const i64 WP_V_ALLOFF = 128672  // val_id -> frame offset (if >= 0, is alloca)
+
+// ===== Low-level Wasm Binary Writers (into c.code for bodies, c.g_sec for sections, c.g_out for final .wasm) =====
+
+private wb_u8(*ctx.Ctx c, i64 b) {
+    c.code[c.code_len] = u8(b & 255)
+    c.code_len += 1
+}
+
+private wb_uleb(*ctx.Ctx c, i64 v) {
+    i64 x = v
+    while true {
+        i64 byte = x & 127
+        x = (x >> 7) & 0x01FFFFFFFFFFFFFF
+        if x != 0 { byte = byte | 128 }
+        wb_u8(c, byte)
+        if x == 0 { break }
+    }
+}
+
+private wb_sleb(*ctx.Ctx c, i64 v) {
+    i64 x = v
+    while true {
+        i64 byte = x & 127
+        x = x >> 7
+        bool sign = (byte & 64) != 0
+        if (x == 0 and !sign) or (x == -1 and sign) {
+            wb_u8(c, byte)
+            break
+        }
+        wb_u8(c, byte | 128)
+    }
+}
+
+private wb_i32(*ctx.Ctx c, i64 v) {
+    wb_u8(c, 0x41)
+    wb_sleb(c, v)
+}
+
+private wb_i64(*ctx.Ctx c, i64 v) {
+    wb_u8(c, 0x42)
+    wb_sleb(c, v)
+}
+
+private wb_lget(*ctx.Ctx c, i64 i) {
+    wb_u8(c, 0x20)
+    wb_uleb(c, i)
+}
+
+private wb_lset(*ctx.Ctx c, i64 i) {
+    wb_u8(c, 0x21)
+    wb_uleb(c, i)
+}
+
+private wb_ltee(*ctx.Ctx c, i64 i) {
+    wb_u8(c, 0x22)
+    wb_uleb(c, i)
+}
+
+private wb_gget(*ctx.Ctx c, i64 i) {
+    wb_u8(c, 0x23)
+    wb_uleb(c, i)
+}
+
+private wb_gset(*ctx.Ctx c, i64 i) {
+    wb_u8(c, 0x24)
+    wb_uleb(c, i)
+}
+
+private wb_call(*ctx.Ctx c, i64 idx) {
+    wb_u8(c, 0x10)
+    wb_uleb(c, idx)
+}
+
+private wb_memarg(*ctx.Ctx c, i64 al, i64 off) {
+    wb_uleb(c, al)
+    wb_uleb(c, off)
+}
+
+// Section buffer writers (into c.g_sec[0..], length in c.g_pool[99700])
+private ws_reset(*ctx.Ctx c) { c.g_pool[99700] = 0 }
+
+private ws_u8(*ctx.Ctx c, i64 b) {
+    i64 p = c.g_pool[99700]
+    c.g_sec[p] = u8(b & 255)
+    c.g_pool[99700] = p + 1
+}
+
+private ws_uleb(*ctx.Ctx c, i64 v) {
+    i64 x = v
+    while true {
+        i64 byte = x & 127
+        x = (x >> 7) & 0x01FFFFFFFFFFFFFF
+        if x != 0 { byte = byte | 128 }
+        ws_u8(c, byte)
+        if x == 0 { break }
+    }
+}
+
+private ws_sleb(*ctx.Ctx c, i64 v) {
+    i64 x = v
+    while true {
+        i64 byte = x & 127
+        x = x >> 7
+        bool sign = (byte & 64) != 0
+        if (x == 0 and !sign) or (x == -1 and sign) {
+            ws_u8(c, byte)
+            break
+        }
+        ws_u8(c, byte | 128)
+    }
+}
+
+private ws_str(*ctx.Ctx c, ascii s) {
+    i64 n = i64(s.len)
+    ws_uleb(c, n)
+    for i in 0..<n { ws_u8(c, i64(u8(s[i]))) }
+}
+
+private wo_uleb(*ctx.Ctx c, i64 v) {
+    i64 x = v
+    while true {
+        i64 byte = x & 127
+        x = (x >> 7) & 0x01FFFFFFFFFFFFFF
+        if x != 0 { byte = byte | 128 }
+        ctx.out_u8(c, byte)
+        if x == 0 { break }
+    }
+}
+
+private wo_flush_sec(*ctx.Ctx c, i64 sec_id) {
+    i64 slen = c.g_pool[99700]
+    ctx.out_u8(c, sec_id)
+    wo_uleb(c, slen)
+    for i in 0..<slen { ctx.out_u8(c, i64(c.g_sec[i])) }
+}
+
+// ===== Built-in Wasm64 Runtime Function Builders =====
+
+private w_finish_body(*ctx.Ctx c, i64 body_idx, i64 start_off) {
+    wb_u8(c, 0x0B) // end function
+    c.g_pool[WP_BODY_OFF + body_idx] = start_off
+    c.g_pool[WP_BODY_LEN + body_idx] = c.code_len - start_off
+}
+
+private w_build_rt_funcs(*ctx.Ctx c, i64 rt_base, bool is_wasi, i64 main_widx) {
+    // Store rodata strings for runtime
+    c.ro_nl    = ctx.ro_add_str(c, "\n")
+    c.ro_space = ctx.ro_add_str(c, " ")
+    i64 ro_minus = ctx.ro_add_str(c, "-")
+    i64 ro_dot   = ctx.ro_add_str(c, ".")
+    i64 ro_true  = ctx.ro_add_str(c, "true")
+    i64 ro_false = ctx.ro_add_str(c, "false")
+
+    i64 fn_write = rt_base + 0
+    i64 fn_pu64  = rt_base + 1
+
+    // Body 0: rt_write(0: ptr i64, 1: len i64)
+    i64 s0 = c.code_len
+    wb_uleb(c, 0) // 0 local decls
+    if is_wasi {
+        wb_i64(c, 0)
+        wb_lget(c, 0)
+        wb_u8(c, 0xA7) // i32.wrap_i64
+        wb_u8(c, 0x36) // i32.store
+        wb_memarg(c, 2, 0)
+        wb_i64(c, 4)
+        wb_lget(c, 1)
+        wb_u8(c, 0xA7)
+        wb_u8(c, 0x36)
+        wb_memarg(c, 2, 0)
+        wb_i32(c, 1) // fd=stdout
+        wb_i32(c, 0) // iovs=0
+        wb_i32(c, 1) // iovs_len=1
+        wb_i32(c, 16) // nwritten=16
+        wb_call(c, 0) // fd_write
+        wb_u8(c, 0x1A) // drop
+    }
+    w_finish_body(c, 0, s0)
+
+    // Body 1: rt_print_u64(0: val i64); locals: 1=pos, 2=tmp
+    i64 s1 = c.code_len
+    wb_uleb(c, 1)
+    wb_uleb(c, 2)
+    wb_u8(c, 0x7E)
+    wb_i64(c, 288)
+    wb_lset(c, 1)
+    wb_u8(c, 0x03)
+    wb_u8(c, 0x40) // loop
+    wb_lget(c, 1)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7D) // i64.sub
+    wb_ltee(c, 1)
+    wb_lget(c, 0)
+    wb_i64(c, 10)
+    wb_u8(c, 0x82) // i64.rem_u
+    wb_i64(c, 48)
+    wb_u8(c, 0x7C) // i64.add
+    wb_u8(c, 0x3C) // i64.store8
+    wb_memarg(c, 0, 0)
+    wb_lget(c, 0)
+    wb_i64(c, 10)
+    wb_u8(c, 0x80) // i64.div_u
+    wb_ltee(c, 0)
+    wb_i64(c, 0)
+    wb_u8(c, 0x52) // i64.ne
+    wb_u8(c, 0x0D)
+    wb_uleb(c, 0)  // br_if 0
+    wb_u8(c, 0x0B) // end loop
+    wb_lget(c, 1)
+    wb_i64(c, 288)
+    wb_lget(c, 1)
+    wb_u8(c, 0x7D)
+    wb_call(c, fn_write)
+    w_finish_body(c, 1, s1)
+
+    // Body 2: rt_print_i64(0: val i64)
+    i64 s2 = c.code_len
+    wb_uleb(c, 0)
+    wb_lget(c, 0)
+    wb_i64(c, 0)
+    wb_u8(c, 0x53) // i64.lt_s
+    wb_u8(c, 0x04)
+    wb_u8(c, 0x40) // if
+    wb_i64(c, W_RODATA_BASE + ro_minus)
+    wb_i64(c, 1)
+    wb_call(c, fn_write)
+    wb_i64(c, 0)
+    wb_lget(c, 0)
+    wb_u8(c, 0x7D)
+    wb_lset(c, 0)
+    wb_u8(c, 0x0B) // end if
+    wb_lget(c, 0)
+    wb_call(c, fn_pu64)
+    w_finish_body(c, 2, s2)
+
+    // Body 3: rt_print_bool(0: val i64)
+    i64 s3 = c.code_len
+    wb_uleb(c, 0)
+    wb_lget(c, 0)
+    wb_u8(c, 0x50) // i64.eqz
+    wb_u8(c, 0x04)
+    wb_u8(c, 0x40)
+    wb_i64(c, W_RODATA_BASE + ro_false)
+    wb_i64(c, 5)
+    wb_call(c, fn_write)
+    wb_u8(c, 0x05) // else
+    wb_i64(c, W_RODATA_BASE + ro_true)
+    wb_i64(c, 4)
+    wb_call(c, fn_write)
+    wb_u8(c, 0x0B)
+    w_finish_body(c, 3, s3)
+
+    // Body 4: rt_print_f64(0: bits i64); locals: 1=int_part, 2=frac, 3=i
+    i64 s4 = c.code_len
+    wb_uleb(c, 1)
+    wb_uleb(c, 3)
+    wb_u8(c, 0x7E)
+    wb_lget(c, 0)
+    wb_i64(c, 0)
+    wb_u8(c, 0x53) // lt_s (sign bit set)
+    wb_u8(c, 0x04)
+    wb_u8(c, 0x40)
+    wb_i64(c, W_RODATA_BASE + ro_minus)
+    wb_i64(c, 1)
+    wb_call(c, fn_write)
+    wb_lget(c, 0)
+    wb_i64(c, 0x7FFFFFFFFFFFFFFF)
+    wb_u8(c, 0x83) // i64.and
+    wb_lset(c, 0)
+    wb_u8(c, 0x0B)
+    wb_lget(c, 0)
+    wb_u8(c, 0xBF) // f64.reinterpret_i64
+    wb_u8(c, 0xB0) // i64.trunc_f64_s
+    wb_ltee(c, 1)
+    wb_call(c, fn_pu64)
+    wb_i64(c, W_RODATA_BASE + ro_dot)
+    wb_i64(c, 1)
+    wb_call(c, fn_write)
+    // frac = i64((f64(bits) - f64(int_part)) * 1000000.0)
+    wb_lget(c, 0)
+    wb_u8(c, 0xBF)
+    wb_lget(c, 1)
+    wb_u8(c, 0xB9) // f64.convert_i64_s
+    wb_u8(c, 0xA1) // f64.sub
+    wb_i64(c, 1000000)
+    wb_u8(c, 0xB9)
+    wb_u8(c, 0xA2) // f64.mul
+    wb_u8(c, 0xB0)
+    wb_lset(c, 2)
+    wb_i64(c, 6)
+    wb_lset(c, 3)
+    wb_u8(c, 0x03)
+    wb_u8(c, 0x40)
+    wb_i64(c, 255)
+    wb_lget(c, 3)
+    wb_u8(c, 0x7C)
+    wb_lget(c, 2)
+    wb_i64(c, 10)
+    wb_u8(c, 0x82)
+    wb_i64(c, 48)
+    wb_u8(c, 0x7C)
+    wb_u8(c, 0x3C)
+    wb_memarg(c, 0, 0)
+    wb_lget(c, 2)
+    wb_i64(c, 10)
+    wb_u8(c, 0x80)
+    wb_lset(c, 2)
+    wb_lget(c, 3)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7D)
+    wb_ltee(c, 3)
+    wb_i64(c, 0)
+    wb_u8(c, 0x52)
+    wb_u8(c, 0x0D)
+    wb_uleb(c, 0)
+    wb_u8(c, 0x0B)
+    wb_i64(c, 256)
+    wb_i64(c, 6)
+    wb_call(c, fn_write)
+    w_finish_body(c, 4, s4)
+
+    // Body 5: rt_str_eq(0: a, 1: b, 2: esz) -> i64; locals: 3=n, 4=pa, 5=pb
+    i64 s5 = c.code_len
+    wb_uleb(c, 1)
+    wb_uleb(c, 3)
+    wb_u8(c, 0x7E)
+    wb_lget(c, 0)
+    wb_u8(c, 0x29)
+    wb_memarg(c, 3, 8)
+    wb_ltee(c, 3)
+    wb_lget(c, 1)
+    wb_u8(c, 0x29)
+    wb_memarg(c, 3, 8)
+    wb_u8(c, 0x52) // ne
+    wb_u8(c, 0x04)
+    wb_u8(c, 0x40)
+    wb_i64(c, 0)
+    wb_u8(c, 0x0F) // return
+    wb_u8(c, 0x0B)
+    wb_lget(c, 3)
+    wb_lget(c, 2)
+    wb_u8(c, 0x7E) // mul
+    wb_lset(c, 3)
+    wb_lget(c, 0)
+    wb_u8(c, 0x29)
+    wb_memarg(c, 3, 0)
+    wb_lset(c, 4)
+    wb_lget(c, 1)
+    wb_u8(c, 0x29)
+    wb_memarg(c, 3, 0)
+    wb_lset(c, 5)
+    wb_u8(c, 0x02)
+    wb_u8(c, 0x40) // block
+    wb_u8(c, 0x03)
+    wb_u8(c, 0x40) // loop
+    wb_lget(c, 3)
+    wb_u8(c, 0x50)
+    wb_u8(c, 0x0D)
+    wb_uleb(c, 1)
+    wb_lget(c, 4)
+    wb_u8(c, 0x31)
+    wb_memarg(c, 0, 0)
+    wb_lget(c, 5)
+    wb_u8(c, 0x31)
+    wb_memarg(c, 0, 0)
+    wb_u8(c, 0x52)
+    wb_u8(c, 0x04)
+    wb_u8(c, 0x40)
+    wb_i64(c, 0)
+    wb_u8(c, 0x0F)
+    wb_u8(c, 0x0B)
+    wb_lget(c, 4)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7C)
+    wb_lset(c, 4)
+    wb_lget(c, 5)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7C)
+    wb_lset(c, 5)
+    wb_lget(c, 3)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7D)
+    wb_lset(c, 3)
+    wb_u8(c, 0x0C)
+    wb_uleb(c, 0)
+    wb_u8(c, 0x0B)
+    wb_u8(c, 0x0B)
+    wb_i64(c, 1)
+    w_finish_body(c, 5, s5)
+
+    // Body 6: rt_arena_create(0: dst, 1: cap); local 2=base
+    i64 s6 = c.code_len
+    wb_uleb(c, 1)
+    wb_uleb(c, 1)
+    wb_u8(c, 0x7E)
+    wb_gget(c, 1)
+    wb_lset(c, 2)
+    wb_gget(c, 1)
+    wb_lget(c, 1)
+    wb_u8(c, 0x7C)
+    wb_gset(c, 1)
+    wb_lget(c, 0)
+    wb_lget(c, 2)
+    wb_u8(c, 0x37)
+    wb_memarg(c, 3, 0)
+    wb_lget(c, 0)
+    wb_i64(c, 0)
+    wb_u8(c, 0x37)
+    wb_memarg(c, 3, 8)
+    wb_lget(c, 0)
+    wb_lget(c, 1)
+    wb_u8(c, 0x37)
+    wb_memarg(c, 3, 16)
+    w_finish_body(c, 6, s6)
+
+    // Body 7: rt_arena_alloc(0: dst, 1: arena, 2: cnt, 3: esz); locals: 4=bytes, 5=used, 6=ptr
+    i64 s7 = c.code_len
+    wb_uleb(c, 1)
+    wb_uleb(c, 3)
+    wb_u8(c, 0x7E)
+    wb_lget(c, 2)
+    wb_lget(c, 3)
+    wb_u8(c, 0x7E)
+    wb_lset(c, 4)
+    wb_lget(c, 1)
+    wb_u8(c, 0x29)
+    wb_memarg(c, 3, 8)
+    wb_i64(c, 7)
+    wb_u8(c, 0x7C)
+    wb_i64(c, -8)
+    wb_u8(c, 0x83)
+    wb_lset(c, 5)
+    wb_lget(c, 1)
+    wb_lget(c, 5)
+    wb_lget(c, 4)
+    wb_u8(c, 0x7C)
+    wb_u8(c, 0x37)
+    wb_memarg(c, 3, 8)
+    wb_lget(c, 1)
+    wb_u8(c, 0x29)
+    wb_memarg(c, 3, 0)
+    wb_lget(c, 5)
+    wb_u8(c, 0x7C)
+    wb_lset(c, 6)
+    wb_lget(c, 0)
+    wb_lget(c, 6)
+    wb_u8(c, 0x37)
+    wb_memarg(c, 3, 0)
+    wb_lget(c, 0)
+    wb_lget(c, 2)
+    wb_u8(c, 0x37)
+    wb_memarg(c, 3, 8)
+    // Zero-initialize allocated arena bytes (memory.fill 0)
+    wb_lget(c, 6)
+    wb_i32(c, 0)
+    wb_lget(c, 4)
+    wb_u8(c, 0xFC)
+    wb_uleb(c, 11)
+    wb_u8(c, 0)
+    w_finish_body(c, 7, s7)
+
+    // Body 8: rt_time_now_ns() -> i64
+    i64 s8 = c.code_len
+    wb_uleb(c, 0)
+    if is_wasi {
+        wb_i32(c, 1)
+        wb_i64(c, 0)
+        wb_i32(c, 24)
+        wb_call(c, 2) // clock_time_get
+        wb_u8(c, 0x1A)
+        wb_i64(c, 24)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+    } else {
+        wb_i64(c, 0)
+    }
+    w_finish_body(c, 8, s8)
+
+    // Body 9: _start()
+    i64 s9 = c.code_len
+    wb_uleb(c, 0)
+    wb_call(c, main_widx)
+    if is_wasi {
+        wb_i32(c, 0)
+        wb_call(c, 1) // proc_exit(0)
+    }
+    w_finish_body(c, 9, s9)
+}
+
+// ===== SSA IR -> Wasm64 Instruction Emitter (PC Dispatch Loop per Function) =====
+
+private w_emit_load(*ctx.Ctx c, i64 ty, i64 off) {
+    i64 sz = types.ty_size(c, ty)
+    bool sgn = types.ty_is_signed(c, ty)
+    if sz == 1 {
+        if sgn { wb_u8(c, 0x30) } else { wb_u8(c, 0x31) }
+        wb_memarg(c, 0, off)
+    } elif sz == 2 {
+        if sgn { wb_u8(c, 0x32) } else { wb_u8(c, 0x33) }
+        wb_memarg(c, 1, off)
+    } elif sz == 4 {
+        if sgn { wb_u8(c, 0x34) } else { wb_u8(c, 0x35) }
+        wb_memarg(c, 2, off)
+    } else {
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, off)
+    }
+}
+
+private w_emit_store(*ctx.Ctx c, i64 ty, i64 off) {
+    i64 sz = types.ty_size(c, ty)
+    if sz == 1 {
+        wb_u8(c, 0x3C)
+        wb_memarg(c, 0, off)
+    } elif sz == 2 {
+        wb_u8(c, 0x3D)
+        wb_memarg(c, 1, off)
+    } elif sz == 4 {
+        wb_u8(c, 0x3E)
+        wb_memarg(c, 2, off)
+    } else {
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, off)
+    }
+}
+
+private w_norm_int(*ctx.Ctx c, i64 ty) {
+    i64 sz = types.ty_size(c, ty)
+    if sz >= 8 { return }
+    if types.ty_is_signed(c, ty) {
+        if sz == 1 { wb_u8(c, 0xC2) }
+        elif sz == 2 { wb_u8(c, 0xC3) }
+        else { wb_u8(c, 0xC4) }
+    } else {
+        if sz == 1 { wb_i64(c, 255) }
+        elif sz == 2 { wb_i64(c, 65535) }
+        else { wb_i64(c, 0xFFFFFFFF) }
+        wb_u8(c, 0x83)
+    }
+}
+
+private w_emit_arith(*ctx.Ctx c, i64 ib, i64 vbase) {
+    i64 op  = c.ir_buf[ib]
+    i64 dst = c.ir_buf[ib + 1]
+    i64 ty  = c.ir_buf[ib + 2]
+    i64 a   = c.ir_buf[ib + 3]
+    i64 bv  = c.ir_buf[ib + 4]
+    if types.ty_is_float(c, ty) {
+        wb_lget(c, vbase + a)
+        if ty == types.T_F32 {
+            wb_u8(c, 0xA7)
+            wb_u8(c, 0xBE) // f32.reinterpret_i32
+            wb_lget(c, vbase + bv)
+            wb_u8(c, 0xA7)
+            wb_u8(c, 0xBE)
+            if op == ir.OP_ADD   { wb_u8(c, 0x92) }
+            elif op == ir.OP_SUB { wb_u8(c, 0x93) }
+            elif op == ir.OP_MUL { wb_u8(c, 0x94) }
+            else                 { wb_u8(c, 0x95) }
+            wb_u8(c, 0xBC) // i32.reinterpret_f32
+            wb_u8(c, 0xAD) // i64.extend_i32_u
+        } else {
+            wb_u8(c, 0xBF)
+            wb_lget(c, vbase + bv)
+            wb_u8(c, 0xBF)
+            if op == ir.OP_ADD   { wb_u8(c, 0xA0) }
+            elif op == ir.OP_SUB { wb_u8(c, 0xA1) }
+            elif op == ir.OP_MUL { wb_u8(c, 0xA2) }
+            else                 { wb_u8(c, 0xA3) }
+            wb_u8(c, 0xBD) // i64.reinterpret_f64
+        }
+        wb_lset(c, vbase + dst)
+        return
+    }
+    bool sgn = types.ty_is_signed(c, ty)
+    wb_lget(c, vbase + a)
+    wb_lget(c, vbase + bv)
+    if op == ir.OP_ADD       { wb_u8(c, 0x7C) }
+    elif op == ir.OP_SUB     { wb_u8(c, 0x7D) }
+    elif op == ir.OP_MUL     { wb_u8(c, 0x7E) }
+    elif op == ir.OP_DIV {
+        if sgn { wb_u8(c, 0x7F) } else { wb_u8(c, 0x80) }
+    } elif op == ir.OP_MOD {
+        if sgn { wb_u8(c, 0x81) } else { wb_u8(c, 0x82) }
+    } elif op == ir.OP_AND   { wb_u8(c, 0x83) }
+    elif op == ir.OP_OR      { wb_u8(c, 0x84) }
+    elif op == ir.OP_XOR     { wb_u8(c, 0x85) }
+    elif op == ir.OP_SHL     { wb_u8(c, 0x86) }
+    elif op == ir.OP_SHR {
+        if sgn { wb_u8(c, 0x87) } else { wb_u8(c, 0x88) }
+    }
+    w_norm_int(c, ty)
+    wb_lset(c, vbase + dst)
+}
+
+private w_emit_cmp(*ctx.Ctx c, i64 ib, i64 vbase) {
+    i64 dst = c.ir_buf[ib + 1]
+    i64 ty  = c.ir_buf[ib + 2]
+    i64 a   = c.ir_buf[ib + 3]
+    i64 bv  = c.ir_buf[ib + 4]
+    i64 cop = c.ir_buf[ib + 6]
+    if types.ty_is_float(c, ty) {
+        wb_lget(c, vbase + a)
+        wb_u8(c, 0xBF)
+        wb_lget(c, vbase + bv)
+        wb_u8(c, 0xBF)
+        if cop == ir.CMP_EQ   { wb_u8(c, 0x61) }
+        elif cop == ir.CMP_NE { wb_u8(c, 0x62) }
+        elif cop == ir.CMP_LT { wb_u8(c, 0x63) }
+        elif cop == ir.CMP_GT { wb_u8(c, 0x64) }
+        elif cop == ir.CMP_LE { wb_u8(c, 0x65) }
+        else                  { wb_u8(c, 0x66) }
+        wb_u8(c, 0xAD)
+        wb_lset(c, vbase + dst)
+        return
+    }
+    bool sgn = types.ty_is_signed(c, ty)
+    wb_lget(c, vbase + a)
+    wb_lget(c, vbase + bv)
+    if cop == ir.CMP_EQ   { wb_u8(c, 0x51) }
+    elif cop == ir.CMP_NE { wb_u8(c, 0x52) }
+    elif cop == ir.CMP_LT {
+        if sgn { wb_u8(c, 0x53) } else { wb_u8(c, 0x54) }
+    } elif cop == ir.CMP_GT {
+        if sgn { wb_u8(c, 0x55) } else { wb_u8(c, 0x56) }
+    } elif cop == ir.CMP_LE {
+        if sgn { wb_u8(c, 0x57) } else { wb_u8(c, 0x58) }
+    } else {
+        if sgn { wb_u8(c, 0x59) } else { wb_u8(c, 0x5A) }
+    }
+    wb_u8(c, 0xAD) // i64.extend_i32_u
+    wb_lset(c, vbase + dst)
+}
+
+private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    i64 lc = c.ir_buf[fb + 10]
+    i64 sc = c.ir_buf[fb + 15]
+    i64 pcnt = c.ir_buf[fb + 6]
+    i64 ret_ty = c.ir_buf[fb + 4]
+    bool has_sret = types.ty_is_agg(c, ret_ty)
+    i64 wasm_params = pcnt
+    if has_sret { wasm_params += 1 }
+
+    // Partition function instructions into basic blocks
+    for l in 0..<lc { c.g_pool[WP_LBL_BLK + l] = 0 }
+    i64 blk_cnt = 1
+    c.g_pool[WP_BLK_ST + 0] = 0
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        if c.ir_buf[b] == ir.OP_LABEL {
+            i64 lid = c.ir_buf[b + 6]
+            if k > c.g_pool[WP_BLK_ST + blk_cnt - 1] {
+                c.g_pool[WP_BLK_EN + blk_cnt - 1] = k
+                c.g_pool[WP_BLK_ST + blk_cnt] = k
+                blk_cnt += 1
+            }
+            c.g_pool[WP_LBL_BLK + lid] = blk_cnt - 1
+        }
+    }
+    c.g_pool[WP_BLK_EN + blk_cnt - 1] = ic
+
+    // Compute frame size for OP_ALLOCA
+    i64 frame_sz = 0
+    for v in 0..<vc { c.g_pool[WP_V_ALLOFF + v] = -1 }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        if c.ir_buf[b] == ir.OP_ALLOCA {
+            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
+            c.g_pool[WP_V_ALLOFF + c.ir_buf[b + 1]] = frame_sz
+            frame_sz += sz
+        }
+    }
+    frame_sz = types.ty_align_up(frame_sz, 16)
+
+    // Locals layout after wasm_params:
+    //   fp_loc  = wasm_params
+    //   pc_loc  = wasm_params + 1
+    //   vbase   = wasm_params + 2       (vc locals for SSA values)
+    //   sbase   = wasm_params + 2 + vc  (sc locals for promoted slots)
+    i64 fp_loc  = wasm_params
+    i64 pc_loc  = wasm_params + 1
+    i64 vbase   = wasm_params + 2
+    i64 sbase   = vbase + vc
+    i64 extra_locals = 2 + vc + sc
+
+    i64 start_off = c.code_len
+    wb_uleb(c, 1)
+    wb_uleb(c, extra_locals)
+    wb_u8(c, 0x7E) // all i64
+
+    // Prologue: save $sp into fp_loc, allocate frame, bind alloca addresses & params
+    wb_gget(c, 0)
+    wb_lset(c, fp_loc)
+    if frame_sz > 0 {
+        wb_gget(c, 0)
+        wb_i64(c, frame_sz)
+        wb_u8(c, 0x7D)
+        wb_gset(c, 0)
+    }
+    for v in 0..<vc {
+        i64 ao = c.g_pool[WP_V_ALLOFF + v]
+        if ao >= 0 {
+            wb_gget(c, 0)
+            wb_i64(c, ao)
+            wb_u8(c, 0x7C)
+            wb_lset(c, vbase + v)
+        }
+    }
+    i64 pbase = 0
+    if has_sret { pbase = 1 }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_SRET_PTR {
+            wb_lget(c, 0)
+            wb_lset(c, vbase + c.ir_buf[b + 1])
+        } elif op == ir.OP_PARAM {
+            wb_lget(c, pbase + c.ir_buf[b + 6])
+            wb_lset(c, vbase + c.ir_buf[b + 1])
+        }
+    }
+
+    // Dispatch loop: pc = 0; loop { for bi in 0..<blk_cnt: if pc == bi { ...; br loop } }
+    wb_i64(c, 0)
+    wb_lset(c, pc_loc)
+    wb_u8(c, 0x03)
+    wb_u8(c, 0x40) // loop $dispatch
+
+    for bi in 0..<blk_cnt {
+        wb_lget(c, pc_loc)
+        wb_i64(c, bi)
+        wb_u8(c, 0x51) // i64.eq
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40) // if
+
+        i64 bst = c.g_pool[WP_BLK_ST + bi]
+        i64 ben = c.g_pool[WP_BLK_EN + bi]
+        bool ended = false
+
+        i64 k = bst
+        while k < ben {
+            i64 b   = ir.IB_IN_BASE + (is + k) * 8
+            i64 op  = c.ir_buf[b]
+            i64 dst = c.ir_buf[b + 1]
+            i64 ty  = c.ir_buf[b + 2]
+            i64 a   = c.ir_buf[b + 3]
+            i64 bv  = c.ir_buf[b + 4]
+            i64 aux = c.ir_buf[b + 6]
+            k += 1
+
+            if op == ir.OP_NOP or op == ir.OP_LABEL or op == ir.OP_ALLOCA or op == ir.OP_PARAM or op == ir.OP_SRET_PTR {
+                continue
+            }
+            if op == ir.OP_CONST_I {
+                wb_i64(c, aux)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_CONST_F {
+                i64 bits = aux
+                if ty == types.T_F32 { bits = ctx.f64_to_f32_bits(aux) }
+                wb_i64(c, bits)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_CONST_STR {
+                wb_lget(c, vbase + a)
+                wb_i64(c, W_RODATA_BASE + aux)
+                wb_u8(c, 0x37)
+                wb_memarg(c, 3, 0)
+                wb_lget(c, vbase + a)
+                wb_i64(c, c.ir_buf[b + 7])
+                wb_u8(c, 0x37)
+                wb_memarg(c, 3, 8)
+                continue
+            }
+            if op == ir.OP_SLOT_LOAD {
+                wb_lget(c, sbase + aux)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_SLOT_STORE {
+                wb_lget(c, vbase + a)
+                wb_lset(c, sbase + aux)
+                continue
+            }
+            if op == ir.OP_LOAD {
+                wb_lget(c, vbase + a)
+                w_emit_load(c, ty, aux)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_STORE {
+                wb_lget(c, vbase + a)
+                wb_lget(c, vbase + bv)
+                w_emit_store(c, ty, aux)
+                continue
+            }
+            if op == ir.OP_MEMCPY {
+                // memory.copy 0 0 (0xFC 0x0A 0x00 0x00)
+                wb_lget(c, vbase + a)
+                wb_lget(c, vbase + bv)
+                wb_i64(c, aux)
+                wb_u8(c, 0xFC)
+                wb_uleb(c, 10)
+                wb_u8(c, 0)
+                wb_u8(c, 0)
+                continue
+            }
+            if op == ir.OP_MEMZERO {
+                // memory.fill 0 (0xFC 0x0B 0x00)
+                wb_lget(c, vbase + a)
+                wb_i32(c, 0)
+                wb_i64(c, aux)
+                wb_u8(c, 0xFC)
+                wb_uleb(c, 11)
+                wb_u8(c, 0)
+                continue
+            }
+            if op == ir.OP_PTR_OFF {
+                wb_lget(c, vbase + a)
+                wb_i64(c, aux)
+                wb_u8(c, 0x7C)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_PTR_ADD {
+                wb_lget(c, vbase + a)
+                wb_lget(c, vbase + bv)
+                wb_i64(c, aux)
+                wb_u8(c, 0x7E)
+                wb_u8(c, 0x7C)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op >= ir.OP_ADD and op <= ir.OP_SHR {
+                w_emit_arith(c, b, vbase)
+                continue
+            }
+            if op == ir.OP_NEG {
+                wb_i64(c, 0)
+                wb_lget(c, vbase + a)
+                wb_u8(c, 0x7D)
+                w_norm_int(c, ty)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_NOT {
+                wb_lget(c, vbase + a)
+                wb_u8(c, 0x50)
+                wb_u8(c, 0xAD)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_BITNOT {
+                wb_lget(c, vbase + a)
+                wb_i64(c, -1)
+                wb_u8(c, 0x85)
+                w_norm_int(c, ty)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_CMP {
+                w_emit_cmp(c, b, vbase)
+                continue
+            }
+            if op == ir.OP_CAST {
+                wb_lget(c, vbase + a)
+                w_norm_int(c, ty)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_BOUNDS {
+                wb_lget(c, vbase + a)
+                wb_lget(c, vbase + bv)
+                wb_u8(c, 0x5A) // ge_u
+                wb_u8(c, 0x04)
+                wb_u8(c, 0x40)
+                wb_u8(c, 0x00) // unreachable
+                wb_u8(c, 0x0B)
+                continue
+            }
+            if op == ir.OP_TRAP {
+                wb_u8(c, 0x00) // unreachable
+                ended = true
+                continue
+            }
+            if op == ir.OP_CALL_EXT {
+                ctx.fail("extern FFI is not supported on wasm64")
+            }
+            if op == ir.OP_SPAWN {
+                ctx.fail("sync.spawn is not supported on wasm64")
+            }
+            if op == ir.OP_STR_EQ {
+                wb_lget(c, vbase + a)
+                wb_lget(c, vbase + bv)
+                wb_i64(c, aux)
+                wb_call(c, rt_base + 5)
+                wb_lset(c, vbase + dst)
+                continue
+            }
+            if op == ir.OP_PRINT {
+                if (aux & 1) != 0 {
+                    wb_i64(c, W_RODATA_BASE + c.ro_space)
+                    wb_i64(c, 1)
+                    wb_call(c, rt_base + 0)
+                }
+                if (aux & 2) != 0 {
+                    wb_i64(c, W_RODATA_BASE + c.ro_nl)
+                    wb_i64(c, 1)
+                    wb_call(c, rt_base + 0)
+                    continue
+                }
+                i64 uty = types.ty_unwrap(c, ty)
+                if uty == types.T_ASCII {
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0x29)
+                    wb_memarg(c, 3, 0)
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0x29)
+                    wb_memarg(c, 3, 8)
+                    wb_call(c, rt_base + 0)
+                } elif uty == types.T_BOOL {
+                    wb_lget(c, vbase + a)
+                    wb_call(c, rt_base + 3)
+                } elif uty == types.T_F64 {
+                    wb_lget(c, vbase + a)
+                    wb_call(c, rt_base + 4)
+                } elif types.ty_is_signed(c, uty) {
+                    wb_lget(c, vbase + a)
+                    wb_call(c, rt_base + 2)
+                } else {
+                    wb_lget(c, vbase + a)
+                    wb_call(c, rt_base + 1)
+                }
+                continue
+            }
+            if op == ir.OP_BUILTIN {
+                i64 bop = aux
+                if bop == ir.BI_ARENA_CREATE {
+                    wb_lget(c, vbase + a)
+                    wb_lget(c, vbase + bv)
+                    wb_call(c, rt_base + 6)
+                } elif bop == ir.BI_ARENA_RESET {
+                    wb_lget(c, vbase + a)
+                    wb_i64(c, 0)
+                    wb_u8(c, 0x37)
+                    wb_memarg(c, 3, 8)
+                } elif bop == ir.BI_ARENA_USED {
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0x29)
+                    wb_memarg(c, 3, 8)
+                    wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_ARENA_ALLOC {
+                    wb_lget(c, vbase + a)
+                    wb_lget(c, vbase + bv)
+                    wb_lget(c, vbase + c.ir_buf[b + 5])
+                    wb_i64(c, c.ir_buf[b + 7])
+                    wb_call(c, rt_base + 7)
+                } elif bop == ir.BI_TIME_NOW_NS {
+                    wb_call(c, rt_base + 8)
+                    wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_OS_EXIT {
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0xA7)
+                    if rt_base > 0 { wb_call(c, 1) } else { wb_u8(c, 0x1A) }
+                } elif bop == ir.BI_ARENA_DESTROY {
+                    continue
+                } elif bop == ir.BI_TIME_CYCLES {
+                    wb_i64(c, 0)
+                    wb_lset(c, vbase + dst)
+                } else {
+                    ctx.fail("builtin not supported on wasm64 yet")
+                }
+                continue
+            }
+            if op == ir.OP_CALL {
+                if a >= 0 { wb_lget(c, vbase + a) }
+                i64 as0 = bv
+                i64 ac0 = c.ir_buf[b + 5]
+                for j in 0..<ac0 {
+                    wb_lget(c, vbase + c.ir_buf[ir.IB_ARG_BASE + as0 + j])
+                }
+                wb_call(c, c.g_pool[WP_FN_WIDX + aux])
+                if dst >= 0 { wb_lset(c, vbase + dst) }
+                continue
+            }
+            if op == ir.OP_JMP {
+                wb_i64(c, c.g_pool[WP_LBL_BLK + aux])
+                wb_lset(c, pc_loc)
+                wb_u8(c, 0x0C)
+                wb_uleb(c, 1) // br $dispatch
+                ended = true
+                continue
+            }
+            if op == ir.OP_BR {
+                wb_i64(c, c.g_pool[WP_LBL_BLK + aux])
+                wb_i64(c, c.g_pool[WP_LBL_BLK + c.ir_buf[b + 7]])
+                wb_lget(c, vbase + a)
+                wb_u8(c, 0xA7) // i32.wrap_i64
+                wb_u8(c, 0x1B) // select
+                wb_lset(c, pc_loc)
+                wb_u8(c, 0x0C)
+                wb_uleb(c, 1)
+                ended = true
+                continue
+            }
+            if op == ir.OP_RET {
+                wb_lget(c, fp_loc)
+                wb_gset(c, 0)
+                if a >= 0 { wb_lget(c, vbase + a) }
+                wb_u8(c, 0x0F) // return
+                ended = true
+                continue
+            }
+        }
+
+        if !ended {
+            if bi + 1 < blk_cnt {
+                wb_i64(c, bi + 1)
+                wb_lset(c, pc_loc)
+                wb_u8(c, 0x0C)
+                wb_uleb(c, 1)
+            }
+        }
+        wb_u8(c, 0x0B) // end if
+    }
+    wb_u8(c, 0x0B) // end loop
+
+    // Fallback unreachable / default return for Wasm validation
+    wb_lget(c, fp_loc)
+    wb_gset(c, 0)
+    if !has_sret and ret_ty != types.T_VOID { wb_i64(c, 0) }
+    w_finish_body(c, body_idx, start_off)
+}
+
+wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
+    bool is_wasi = (c.target_os == ctx.OS_WASI)
+    i64 rt_base = 0
+    if is_wasi { rt_base = 3 }
+
+    // Count active user IR functions and assign Wasm function indices
+    i64 fn_cnt = c.ir_buf[ir.IB_FN_CNT]
+    i64 ucnt = 0
+    for fid in 0..<fn_cnt {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            c.g_pool[WP_FN_WIDX + fid] = rt_base + 10 + ucnt
+            c.g_pool[WP_FN_TIDX + fid] = 10 + ucnt
+            ucnt += 1
+        }
+    }
+    i64 main_widx = c.g_pool[WP_FN_WIDX + c.ir_buf[ir.IB_MAIN_FN]]
+
+    // Build all bodies into c.code[0..]
+    c.code_len = 0
+    w_build_rt_funcs(c, rt_base, is_wasi, main_widx)
+    i64 body_i = 10
+    for fid in 0..<fn_cnt {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            w_emit_user_func(c, fid, body_i, rt_base)
+            body_i += 1
+        }
+    }
+
+    // Assemble final .wasm binary inside c.g_out[0..]
+    c.g_out_len = 0
+    // Magic "\0asm" + version 1
+    ctx.out_u8(c, 0)
+    ctx.out_u8(c, 97)
+    ctx.out_u8(c, 115)
+    ctx.out_u8(c, 109)
+    ctx.out_u32(c, 1)
+
+    // Section 1: Type Section (10 fixed types + ucnt user types)
+    ws_reset(c)
+    ws_uleb(c, 10 + ucnt)
+    // Type 0: (i32,i32,i32,i32)->(i32) [fd_write]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 4)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    // Type 1: (i32)->() [proc_exit]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    ws_uleb(c, 0)
+    // Type 2: (i32,i64,i32)->(i32) [clock_time_get]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 3)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7F)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    // Type 3: (i64,i64)->() [rt_write, rt_arena_create]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 2)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_uleb(c, 0)
+    // Type 4: (i64)->() [rt_print_*]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7E)
+    ws_uleb(c, 0)
+    // Type 5: (i64,i64,i64)->(i64) [rt_str_eq]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 3)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7E)
+    // Type 6: (i64,i64,i64,i64)->() [rt_arena_alloc]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 4)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_uleb(c, 0)
+    // Type 7: ()->(i64) [rt_time_now_ns]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 0)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7E)
+    // Type 8: ()->() [_start]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 0)
+    ws_uleb(c, 0)
+    // Type 9: ()->() spare
+    ws_u8(c, 0x60)
+    ws_uleb(c, 0)
+    ws_uleb(c, 0)
+
+    for fid in 0..<fn_cnt {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            i64 rty = c.ir_buf[fb + 4]
+            bool has_sret = types.ty_is_agg(c, rty)
+            i64 np = c.ir_buf[fb + 6]
+            if has_sret { np += 1 }
+            ws_u8(c, 0x60)
+            ws_uleb(c, np)
+            for p in 0..<np { ws_u8(c, 0x7E) }
+            if !has_sret and rty != types.T_VOID {
+                ws_uleb(c, 1)
+                ws_u8(c, 0x7E)
+            } else {
+                ws_uleb(c, 0)
+            }
+        }
+    }
+    wo_flush_sec(c, 1)
+
+    // Section 2: Import Section (WASI only)
+    if is_wasi {
+        ws_reset(c)
+        ws_uleb(c, 3)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "fd_write")
+        ws_u8(c, 0)
+        ws_uleb(c, 0)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "proc_exit")
+        ws_u8(c, 0)
+        ws_uleb(c, 1)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "clock_time_get")
+        ws_u8(c, 0)
+        ws_uleb(c, 2)
+        wo_flush_sec(c, 2)
+    }
+
+    // Section 3: Function Section (10 runtime + ucnt user)
+    ws_reset(c)
+    ws_uleb(c, 10 + ucnt)
+    ws_uleb(c, 3) // rt_write
+    ws_uleb(c, 4) // rt_print_u64
+    ws_uleb(c, 4) // rt_print_i64
+    ws_uleb(c, 4) // rt_print_bool
+    ws_uleb(c, 4) // rt_print_f64
+    ws_uleb(c, 5) // rt_str_eq
+    ws_uleb(c, 3) // rt_arena_create
+    ws_uleb(c, 6) // rt_arena_alloc
+    ws_uleb(c, 7) // rt_time_now_ns
+    ws_uleb(c, 8) // _start
+    for i in 0..<ucnt { ws_uleb(c, 10 + i) }
+    wo_flush_sec(c, 3)
+
+    // Section 5: Memory Section (memory64 flag = 0x04, initial = 64 pages = 4 MiB)
+    ws_reset(c)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x04)
+    ws_uleb(c, 64)
+    wo_flush_sec(c, 5)
+
+    // Section 6: Global Section ($sp = 1 MiB, $heap = 2 MiB)
+    ws_reset(c)
+    ws_uleb(c, 2)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 1)
+    ws_u8(c, 0x42)
+    ws_sleb(c, W_STACK_INIT)
+    ws_u8(c, 0x0B)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 1)
+    ws_u8(c, 0x42)
+    ws_sleb(c, W_HEAP_INIT)
+    ws_u8(c, 0x0B)
+    wo_flush_sec(c, 6)
+
+    // Section 7: Export Section ("memory" + "_start")
+    ws_reset(c)
+    ws_uleb(c, 2)
+    ws_str(c, "memory")
+    ws_u8(c, 2)
+    ws_uleb(c, 0)
+    ws_str(c, "_start")
+    ws_u8(c, 0)
+    ws_uleb(c, rt_base + 9)
+    wo_flush_sec(c, 7)
+
+    // Section 10: Code Section (stream directly into c.g_out to support large programs)
+    i64 total_bodies = 10 + ucnt
+    // Measure payload length first
+    ws_reset(c)
+    ws_uleb(c, total_bodies)
+    i64 code_sec_len = c.g_pool[99700]
+    for bi in 0..<total_bodies {
+        i64 blen = c.g_pool[WP_BODY_LEN + bi]
+        ws_reset(c)
+        ws_uleb(c, blen)
+        code_sec_len += c.g_pool[99700] + blen
+    }
+    ctx.out_u8(c, 10)
+    wo_uleb(c, code_sec_len)
+    wo_uleb(c, total_bodies)
+    for bi in 0..<total_bodies {
+        i64 boff = c.g_pool[WP_BODY_OFF + bi]
+        i64 blen = c.g_pool[WP_BODY_LEN + bi]
+        wo_uleb(c, blen)
+        for j in 0..<blen { ctx.out_u8(c, i64(c.code[boff + j])) }
+    }
+
+    // Section 11: Data Section (.rodata at memory64 i64.const 1024)
+    ws_reset(c)
+    ws_uleb(c, 1)
+    ws_u8(c, 0)
+    ws_u8(c, 0x42)
+    ws_sleb(c, W_RODATA_BASE)
+    ws_u8(c, 0x0B)
+    ws_uleb(c, c.ro_len)
+    for i in 0..<c.ro_len { ws_u8(c, i64(c.rodata[i])) }
+    wo_flush_sec(c, 11)
+
+    bool ok = fs.write_file(out_path, ascii(c.g_out[0..<c.g_out_len]))
+    if !ok { ctx.fail("failed to write .wasm output file") }
+}

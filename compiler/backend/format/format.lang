@@ -1,0 +1,356 @@
+// Binary format emitters (ELF64, PE32+, flat freestanding).
+
+import frontend/ctx
+import backend/x86_64/x86_64
+import mem
+import fs
+
+// Helper writers into arbitrary []u8 buffer
+private f_u16([]u8 buf, i64 off, i64 v) {
+    buf[off]     = u8(v & 255)
+    buf[off + 1] = u8((v >> 8) & 255)
+}
+
+private f_u32([]u8 buf, i64 off, i64 v) {
+    buf[off]     = u8(v & 255)
+    buf[off + 1] = u8((v >> 8) & 255)
+    buf[off + 2] = u8((v >> 16) & 255)
+    buf[off + 3] = u8((v >> 24) & 255)
+}
+
+private f_u64([]u8 buf, i64 off, i64 v) {
+    f_u32(buf, off, v & 0xFFFFFFFF)
+    f_u32(buf, off + 4, (v >> 32) & 0xFFFFFFFF)
+}
+
+private f_str([]u8 buf, i64 off, ascii s) {
+    i64 n = i64(s.len)
+    for i in 0..<n { buf[off + i] = u8(s[i]) }
+}
+
+private i64 f_align(i64 n, i64 al) {
+    return (n + al - 1) & (0 - al)
+}
+
+private f_patch_x64(*ctx.Ctx c, i64 ro_delta, i64 bss_delta) {
+    for i in 0..<c.cf_cnt {
+        ctx.patch_rel32(c, c.cf_patch[i], c.fn_code_off[c.cf_fn[i]])
+    }
+    for i in 0..<c.rf_cnt {
+        ctx.patch_rel32(c, c.rf_patch[i], ro_delta + c.rf_ro[i])
+    }
+    for i in 0..<c.bf_cnt {
+        ctx.patch_rel32(c, c.bf_patch[i], bss_delta + c.bf_off[i])
+    }
+}
+
+// ===== 1. ELF64 Emitter (x86_64, ARM64, RISC-V 64 Linux) =====
+
+fmt_emit_elf64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    // Use dynamic ELF64 emitter for x86_64-linux.
+    if c.target_arch == ctx.ARCH_X86_64 and c.target_os == ctx.OS_LINUX {
+        x86_64.emit_elf64_dyn(c, arena, out_path)
+        return
+    }
+
+    i64 machine = 62 // EM_X86_64
+    i64 e_flags = 0
+    if c.target_arch == ctx.ARCH_ARM64 {
+        machine = 183 // EM_AARCH64
+    } elif c.target_arch == ctx.ARCH_RISCV64 {
+        machine = 243 // EM_RISCV
+        e_flags = 5   // RVC | FLOAT_ABI_DOUBLE
+    }
+
+    i64 seg_cnt  = 3
+    i64 code_off = 64 + seg_cnt * 56
+    if c.target_arch == ctx.ARCH_ARM64 or c.target_arch == ctx.ARCH_RISCV64 {
+        code_off = f_align(code_off, 16)
+    }
+    i64 load_addr = 0x400000
+    i64 code_end  = code_off + c.code_len
+    i64 ro_off    = f_align(code_end, 4096)
+    i64 ro_delta  = ro_off - code_off
+    i64 ro_end    = ro_off + c.ro_len
+    i64 ro_total  = c.ro_len
+    i64 bss_off   = f_align(ro_end, 4096)
+    i64 bss_delta = bss_off - code_off
+
+    if c.target_arch == ctx.ARCH_X86_64 {
+        f_patch_x64(c, ro_delta, bss_delta)
+    }
+
+    []u8 elf = mem.alloc_bytes(arena, u64(ro_end))
+    elf[0] = u8(127)
+    elf[1] = u8(69)
+    elf[2] = u8(76)
+    elf[3] = u8(70)
+    elf[4] = u8(2)
+    elf[5] = u8(1)
+    elf[6] = u8(1)
+    elf[7] = u8(3) // ELFOSABI_LINUX
+    f_u16(elf, 16, 2)
+    f_u16(elf, 18, machine)
+    f_u32(elf, 20, 1)
+    f_u64(elf, 24, load_addr + code_off + c.rt_start)
+    f_u64(elf, 32, 64)
+    f_u32(elf, 48, e_flags)
+    f_u16(elf, 52, 64)
+    f_u16(elf, 54, 56)
+    f_u16(elf, 56, seg_cnt)
+
+    // Phdr 0: PT_LOAD RX
+    f_u32(elf, 64,  1)
+    f_u32(elf, 68,  5)
+    f_u64(elf, 72,  0)
+    f_u64(elf, 80,  load_addr)
+    f_u64(elf, 88,  load_addr)
+    f_u64(elf, 96,  code_end)
+    f_u64(elf, 104, code_end)
+    f_u64(elf, 112, 4096)
+
+    // Phdr 1: PT_LOAD R (rodata)
+    f_u32(elf, 120, 1)
+    f_u32(elf, 124, 4)
+    f_u64(elf, 128, ro_off)
+    f_u64(elf, 136, load_addr + ro_off)
+    f_u64(elf, 144, load_addr + ro_off)
+    f_u64(elf, 152, ro_total)
+    f_u64(elf, 160, ro_total)
+    f_u64(elf, 168, 4096)
+
+    // Phdr 2: PT_LOAD RW (.bss)
+    f_u32(elf, 176, 1)
+    f_u32(elf, 180, 6)
+    f_u64(elf, 184, 0)
+    f_u64(elf, 192, load_addr + bss_off)
+    f_u64(elf, 200, load_addr + bss_off)
+    f_u64(elf, 208, 0)
+    f_u64(elf, 216, 4096)
+    f_u64(elf, 224, 4096)
+
+    for i in 0..<c.code_len { elf[code_off + i] = c.code[i] }
+    for i in 0..<c.ro_len   { elf[ro_off + i] = c.rodata[i] }
+
+    bool ok = fs.write_exec(out_path, elf[0..<ro_end])
+    if !ok { ctx.fail("failed to write ELF64 binary") }
+}
+
+// ===== 2. Windows x86_64 PE32+ Executable Emitter (KERNEL32.dll 10-slot IAT) =====
+
+private pe_out_u16(*ctx.Ctx c, i64 v) {
+    ctx.out_u8(c, v & 255)
+    ctx.out_u8(c, (v >> 8) & 255)
+}
+
+private pe_out_u64(*ctx.Ctx c, i64 v) {
+    ctx.out_u32(c, v & 0xFFFFFFFF)
+    ctx.out_u32(c, (v >> 32) & 0xFFFFFFFF)
+}
+
+private pe_add_imp_str(*ctx.Ctx c, i64 slot, i64 idata_rva, i64 str_off, ascii name) {
+    i64 cur = c.g_pool[99650]
+    c.g_pool[99660 + slot] = idata_rva + str_off + cur
+    // 2-byte hint (0) + name + NUL + even-align
+    c.g_sec[cur]     = u8(0)
+    c.g_sec[cur + 1] = u8(0)
+    cur += 2
+    i64 n = i64(name.len)
+    for i in 0..<n {
+        c.g_sec[cur] = u8(name[i])
+        cur += 1
+    }
+    c.g_sec[cur] = u8(0)
+    cur += 1
+    if (cur & 1) != 0 {
+        c.g_sec[cur] = u8(0)
+        cur += 1
+    }
+    c.g_pool[99650] = cur
+}
+
+fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    i64 headers_raw = 512
+    i64 text_rva    = 4096
+    i64 text_vsz    = c.code_len
+    if text_vsz == 0 { text_vsz = 1 }
+    i64 text_raw    = f_align(text_vsz, 512)
+    i64 text_foff   = headers_raw
+
+    i64 ro_delta    = f_align(text_vsz, 4096)
+    i64 rdata_rva   = text_rva + ro_delta
+    i64 rdata_vsz   = c.ro_len
+    if rdata_vsz == 0 { rdata_vsz = 1 }
+    i64 rdata_raw   = f_align(rdata_vsz, 512)
+    i64 rdata_foff  = text_foff + text_raw
+
+    i64 idata_rva   = f_align(rdata_rva + rdata_vsz, 4096)
+
+    // Build .idata in c.g_out[0..]:
+    //   2 descriptors (KERNEL32 + null) = 40 bytes
+    //   ILT (11 * 8) = 88 bytes (offset 40)
+    //   IAT (11 * 8) = 88 bytes (offset 128)
+    //   Strings start at offset 216
+    i64 ilt_off = 40
+    i64 iat_off = 128
+    i64 str_off = 216
+
+    // Assemble string pool in c.g_sec[0..]
+    i64 cur = 0
+    ascii k32 = "KERNEL32.dll"
+    for i in 0..<i64(k32.len) {
+        c.g_sec[cur] = u8(k32[i])
+        cur += 1
+    }
+    c.g_sec[cur] = u8(0)
+    cur += 1
+    if (cur & 1) != 0 {
+        c.g_sec[cur] = u8(0)
+        cur += 1
+    }
+    c.g_pool[99650] = cur
+
+    pe_add_imp_str(c, 0, idata_rva, str_off, "ExitProcess")
+    pe_add_imp_str(c, 1, idata_rva, str_off, "GetStdHandle")
+    pe_add_imp_str(c, 2, idata_rva, str_off, "WriteFile")
+    pe_add_imp_str(c, 3, idata_rva, str_off, "VirtualAlloc")
+    pe_add_imp_str(c, 4, idata_rva, str_off, "VirtualFree")
+    pe_add_imp_str(c, 5, idata_rva, str_off, "CloseHandle")
+    pe_add_imp_str(c, 6, idata_rva, str_off, "QueryPerformanceCounter")
+    pe_add_imp_str(c, 7, idata_rva, str_off, "QueryPerformanceFrequency")
+    pe_add_imp_str(c, 8, idata_rva, str_off, "CreateThread")
+    pe_add_imp_str(c, 9, idata_rva, str_off, "WaitForSingleObject")
+    i64 str_len = c.g_pool[99650]
+
+    c.g_out_len = 0
+    // Descriptor 0: KERNEL32.dll
+    ctx.out_u32(c, idata_rva + ilt_off)
+    ctx.out_u32(c, 0)
+    ctx.out_u32(c, 0)
+    ctx.out_u32(c, idata_rva + str_off)
+    ctx.out_u32(c, idata_rva + iat_off)
+    // Descriptor 1: null
+    for z in 0..<20 { ctx.out_u8(c, 0) }
+    // ILT (10 entries + null)
+    for s in 0..<10 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    pe_out_u64(c, 0)
+    // IAT (10 entries + null)
+    for s in 0..<10 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    pe_out_u64(c, 0)
+    // Strings
+    for i in 0..<str_len { ctx.out_u8(c, i64(c.g_sec[i])) }
+
+    i64 idata_vsz  = c.g_out_len
+    i64 idata_raw  = f_align(idata_vsz, 512)
+    i64 idata_foff = rdata_foff + rdata_raw
+    i64 total_sz   = idata_foff + idata_raw
+    i64 img_sz     = f_align(idata_rva + idata_vsz, 4096)
+
+    // Patch x64 code: bf_patch targets IAT at (idata_rva + iat_off) - text_rva + slot*8
+    i64 iat_delta = (idata_rva + iat_off) - text_rva
+    f_patch_x64(c, ro_delta, iat_delta)
+
+    []u8 pe = mem.alloc_bytes(arena, u64(total_sz))
+    // DOS Header (0x80 bytes)
+    pe[0] = u8(77) // 'M'
+    pe[1] = u8(90) // 'Z'
+    f_u32(pe, 60, 128) // e_lfanew = 0x80
+
+    // PE Signature ("PE\0\0" at 0x80)
+    pe[128] = u8(80)
+    pe[129] = u8(69)
+
+    // COFF Header (20 bytes at 132..151)
+    f_u16(pe, 132, 0x8664)
+    f_u16(pe, 134, 3)      // num_sections
+    f_u16(pe, 148, 240)    // opt_hdr_size
+    f_u16(pe, 150, 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional Header PE32+ (240 bytes at 152..391)
+    f_u16(pe, 152, 0x020B)
+    pe[154] = u8(1)
+    f_u32(pe, 156, text_raw)
+    f_u32(pe, 160, rdata_raw + idata_raw)
+    f_u32(pe, 168, text_rva + c.rt_start)
+    f_u32(pe, 172, text_rva)
+    f_u64(pe, 176, 0x140000000) // image_base
+    f_u32(pe, 184, 4096)
+    f_u32(pe, 188, 512)
+    f_u16(pe, 192, 6)
+    f_u16(pe, 200, 6)
+    f_u32(pe, 208, img_sz)
+    f_u32(pe, 212, headers_raw)
+    f_u16(pe, 220, 3)      // CONSOLE CUI
+    f_u16(pe, 222, 0x8160) // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TSA
+    f_u64(pe, 224, 0x100000)
+    f_u64(pe, 232, 4096)
+    f_u64(pe, 240, 0x100000)
+    f_u64(pe, 248, 4096)
+    f_u32(pe, 260, 16)
+    // DataDir[1] = Import Directory (offset 152 + 112 + 8 = 272)
+    f_u32(pe, 272, idata_rva)
+    f_u32(pe, 276, idata_vsz)
+    // DataDir[12] = IAT (offset 152 + 112 + 12*8 = 360)
+    f_u32(pe, 360, idata_rva + iat_off)
+    f_u32(pe, 364, 88)
+
+    // 3 Section Headers (40 bytes each at 392..511)
+    // Section 0: .text
+    f_str(pe, 392, ".text")
+    f_u32(pe, 400, text_vsz)
+    f_u32(pe, 404, text_rva)
+    f_u32(pe, 408, text_raw)
+    f_u32(pe, 412, text_foff)
+    f_u32(pe, 428, 0x60000020)
+
+    // Section 1: .rdata
+    f_str(pe, 432, ".rdata")
+    f_u32(pe, 440, rdata_vsz)
+    f_u32(pe, 444, rdata_rva)
+    f_u32(pe, 448, rdata_raw)
+    f_u32(pe, 452, rdata_foff)
+    f_u32(pe, 468, 0x40000040)
+
+    // Section 2: .idata
+    f_str(pe, 472, ".idata")
+    f_u32(pe, 480, idata_vsz)
+    f_u32(pe, 484, idata_rva)
+    f_u32(pe, 488, idata_raw)
+    f_u32(pe, 492, idata_foff)
+    f_u32(pe, 508, 0xC0000040)
+
+    for i in 0..<c.code_len  { pe[text_foff + i]  = c.code[i] }
+    for i in 0..<c.ro_len    { pe[rdata_foff + i] = c.rodata[i] }
+    for i in 0..<c.g_out_len { pe[idata_foff + i] = c.g_out[i] }
+
+    bool ok = fs.write_exec(out_path, pe[0..<total_sz])
+    if !ok { ctx.fail("failed to write PE32+ executable") }
+}
+
+// ===== 3. Freestanding Flat Binary Emitter =====
+
+fmt_emit_freestanding(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    i64 ro_delta = f_align(c.code_len, 4096)
+    if ro_delta == 0 { ro_delta = 4096 }
+    i64 total = ro_delta + c.ro_len
+    i64 bss_delta = f_align(total, 4096)
+    if c.target_arch == ctx.ARCH_X86_64 {
+        f_patch_x64(c, ro_delta, bss_delta)
+    }
+    []u8 out = mem.alloc_bytes(arena, u64(total))
+    for i in 0..<c.code_len { out[i] = c.code[i] }
+    for i in 0..<c.ro_len   { out[ro_delta + i] = c.rodata[i] }
+    bool ok = fs.write_exec(out_path, out[0..<total])
+    if !ok { ctx.fail("failed to write freestanding binary") }
+}
+
+// Universal dispatcher by target_os
+fmt_emit_binary(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    if c.target_os == ctx.OS_WINDOWS {
+        fmt_emit_pe64(c, arena, out_path)
+    } elif c.target_os == ctx.OS_FREESTANDING {
+        fmt_emit_freestanding(c, arena, out_path)
+    } else {
+        fmt_emit_elf64(c, arena, out_path)
+    }
+}

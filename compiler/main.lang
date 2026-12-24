@@ -1,0 +1,303 @@
+// CLI entry point.
+//
+// Commands:
+//   lang run <file.lang> [--asm f.asm] [--ir] [--time] [--no-checks]
+//   lang build <file.lang> [-o out] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]
+//   lang check <file.lang>
+//   lang gpu <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]
+//   lang asm <file.asm> [-o out]
+//   lang doc <file.lang> [-o out.md] [--check docs.md]
+//   lang <input.lang> <output_elf>    (2-arg bootstrap invocation)
+//
+// Bootstrap chains:
+//   stage0:      bootstrap/stage0/x86_64/{hex0,asm0,lang0} -> compiler/main.lang -> stage2
+//   c99:         bootstrap/c/ -> compiler/main.lang -> stage2
+//   incremental: lang -> compiler/main.lang -> lang
+
+import frontend/ctx
+import frontend/lexer
+import frontend/types
+import ir/ir
+import ir/opt
+import frontend/decl
+import frontend/lower
+import backend/x86_64/x86_64
+import backend/x86_64/x86_64_os
+import backend/x86_64/x86_64_ir
+import backend/format/format
+import backend/wasm64/wasm64
+import backend/arm64/arm64
+import backend/riscv64/riscv64
+import backend/gpu/gpuc
+import tools/tools
+import mem
+import fs
+import os
+import time
+
+private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
+    c.src       = mem.alloc_bytes(arena, 1048576)
+    c.dir_buf   = mem.alloc_bytes(arena, 4096)
+    c.path_buf  = mem.alloc_bytes(arena, 4096)
+    c.mod_names = mem.alloc_bytes(arena, 8192)
+    c.mod_noff  = mem.alloc_i64(arena, 64)
+    c.mod_nlen  = mem.alloc_i64(arena, 64)
+
+    c.tk_kind   = mem.alloc_i64(arena, 262144)
+    c.tk_off    = mem.alloc_i64(arena, 262144)
+    c.tk_len    = mem.alloc_i64(arena, 262144)
+    c.tk_val    = mem.alloc_i64(arena, 262144)
+    c.tk_mod    = mem.alloc_i64(arena, 262144)
+
+    c.code      = mem.alloc_bytes(arena, 4194304)
+    c.rodata    = mem.alloc_bytes(arena, 524288)
+    c.ro_len    = 1
+
+    c.cn_off    = mem.alloc_i64(arena, 4096)
+    c.cn_len    = mem.alloc_i64(arena, 4096)
+    c.cn_mod    = mem.alloc_i64(arena, 4096)
+    c.cn_val    = mem.alloc_i64(arena, 4096)
+    c.cn_priv   = mem.alloc_i64(arena, 4096)
+
+    c.st_off    = mem.alloc_i64(arena, 512)
+    c.st_len    = mem.alloc_i64(arena, 512)
+    c.st_mod    = mem.alloc_i64(arena, 512)
+    c.st_size   = mem.alloc_i64(arena, 512)
+    c.st_fstart = mem.alloc_i64(arena, 512)
+    c.st_fcount = mem.alloc_i64(arena, 512)
+    c.st_priv   = mem.alloc_i64(arena, 512)
+
+    c.fl_off      = mem.alloc_i64(arena, 4096)
+    c.fl_len      = mem.alloc_i64(arena, 4096)
+    c.fl_ty       = mem.alloc_i64(arena, 4096)
+    c.fl_byte_off = mem.alloc_i64(arena, 4096)
+
+    c.fn_off      = mem.alloc_i64(arena, 4096)
+    c.fn_len      = mem.alloc_i64(arena, 4096)
+    c.fn_mod      = mem.alloc_i64(arena, 4096)
+    c.fn_ret      = mem.alloc_i64(arena, 4096)
+    c.fn_pstart   = mem.alloc_i64(arena, 4096)
+    c.fn_pcount   = mem.alloc_i64(arena, 4096)
+    c.fn_code_off = mem.alloc_i64(arena, 4096)
+    c.fn_tok_pos  = mem.alloc_i64(arena, 4096)
+    c.fn_priv     = mem.alloc_i64(arena, 4096)
+    c.pm_ty       = mem.alloc_i64(arena, 16384)
+
+    c.lc_off    = mem.alloc_i64(arena, 1024)
+    c.lc_len    = mem.alloc_i64(arena, 1024)
+    c.lc_ty     = mem.alloc_i64(arena, 1024)
+    c.lc_rbp    = mem.alloc_i64(arena, 1024)
+
+    c.cf_patch  = mem.alloc_i64(arena, 65536)
+    c.cf_fn     = mem.alloc_i64(arena, 65536)
+    c.rf_patch  = mem.alloc_i64(arena, 16384)
+    c.rf_ro     = mem.alloc_i64(arena, 16384)
+    c.bf_patch  = mem.alloc_i64(arena, 1024)
+    c.bf_off    = mem.alloc_i64(arena, 1024)
+
+    c.brk_patch  = mem.alloc_i64(arena, 2048)
+    c.cnt_target = mem.alloc_i64(arena, 256)
+    c.if_ep      = mem.alloc_i64(arena, 2048)
+
+    c.g_pool    = mem.alloc_i64(arena, 524288)
+    c.g_out     = mem.alloc_bytes(arena, 524288)
+    c.g_sec     = mem.alloc_bytes(arena, 262144)
+    c.ir_buf    = mem.alloc_i64(arena, 8388608)
+    c.ty_buf    = mem.alloc_i64(arena, 131072)
+}
+
+private bool set_tgt(*ctx.Ctx c, i64 arch, i64 os_id) {
+    c.target_arch = arch
+    c.target_os   = os_id
+    return true
+}
+
+private bool parse_target(*ctx.Ctx c, ascii ts) {
+    if ts == "x86_64-linux"          { return set_tgt(c, ctx.ARCH_X86_64,  ctx.OS_LINUX) }
+    if ts == "x86_64-windows"        { return set_tgt(c, ctx.ARCH_X86_64,  ctx.OS_WINDOWS) }
+    if ts == "x86_64-freestanding"   { return set_tgt(c, ctx.ARCH_X86_64,  ctx.OS_FREESTANDING) }
+    if ts == "arm64-linux"           { return set_tgt(c, ctx.ARCH_ARM64,   ctx.OS_LINUX) }
+    if ts == "arm64-freestanding"    { return set_tgt(c, ctx.ARCH_ARM64,   ctx.OS_FREESTANDING) }
+    if ts == "riscv64-linux"         { return set_tgt(c, ctx.ARCH_RISCV64, ctx.OS_LINUX) }
+    if ts == "riscv64-freestanding"  { return set_tgt(c, ctx.ARCH_RISCV64, ctx.OS_FREESTANDING) }
+    if ts == "wasm64-wasi"           { return set_tgt(c, ctx.ARCH_WASM64,  ctx.OS_WASI) }
+    if ts == "wasm64-freestanding"   { return set_tgt(c, ctx.ARCH_WASM64,  ctx.OS_FREESTANDING) }
+    return false
+}
+
+private print_usage() {
+    println("Usage: lang <command> [options]")
+    println("  lang run   <file.lang> [--asm f.asm] [--ir] [--time] [--no-checks]")
+    println("  lang build <file.lang> [-o out] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]")
+    println("  lang check <file.lang>")
+    println("  lang gpu   <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]")
+    println("  lang asm   <file.asm> [-o out]")
+    println("  lang doc   <file.lang> [-o out.md] [--check docs.md]")
+}
+
+main() {
+    mem.Arena arena = mem.arena_create(268435456)
+    u64 argc = os.argc()
+    if argc < 2 {
+        print_usage()
+        os.exit(1)
+    }
+
+    ascii a1 = os.arg(&arena, 1)
+    if a1 == "-h" or a1 == "--help" {
+        print_usage()
+        mem.arena_destroy(&arena)
+        return
+    }
+
+    if argc < 3 {
+        print_usage()
+        os.exit(1)
+    }
+
+    ctx.Ctx c = {}
+    init_ctx(&c, &arena)
+
+    // Modes: 0=build, 1=run, 2=check, 3=gpu, 4=asm, 5=doc
+    i64 mode = 0
+    ascii in_path     = a1
+    ascii out_path    = ""
+    ascii asm_path    = ""
+    ascii check_path  = ""
+    ascii gpu_backend = "spirv"
+    u64 arg_start     = 3
+
+    if a1 == "build" {
+        mode = 0
+        in_path = os.arg(&arena, 2)
+    } elif a1 == "run" {
+        mode = 1
+        in_path = os.arg(&arena, 2)
+    } elif a1 == "check" {
+        mode = 2
+        in_path = os.arg(&arena, 2)
+    } elif a1 == "gpu" {
+        mode = 3
+        in_path = os.arg(&arena, 2)
+    } elif a1 == "asm" {
+        mode = 4
+        in_path = os.arg(&arena, 2)
+    } elif a1 == "doc" {
+        mode = 5
+        in_path = os.arg(&arena, 2)
+    } else {
+        // Legacy 2-arg bootstrap invocation: lang <input.lang> <output_elf>
+        mode = 0
+        in_path = a1
+        out_path = os.arg(&arena, 2)
+        arg_start = 3
+    }
+
+    u64 ai = arg_start
+    while ai < argc {
+        ascii fl = os.arg(&arena, ai)
+        if fl == "-o" and ai + 1 < argc {
+            ai += 1
+            out_path = os.arg(&arena, ai)
+        } elif fl == "--asm" and ai + 1 < argc {
+            ai += 1
+            asm_path = os.arg(&arena, ai)
+        } elif fl == "--check" and ai + 1 < argc {
+            ai += 1
+            check_path = os.arg(&arena, ai)
+        } elif fl == "--backend" and ai + 1 < argc {
+            ai += 1
+            gpu_backend = os.arg(&arena, ai)
+        } elif fl == "--target" and ai + 1 < argc {
+            ai += 1
+            ascii ts = os.arg(&arena, ai)
+            if !parse_target(&c, ts) { ctx.fail("invalid --target") }
+        } elif fl == "--ir" {
+            c.dump_ir = 1
+        } elif fl == "--time" {
+            c.show_time = 1
+        } elif fl == "--no-checks" {
+            c.no_checks = 1
+        }
+        ai += 1
+    }
+
+    u64 t0 = time.now_ns()
+
+    if mode == 4 {
+        if i64(out_path.len) == 0 { out_path = "a.out" }
+        tools.tools_run_asm(&c, &arena, in_path, out_path)
+        mem.arena_destroy(&arena)
+        return
+    }
+
+    lexer.load_graph(&c, &arena, in_path)
+
+    if mode == 3 {
+        if i64(out_path.len) == 0 {
+            if gpu_backend == "spirv"  { out_path = "kernel.spv" }
+            elif gpu_backend == "msl"  { out_path = "kernel.metal" }
+            elif gpu_backend == "ptx"  { out_path = "kernel.ptx" }
+            else                       { out_path = "kernel.wgsl" }
+        }
+        gpuc.compile_gpu(&c, gpu_backend, out_path)
+        if c.show_time != 0 {
+            u64 dt_us = (time.now_ns() - t0) / 1000
+            println("GPU compile time (us):", dt_us)
+        }
+        mem.arena_destroy(&arena)
+        return
+    }
+
+    if mode == 5 {
+        tools.tools_run_doc(&c, &arena, out_path, check_path)
+        mem.arena_destroy(&arena)
+        return
+    }
+
+    decl.ld_pass1_decls(&c)
+    lower.low_compile_all(&c)
+    opt.ir_opt_full(&c)
+
+    if c.dump_ir != 0 {
+        ir.ir_dump_all(&c)
+    }
+
+    if mode == 2 {
+        x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+        println("OK:", in_path, "(modules:", c.mod_cnt, ", funcs:", c.ir_buf[ir.IB_FN_CNT], ", code bytes:", c.code_len, ")")
+        mem.arena_destroy(&arena)
+        return
+    }
+
+    if mode == 1 {
+        x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+        ascii run_bin = "/tmp/lang_run"
+        format.fmt_emit_binary(&c, &arena, run_bin)
+        if c.show_time != 0 {
+            u64 dt_us = (time.now_ns() - t0) / 1000
+            println("compile time (us):", dt_us)
+        }
+        i64 rc = os.run(run_bin)
+        mem.arena_destroy(&arena)
+        if rc != 0 { os.exit(rc) }
+        return
+    }
+
+    if i64(out_path.len) == 0 { out_path = "a.out" }
+    if c.target_arch == ctx.ARCH_WASM64 {
+        wasm64.wasm64_compile_and_emit(&c, out_path)
+    } elif c.target_arch == ctx.ARCH_ARM64 {
+        arm64.arm64_compile_and_emit(&c, &arena, out_path)
+    } elif c.target_arch == ctx.ARCH_RISCV64 {
+        riscv64.rv64_compile_and_emit(&c, &arena, out_path)
+    } else {
+        x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+        format.fmt_emit_binary(&c, &arena, out_path)
+    }
+    if c.show_time != 0 {
+        u64 dt_us = (time.now_ns() - t0) / 1000
+        println("compile time (us):", dt_us)
+    }
+    mem.arena_destroy(&arena)
+}

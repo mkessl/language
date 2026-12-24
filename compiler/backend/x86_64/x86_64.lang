@@ -1,0 +1,2014 @@
+// x86-64 instruction encoder, Linux runtime, and dynamic ELF64 emitter.
+
+import frontend/ctx
+import mem
+import fs
+
+// Extended runtime offset slots in c.g_pool[99500..99515]
+const i64 RT_PRINT_F64    = 99500
+const i64 RT_PRINT_UTF32  = 99501
+const i64 RT_UTF32_EQ     = 99502
+const i64 RT_OS_CSTR      = 99503
+const i64 RT_THREAD_SPAWN = 99504
+const i64 RT_THREAD_JOIN  = 99505
+const i64 RT_PANIC_OVF    = 99506
+const i64 RT_PANIC_DIV0   = 99507
+const i64 RT_PANIC_BND    = 99508
+const i64 RT_PANIC_ASSERT = 99509
+const i64 CC_O            = 0
+
+// ===== x86-64 Machine-Code Encoder =====
+
+rex(*ctx.Ctx c, i64 w, i64 r, i64 x, i64 b) {
+    i64 v = 64
+    if w != 0 { v = v | 8 }
+    if r >= 8 { v = v | 4 }
+    if x >= 8 { v = v | 2 }
+    if b >= 8 { v = v | 1 }
+    ctx.e8(c, v)
+}
+
+modrm(*ctx.Ctx c, i64 md, i64 reg, i64 rm) {
+    ctx.e8(c, (md << 6) | ((reg & 7) << 3) | (rm & 7))
+}
+
+modrm_disp(*ctx.Ctx c, i64 reg, i64 base, i64 disp) {
+    if disp == 0 and (base & 7) != 5 {
+        modrm(c, 0, reg, base)
+        if (base & 7) == 4 { ctx.e8(c, 36) }
+    } elif disp >= -128 and disp <= 127 {
+        modrm(c, 1, reg, base)
+        if (base & 7) == 4 { ctx.e8(c, 36) }
+        ctx.e8(c, disp)
+    } else {
+        modrm(c, 2, reg, base)
+        if (base & 7) == 4 { ctx.e8(c, 36) }
+        ctx.e32(c, disp)
+    }
+}
+
+x_push(*ctx.Ctx c, i64 r) {
+    if r >= 8 { ctx.e8(c, 65) }
+    ctx.e8(c, 80 + (r & 7))
+}
+
+x_pop(*ctx.Ctx c, i64 r) {
+    if r >= 8 { ctx.e8(c, 65) }
+    ctx.e8(c, 88 + (r & 7))
+}
+
+x_ret(*ctx.Ctx c) { ctx.e8(c, 195) }
+
+x_syscall(*ctx.Ctx c) {
+    ctx.e8(c, 15)
+    ctx.e8(c, 5)
+}
+
+x_mov_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    if dst == src { return }
+    rex(c, 1, src, 0, dst)
+    ctx.e8(c, 137)
+    modrm(c, 3, src, dst)
+}
+
+x_mov_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    if imm == 0 {
+        if dst >= 8 { rex(c, 0, dst, 0, dst) }
+        ctx.e8(c, 49)
+        modrm(c, 3, dst, dst)
+        return
+    }
+    if imm >= -2147483648 and imm <= 2147483647 {
+        rex(c, 1, 0, 0, dst)
+        ctx.e8(c, 199)
+        modrm(c, 3, 0, dst)
+        ctx.e32(c, imm)
+        return
+    }
+    rex(c, 1, 0, 0, dst)
+    ctx.e8(c, 184 + (dst & 7))
+    ctx.e64(c, imm)
+}
+
+x_load(*ctx.Ctx c, i64 dst, i64 base, i64 disp, i64 sz) {
+    if sz == 1 {
+        rex(c, 1, dst, 0, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 182)
+        modrm_disp(c, dst, base, disp)
+    } elif sz == 4 {
+        if dst >= 8 or base >= 8 { rex(c, 0, dst, 0, base) }
+        ctx.e8(c, 139)
+        modrm_disp(c, dst, base, disp)
+    } else {
+        rex(c, 1, dst, 0, base)
+        ctx.e8(c, 139)
+        modrm_disp(c, dst, base, disp)
+    }
+}
+
+x_store(*ctx.Ctx c, i64 base, i64 disp, i64 src, i64 sz) {
+    if sz == 1 {
+        if src >= 4 or base >= 8 { rex(c, 0, src, 0, base) }
+        ctx.e8(c, 136)
+        modrm_disp(c, src, base, disp)
+    } else {
+        rex(c, 1, src, 0, base)
+        ctx.e8(c, 137)
+        modrm_disp(c, src, base, disp)
+    }
+}
+
+x_lea(*ctx.Ctx c, i64 dst, i64 base, i64 disp) {
+    rex(c, 1, dst, 0, base)
+    ctx.e8(c, 141)
+    modrm_disp(c, dst, base, disp)
+}
+
+x_lea_ro(*ctx.Ctx c, i64 dst, i64 ro_off) {
+    rex(c, 1, dst, 0, 0)
+    ctx.e8(c, 141)
+    modrm(c, 0, dst, 5)
+    c.rf_patch[c.rf_cnt] = c.code_len
+    c.rf_ro[c.rf_cnt]    = ro_off
+    c.rf_cnt += 1
+    ctx.e32(c, 0)
+}
+
+x_lea_bss(*ctx.Ctx c, i64 dst, i64 bss_off) {
+    rex(c, 1, dst, 0, 0)
+    ctx.e8(c, 141)
+    modrm(c, 0, dst, 5)
+    c.bf_patch[c.bf_cnt] = c.code_len
+    c.bf_off[c.bf_cnt]   = bss_off
+    c.bf_cnt += 1
+    ctx.e32(c, 0)
+}
+
+x_add_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    rex(c, 1, src, 0, dst)
+    ctx.e8(c, 1)
+    modrm(c, 3, src, dst)
+}
+
+x_sub_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    rex(c, 1, src, 0, dst)
+    ctx.e8(c, 41)
+    modrm(c, 3, src, dst)
+}
+
+x_and_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    rex(c, 1, src, 0, dst)
+    ctx.e8(c, 33)
+    modrm(c, 3, src, dst)
+}
+
+x_or_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    rex(c, 1, src, 0, dst)
+    ctx.e8(c, 9)
+    modrm(c, 3, src, dst)
+}
+
+x_xor_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    rex(c, 1, src, 0, dst)
+    ctx.e8(c, 49)
+    modrm(c, 3, src, dst)
+}
+
+x_cmp_rr(*ctx.Ctx c, i64 a, i64 b) {
+    rex(c, 1, b, 0, a)
+    ctx.e8(c, 57)
+    modrm(c, 3, b, a)
+}
+
+x_cmp_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    rex(c, 1, 0, 0, dst)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 131)
+        modrm(c, 3, 7, dst)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 129)
+        modrm(c, 3, 7, dst)
+        ctx.e32(c, imm)
+    }
+}
+
+x_test_rr(*ctx.Ctx c, i64 a, i64 b) {
+    rex(c, 1, b, 0, a)
+    ctx.e8(c, 133)
+    modrm(c, 3, b, a)
+}
+
+x_imul_rr(*ctx.Ctx c, i64 dst, i64 src) {
+    rex(c, 1, dst, 0, src)
+    ctx.e8(c, 15)
+    ctx.e8(c, 175)
+    modrm(c, 3, dst, src)
+}
+
+x_add_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    rex(c, 1, 0, 0, dst)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 131)
+        modrm(c, 3, 0, dst)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 129)
+        modrm(c, 3, 0, dst)
+        ctx.e32(c, imm)
+    }
+}
+
+x_sub_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    rex(c, 1, 0, 0, dst)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 131)
+        modrm(c, 3, 5, dst)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 129)
+        modrm(c, 3, 5, dst)
+        ctx.e32(c, imm)
+    }
+}
+
+x_setcc(*ctx.Ctx c, i64 cc, i64 dst) {
+    if dst >= 4 { rex(c, 0, 0, 0, dst) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 144 + cc)
+    modrm(c, 3, 0, dst)
+    rex(c, 1, dst, 0, dst)
+    ctx.e8(c, 15)
+    ctx.e8(c, 182)
+    modrm(c, 3, dst, dst)
+}
+
+i64 x_jmp(*ctx.Ctx c) {
+    ctx.e8(c, 233)
+    i64 p = c.code_len
+    ctx.e32(c, 0)
+    return p
+}
+
+i64 x_jcc(*ctx.Ctx c, i64 cc) {
+    ctx.e8(c, 15)
+    ctx.e8(c, 128 + cc)
+    i64 p = c.code_len
+    ctx.e32(c, 0)
+    return p
+}
+
+i64 x_call(*ctx.Ctx c) {
+    ctx.e8(c, 232)
+    i64 p = c.code_len
+    ctx.e32(c, 0)
+    return p
+}
+
+x_call_at(*ctx.Ctx c, i64 target) {
+    i64 p = x_call(c)
+    ctx.patch_rel32(c, p, target)
+}
+
+i64 arg_reg(i64 idx) {
+    if idx == 0 { return ctx.RDI }
+    if idx == 1 { return ctx.RSI }
+    if idx == 2 { return ctx.RDX }
+    if idx == 3 { return ctx.RCX }
+    if idx == 4 { return ctx.R8 }
+    return ctx.R9
+}
+
+emit_copy_agg(*ctx.Ctx c, i64 dst_reg, i64 src_reg, i64 sz) {
+    if sz <= 0 { return }
+    x_push(c, ctx.RSI)
+    x_push(c, ctx.RDI)
+    x_push(c, ctx.RCX)
+    if dst_reg == ctx.RSI and src_reg == ctx.RDI {
+        x_mov_rr(c, ctx.RAX, dst_reg)
+        x_mov_rr(c, ctx.RSI, src_reg)
+        x_mov_rr(c, ctx.RDI, ctx.RAX)
+    } elif dst_reg == ctx.RSI {
+        x_mov_rr(c, ctx.RDI, dst_reg)
+        x_mov_rr(c, ctx.RSI, src_reg)
+    } else {
+        x_mov_rr(c, ctx.RSI, src_reg)
+        x_mov_rr(c, ctx.RDI, dst_reg)
+    }
+    x_mov_ri(c, ctx.RCX, sz)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    x_pop(c, ctx.RCX)
+    x_pop(c, ctx.RDI)
+    x_pop(c, ctx.RSI)
+}
+
+// ===== Zero-Libc Linux x86-64 Runtime Helpers =====
+
+emit_runtime(*ctx.Ctx c) {
+    i64 ro_nl    = ctx.ro_add_str(c, "\n")
+    i64 ro_space = ctx.ro_add_str(c, " ")
+    i64 ro_minus = ctx.ro_add_str(c, "-")
+    i64 ro_true  = ctx.ro_add_str(c, "true")
+    i64 ro_false = ctx.ro_add_str(c, "false")
+    i64 ro_panic = ctx.ro_add_str(c, "PANIC: assertion failed\n")
+    i64 ro_sh    = ctx.ro_add_cstr(c, "/bin/sh")
+    i64 ro_mc    = ctx.ro_add_cstr(c, "-c")
+    c.ro_nl    = ro_nl
+    c.ro_space = ro_space
+
+    // __rt_os_exit(rdi=code)
+    c.rt_os_exit = c.code_len
+    x_mov_ri(c, ctx.RAX, 60)
+    x_syscall(c)
+
+    // __rt_write(rdi=ptr, rsi=len)
+    c.rt_write = c.code_len
+    x_mov_rr(c, ctx.RDX, ctx.RSI)
+    x_mov_rr(c, ctx.RSI, ctx.RDI)
+    x_mov_ri(c, ctx.RDI, 1)
+    x_mov_ri(c, ctx.RAX, 1)
+    x_syscall(c)
+    x_ret(c)
+
+    // __rt_panic()
+    c.rt_panic = c.code_len
+    x_lea_ro(c, ctx.RSI, ro_panic)
+    x_mov_ri(c, ctx.RDX, 24)
+    x_mov_ri(c, ctx.RDI, 2)
+    x_mov_ri(c, ctx.RAX, 1)
+    x_syscall(c)
+    x_mov_ri(c, ctx.RDI, 1)
+    x_mov_ri(c, ctx.RAX, 60)
+    x_syscall(c)
+
+    // __rt_print_u64(rdi=val)
+    c.rt_print_u64 = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_sub_ri(c, ctx.RSP, 32)
+    x_mov_rr(c, ctx.RAX, ctx.RDI)
+    x_lea(c, ctx.RSI, ctx.RBP, -1)
+    x_mov_ri(c, ctx.RCX, 10)
+    i64 pu_lp = c.code_len
+    x_mov_ri(c, ctx.RDX, 0)
+    ctx.e8(c, 72)
+    ctx.e8(c, 247)
+    ctx.e8(c, 241)
+    x_add_ri(c, ctx.RDX, 48)
+    x_store(c, ctx.RSI, 0, ctx.RDX, 1)
+    x_sub_ri(c, ctx.RSI, 1)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 pu_j = x_jcc(c, ctx.CC_NE)
+    ctx.patch_rel32(c, pu_j, pu_lp)
+    x_add_ri(c, ctx.RSI, 1)
+    x_lea(c, ctx.RDX, ctx.RBP, 0)
+    x_sub_rr(c, ctx.RDX, ctx.RSI)
+    x_mov_rr(c, ctx.RDI, ctx.RSI)
+    x_mov_rr(c, ctx.RSI, ctx.RDX)
+    x_call_at(c, c.rt_write)
+    x_mov_rr(c, ctx.RSP, ctx.RBP)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_print_i64(rdi=val)
+    c.rt_print_i64 = c.code_len
+    x_test_rr(c, ctx.RDI, ctx.RDI)
+    i64 pi_pos = x_jcc(c, ctx.CC_GE)
+    x_push(c, ctx.RDI)
+    x_lea_ro(c, ctx.RDI, ro_minus)
+    x_mov_ri(c, ctx.RSI, 1)
+    x_call_at(c, c.rt_write)
+    x_pop(c, ctx.RDI)
+    rex(c, 1, 0, 0, ctx.RDI)
+    ctx.e8(c, 247)
+    modrm(c, 3, 3, ctx.RDI)
+    ctx.patch_rel32(c, pi_pos, c.code_len)
+    i64 pi_j = x_jmp(c)
+    ctx.patch_rel32(c, pi_j, c.rt_print_u64)
+
+    // __rt_print_bool(rdi=val)
+    c.rt_print_bool = c.code_len
+    x_test_rr(c, ctx.RDI, ctx.RDI)
+    i64 pb_f = x_jcc(c, ctx.CC_E)
+    x_lea_ro(c, ctx.RDI, ro_true)
+    x_mov_ri(c, ctx.RSI, 4)
+    i64 pb_j1 = x_jmp(c)
+    ctx.patch_rel32(c, pb_j1, c.rt_write)
+    ctx.patch_rel32(c, pb_f, c.code_len)
+    x_lea_ro(c, ctx.RDI, ro_false)
+    x_mov_ri(c, ctx.RSI, 5)
+    i64 pb_j2 = x_jmp(c)
+    ctx.patch_rel32(c, pb_j2, c.rt_write)
+
+    // __rt_str_eq(rdi=a, rsi=b) -> rax
+    c.rt_str_eq = c.code_len
+    x_load(c, ctx.RAX, ctx.RDI, 8, 8)
+    x_load(c, ctx.RCX, ctx.RSI, 8, 8)
+    x_cmp_rr(c, ctx.RAX, ctx.RCX)
+    i64 se_no1 = x_jcc(c, ctx.CC_NE)
+    x_load(c, ctx.RDI, ctx.RDI, 0, 8)
+    x_load(c, ctx.RSI, ctx.RSI, 0, 8)
+    i64 se_lp = c.code_len
+    x_test_rr(c, ctx.RCX, ctx.RCX)
+    i64 se_yes = x_jcc(c, ctx.CC_E)
+    x_load(c, ctx.RAX, ctx.RDI, 0, 1)
+    x_load(c, ctx.RDX, ctx.RSI, 0, 1)
+    x_cmp_rr(c, ctx.RAX, ctx.RDX)
+    i64 se_no2 = x_jcc(c, ctx.CC_NE)
+    x_add_ri(c, ctx.RDI, 1)
+    x_add_ri(c, ctx.RSI, 1)
+    x_sub_ri(c, ctx.RCX, 1)
+    i64 se_back = x_jmp(c)
+    ctx.patch_rel32(c, se_back, se_lp)
+    ctx.patch_rel32(c, se_yes, c.code_len)
+    x_mov_ri(c, ctx.RAX, 1)
+    x_ret(c)
+    ctx.patch_rel32(c, se_no1, c.code_len)
+    ctx.patch_rel32(c, se_no2, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_ret(c)
+
+    // __rt_arena_create(rdi=dst_arena, rsi=cap)
+    c.rt_arena_create = c.code_len
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_add_ri(c, ctx.RSI, 4095)
+    x_mov_ri(c, ctx.RAX, -4096)
+    x_and_rr(c, ctx.RSI, ctx.RAX)
+    x_test_rr(c, ctx.RSI, ctx.RSI)
+    i64 ac_nz = x_jcc(c, ctx.CC_NE)
+    x_mov_ri(c, ctx.RSI, 4096)
+    ctx.patch_rel32(c, ac_nz, c.code_len)
+    x_mov_rr(c, ctx.R13, ctx.RSI)
+    x_mov_ri(c, ctx.RDI, 0)
+    x_mov_ri(c, ctx.RDX, 3)
+    x_mov_ri(c, ctx.R10, 34)
+    x_mov_ri(c, ctx.R8, -1)
+    x_mov_ri(c, ctx.R9, 0)
+    x_mov_ri(c, ctx.RAX, 9)
+    x_syscall(c)
+    x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x_mov_ri(c, ctx.RCX, 0)
+    x_store(c, ctx.R12, 8, ctx.RCX, 8)
+    x_store(c, ctx.R12, 16, ctx.R13, 8)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_ret(c)
+
+    // __rt_arena_destroy(rdi=arena)
+    c.rt_arena_destroy = c.code_len
+    x_push(c, ctx.R12)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_load(c, ctx.RDI, ctx.R12, 0, 8)
+    x_load(c, ctx.RSI, ctx.R12, 16, 8)
+    x_test_rr(c, ctx.RDI, ctx.RDI)
+    i64 ad_skip = x_jcc(c, ctx.CC_E)
+    x_mov_ri(c, ctx.RAX, 11)
+    x_syscall(c)
+    ctx.patch_rel32(c, ad_skip, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x_store(c, ctx.R12, 8, ctx.RAX, 8)
+    x_store(c, ctx.R12, 16, ctx.RAX, 8)
+    x_pop(c, ctx.R12)
+    x_ret(c)
+
+    // __rt_arena_alloc(rdi=dst_slice, rsi=arena, rdx=count, rcx=elem_sz)
+    c.rt_arena_alloc = c.code_len
+    x_mov_rr(c, ctx.R8, ctx.RDX)
+    x_imul_rr(c, ctx.R8, ctx.RCX)
+    x_load(c, ctx.R9, ctx.RSI, 8, 8)
+    x_add_ri(c, ctx.R9, 7)
+    x_mov_ri(c, ctx.RAX, -8)
+    x_and_rr(c, ctx.R9, ctx.RAX)
+    x_mov_rr(c, ctx.R10, ctx.R9)
+    x_add_rr(c, ctx.R10, ctx.R8)
+    x_load(c, ctx.R11, ctx.RSI, 16, 8)
+    x_cmp_rr(c, ctx.R10, ctx.R11)
+    i64 aa_ok = x_jcc(c, ctx.CC_BE)
+    i64 aa_p = x_jmp(c)
+    ctx.patch_rel32(c, aa_p, c.rt_panic)
+    ctx.patch_rel32(c, aa_ok, c.code_len)
+    x_store(c, ctx.RSI, 8, ctx.R10, 8)
+    x_load(c, ctx.RAX, ctx.RSI, 0, 8)
+    x_add_rr(c, ctx.RAX, ctx.R9)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 8)
+    x_store(c, ctx.RDI, 8, ctx.RDX, 8)
+    x_push(c, ctx.RDI)
+    x_mov_rr(c, ctx.RDI, ctx.RAX)
+    x_mov_rr(c, ctx.RCX, ctx.R8)
+    x_mov_ri(c, ctx.RAX, 0)
+    ctx.e8(c, 243)
+    ctx.e8(c, 170)
+    x_pop(c, ctx.RDI)
+    x_ret(c)
+
+    // __rt_fs_write_file / __rt_fs_write_exec
+    c.rt_fs_write_file = c.code_len
+    x_mov_ri(c, ctx.RDX, 420)
+    i64 fw_j = x_jmp(c)
+    c.rt_fs_write_exec = c.code_len
+    x_mov_ri(c, ctx.RDX, 493)
+    ctx.patch_rel32(c, fw_j, c.code_len)
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_sub_ri(c, ctx.RSP, 536)
+    x_mov_rr(c, ctx.R12, ctx.RSI)
+    x_mov_rr(c, ctx.R14, ctx.RDX)
+    x_load(c, ctx.RSI, ctx.RDI, 0, 8)
+    x_load(c, ctx.RCX, ctx.RDI, 8, 8)
+    x_lea(c, ctx.RDI, ctx.RBP, -552)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -552)
+    x_mov_ri(c, ctx.RDX, 577)
+    x_mov_rr(c, ctx.R10, ctx.R14)
+    x_mov_ri(c, ctx.RAX, 257)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 fw_fail = x_jcc(c, ctx.CC_L)
+    x_mov_rr(c, ctx.R13, ctx.RAX)
+    x_mov_rr(c, ctx.RDI, ctx.R13)
+    x_load(c, ctx.RSI, ctx.R12, 0, 8)
+    x_load(c, ctx.RDX, ctx.R12, 8, 8)
+    x_mov_ri(c, ctx.RAX, 1)
+    x_syscall(c)
+    x_mov_rr(c, ctx.RDI, ctx.R13)
+    x_mov_ri(c, ctx.RAX, 3)
+    x_syscall(c)
+    x_mov_ri(c, ctx.RAX, 1)
+    i64 fw_end = x_jmp(c)
+    ctx.patch_rel32(c, fw_fail, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    ctx.patch_rel32(c, fw_end, c.code_len)
+    x_add_ri(c, ctx.RSP, 536)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_fs_read_file(rdi=dst, rsi=arena, rdx=path)
+    c.rt_fs_read_file = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_push(c, ctx.R15)
+    x_sub_ri(c, ctx.RSP, 528)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_mov_rr(c, ctx.R13, ctx.RSI)
+    x_load(c, ctx.RSI, ctx.RDX, 0, 8)
+    x_load(c, ctx.RCX, ctx.RDX, 8, 8)
+    x_lea(c, ctx.RDI, ctx.RBP, -560)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -560)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.R10, 0)
+    x_mov_ri(c, ctx.RAX, 257)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 fr_fail = x_jcc(c, ctx.CC_L)
+    x_mov_rr(c, ctx.R14, ctx.RAX)
+    x_mov_rr(c, ctx.RDI, ctx.R14)
+    x_mov_ri(c, ctx.RSI, 0)
+    x_mov_ri(c, ctx.RDX, 2)
+    x_mov_ri(c, ctx.RAX, 8)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 fr_seek_ok = x_jcc(c, ctx.CC_GE)
+    x_mov_ri(c, ctx.RAX, 65536)
+    ctx.patch_rel32(c, fr_seek_ok, c.code_len)
+    x_mov_rr(c, ctx.R15, ctx.RAX)
+    x_mov_rr(c, ctx.RDI, ctx.R14)
+    x_mov_ri(c, ctx.RSI, 0)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.RAX, 8)
+    x_syscall(c)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_mov_rr(c, ctx.RSI, ctx.R13)
+    x_mov_rr(c, ctx.RDX, ctx.R15)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_call_at(c, c.rt_arena_alloc)
+    x_mov_ri(c, ctx.R13, 0)
+    i64 fr_rd_loop = c.code_len
+    x_mov_rr(c, ctx.RDX, ctx.R15)
+    x_sub_rr(c, ctx.RDX, ctx.R13)
+    x_cmp_ri(c, ctx.RDX, 0)
+    i64 fr_rd_done1 = x_jcc(c, ctx.CC_LE)
+    x_mov_rr(c, ctx.RDI, ctx.R14)
+    x_load(c, ctx.RSI, ctx.R12, 0, 8)
+    x_add_rr(c, ctx.RSI, ctx.R13)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_syscall(c)
+    x_cmp_ri(c, ctx.RAX, 0)
+    i64 fr_rd_done2 = x_jcc(c, ctx.CC_LE)
+    x_add_rr(c, ctx.R13, ctx.RAX)
+    i64 fr_rd_back = x_jmp(c)
+    ctx.patch_rel32(c, fr_rd_back, fr_rd_loop)
+    ctx.patch_rel32(c, fr_rd_done1, c.code_len)
+    ctx.patch_rel32(c, fr_rd_done2, c.code_len)
+    x_store(c, ctx.R12, 8, ctx.R13, 8)
+    x_mov_rr(c, ctx.RDI, ctx.R14)
+    x_mov_ri(c, ctx.RAX, 3)
+    x_syscall(c)
+    i64 fr_end = x_jmp(c)
+    ctx.patch_rel32(c, fr_fail, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x_store(c, ctx.R12, 8, ctx.RAX, 8)
+    ctx.patch_rel32(c, fr_end, c.code_len)
+    x_add_ri(c, ctx.RSP, 528)
+    x_pop(c, ctx.R15)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_os_argc() -> rax (reads [bss+0])
+    c.rt_os_argc = c.code_len
+    x_lea_bss(c, ctx.RAX, 0)
+    x_load(c, ctx.RAX, ctx.RAX, 0, 8)
+    x_ret(c)
+
+    // __rt_os_arg(rdi=dst, rsi=arena, rdx=idx)
+    c.rt_os_arg = c.code_len
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_mov_rr(c, ctx.R13, ctx.RSI)
+    x_lea_bss(c, ctx.RAX, 0)
+    x_load(c, ctx.RCX, ctx.RAX, 0, 8)
+    x_cmp_rr(c, ctx.RDX, ctx.RCX)
+    i64 oa_fail = x_jcc(c, ctx.CC_AE)
+    x_load(c, ctx.RCX, ctx.RAX, 8, 8)
+    x_mov_ri(c, ctx.R8, 8)
+    x_imul_rr(c, ctx.RDX, ctx.R8)
+    x_add_rr(c, ctx.RCX, ctx.RDX)
+    x_load(c, ctx.R14, ctx.RCX, 0, 8)
+    x_test_rr(c, ctx.R14, ctx.R14)
+    i64 oa_fail2 = x_jcc(c, ctx.CC_E)
+    x_mov_ri(c, ctx.RCX, 0)
+    i64 oa_sl = c.code_len
+    x_mov_rr(c, ctx.R8, ctx.R14)
+    x_add_rr(c, ctx.R8, ctx.RCX)
+    x_load(c, ctx.RAX, ctx.R8, 0, 1)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 oa_sd = x_jcc(c, ctx.CC_E)
+    x_add_ri(c, ctx.RCX, 1)
+    i64 oa_bk = x_jmp(c)
+    ctx.patch_rel32(c, oa_bk, oa_sl)
+    ctx.patch_rel32(c, oa_sd, c.code_len)
+    x_push(c, ctx.RCX)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_mov_rr(c, ctx.RSI, ctx.R13)
+    x_mov_rr(c, ctx.RDX, ctx.RCX)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_call_at(c, c.rt_arena_alloc)
+    x_pop(c, ctx.RCX)
+    x_load(c, ctx.RDI, ctx.R12, 0, 8)
+    x_mov_rr(c, ctx.RSI, ctx.R14)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    i64 oa_done = x_jmp(c)
+    ctx.patch_rel32(c, oa_fail, c.code_len)
+    ctx.patch_rel32(c, oa_fail2, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x_store(c, ctx.R12, 8, ctx.RAX, 8)
+    ctx.patch_rel32(c, oa_done, c.code_len)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_ret(c)
+
+    // __rt_os_run(rdi=cmd_slice) -> rax=exit_code
+    c.rt_os_run = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_sub_ri(c, ctx.RSP, 2112)
+    x_load(c, ctx.RSI, ctx.RDI, 0, 8)
+    x_load(c, ctx.RCX, ctx.RDI, 8, 8)
+    x_mov_ri(c, ctx.RAX, 2040)
+    x_cmp_rr(c, ctx.RCX, ctx.RAX)
+    i64 or_ok = x_jcc(c, ctx.CC_BE)
+    x_mov_rr(c, ctx.RCX, ctx.RAX)
+    ctx.patch_rel32(c, or_ok, c.code_len)
+    x_lea(c, ctx.RDI, ctx.RBP, -2064)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RAX, 57)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 or_fail = x_jcc(c, ctx.CC_L)
+    i64 or_par  = x_jcc(c, ctx.CC_G)
+    x_lea_ro(c, ctx.RDI, ro_sh)
+    x_store(c, ctx.RBP, -2096, ctx.RDI, 8)
+    x_lea_ro(c, ctx.RAX, ro_mc)
+    x_store(c, ctx.RBP, -2088, ctx.RAX, 8)
+    x_lea(c, ctx.RAX, ctx.RBP, -2064)
+    x_store(c, ctx.RBP, -2080, ctx.RAX, 8)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RBP, -2072, ctx.RAX, 8)
+    x_store(c, ctx.RBP, -2104, ctx.RAX, 8)
+    x_lea(c, ctx.RSI, ctx.RBP, -2096)
+    x_lea_bss(c, ctx.RAX, 0)
+    x_load(c, ctx.RDX, ctx.RAX, 16, 8)
+    x_test_rr(c, ctx.RDX, ctx.RDX)
+    i64 or_env = x_jcc(c, ctx.CC_NE)
+    x_lea(c, ctx.RDX, ctx.RBP, -2104)
+    ctx.patch_rel32(c, or_env, c.code_len)
+    x_mov_ri(c, ctx.RAX, 59)
+    x_syscall(c)
+    x_mov_ri(c, ctx.RDI, 127)
+    x_mov_ri(c, ctx.RAX, 60)
+    x_syscall(c)
+    ctx.patch_rel32(c, or_par, c.code_len)
+    x_mov_rr(c, ctx.RDI, ctx.RAX)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RBP, -2112, ctx.RAX, 8)
+    x_lea(c, ctx.RSI, ctx.RBP, -2112)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.R10, 0)
+    x_mov_ri(c, ctx.RAX, 61)
+    x_syscall(c)
+    x_load(c, ctx.RAX, ctx.RBP, -2112, 4)
+    x_mov_rr(c, ctx.RCX, ctx.RAX)
+    x_mov_ri(c, ctx.RDX, 127)
+    x_and_rr(c, ctx.RCX, ctx.RDX)
+    x_test_rr(c, ctx.RCX, ctx.RCX)
+    i64 or_sig = x_jcc(c, ctx.CC_NE)
+    ctx.e8(c, 72)
+    ctx.e8(c, 193)
+    ctx.e8(c, 232)
+    ctx.e8(c, 8)
+    x_mov_ri(c, ctx.RDX, 255)
+    x_and_rr(c, ctx.RAX, ctx.RDX)
+    i64 or_d1 = x_jmp(c)
+    ctx.patch_rel32(c, or_sig, c.code_len)
+    x_mov_rr(c, ctx.RAX, ctx.RCX)
+    x_add_ri(c, ctx.RAX, 128)
+    i64 or_d2 = x_jmp(c)
+    ctx.patch_rel32(c, or_fail, c.code_len)
+    x_mov_ri(c, ctx.RAX, -1)
+    ctx.patch_rel32(c, or_d1, c.code_len)
+    ctx.patch_rel32(c, or_d2, c.code_len)
+    x_add_ri(c, ctx.RSP, 2112)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_time_now_ns() -> rax
+    c.rt_time_now_ns = c.code_len
+    x_sub_ri(c, ctx.RSP, 24)
+    x_mov_ri(c, ctx.RDI, 1)
+    x_mov_rr(c, ctx.RSI, ctx.RSP)
+    x_mov_ri(c, ctx.RAX, 228)
+    x_syscall(c)
+    x_load(c, ctx.RAX, ctx.RSP, 0, 8)
+    x_mov_ri(c, ctx.RCX, 1000000000)
+    x_imul_rr(c, ctx.RAX, ctx.RCX)
+    x_load(c, ctx.RDX, ctx.RSP, 8, 8)
+    x_add_rr(c, ctx.RAX, ctx.RDX)
+    x_add_ri(c, ctx.RSP, 24)
+    x_ret(c)
+
+    // _start: store kernel argc/argv/envp into .bss[0..23], align rsp, call main, exit(0)
+    c.rt_start = c.code_len
+    x_load(c, ctx.R12, ctx.RSP, 0, 8)
+    x_lea(c, ctx.R13, ctx.RSP, 8)
+    x_mov_rr(c, ctx.R14, ctx.R12)
+    x_add_ri(c, ctx.R14, 1)
+    x_shl_ri(c, ctx.R14, 3)
+    x_add_rr(c, ctx.R14, ctx.R13)
+    x_lea_bss(c, ctx.RAX, 0)
+    x_store(c, ctx.RAX, 0, ctx.R12, 8)
+    x_store(c, ctx.RAX, 8, ctx.R13, 8)
+    x_store(c, ctx.RAX, 16, ctx.R14, 8)
+    ctx.e8(c, 72)
+    ctx.e8(c, 131)
+    ctx.e8(c, 228)
+    ctx.e8(c, 240)
+    i64 cm = x_call(c)
+    c.cf_patch[c.cf_cnt] = cm
+    c.cf_fn[c.cf_cnt]    = c.main_fn_id
+    c.cf_cnt += 1
+    x_mov_ri(c, ctx.RDI, 0)
+    x_mov_ri(c, ctx.RAX, 60)
+    x_syscall(c)
+}
+
+// ===== W^X 3-Segment ELF64 Executable Emitter =====
+
+private b_u16([]u8 buf, i64 off, i64 v) {
+    buf[off]     = u8(v & 255)
+    buf[off + 1] = u8((v >> 8) & 255)
+}
+
+private b_u32([]u8 buf, i64 off, i64 v) {
+    buf[off]     = u8(v & 255)
+    buf[off + 1] = u8((v >> 8) & 255)
+    buf[off + 2] = u8((v >> 16) & 255)
+    buf[off + 3] = u8((v >> 24) & 255)
+}
+
+private b_u64([]u8 buf, i64 off, i64 v) {
+    b_u32(buf, off, v & 0xFFFFFFFF)
+    b_u32(buf, off + 4, (v >> 32) & 0xFFFFFFFF)
+}
+
+emit_elf64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    i64 code_off  = 232
+    i64 load_addr = 0x400000
+    i64 code_end  = code_off + c.code_len
+    i64 ro_off    = (code_end + 4095) & -4096
+    i64 ro_delta  = ro_off - code_off
+    i64 total_sz  = ro_off + c.ro_len
+    i64 bss_off   = (total_sz + 4095) & -4096
+    i64 bss_delta = bss_off - code_off
+
+    for i in 0..<c.cf_cnt {
+        ctx.patch_rel32(c, c.cf_patch[i], c.fn_code_off[c.cf_fn[i]])
+    }
+    for i in 0..<c.rf_cnt {
+        ctx.patch_rel32(c, c.rf_patch[i], ro_delta + c.rf_ro[i])
+    }
+    for i in 0..<c.bf_cnt {
+        ctx.patch_rel32(c, c.bf_patch[i], bss_delta + c.bf_off[i])
+    }
+
+    []u8 elf = mem.alloc_bytes(arena, u64(total_sz))
+
+    // ELF64 Header (64 bytes)
+    elf[0] = u8(127)
+    elf[1] = u8(69)
+    elf[2] = u8(76)
+    elf[3] = u8(70)
+    elf[4] = u8(2)
+    elf[5] = u8(1)
+    elf[6] = u8(1)
+    elf[7] = u8(0)
+    b_u16(elf, 16, 2)
+    b_u16(elf, 18, 62)
+    b_u32(elf, 20, 1)
+    b_u64(elf, 24, load_addr + code_off + c.rt_start)
+    b_u64(elf, 32, 64)
+    b_u16(elf, 52, 64)
+    b_u16(elf, 54, 56)
+    b_u16(elf, 56, 3)
+
+    // Phdr 0: PT_LOAD RX (header + code)
+    b_u32(elf, 64,  1)
+    b_u32(elf, 68,  5)
+    b_u64(elf, 72,  0)
+    b_u64(elf, 80,  load_addr)
+    b_u64(elf, 88,  load_addr)
+    b_u64(elf, 96,  code_end)
+    b_u64(elf, 104, code_end)
+    b_u64(elf, 112, 4096)
+
+    // Phdr 1: PT_LOAD R (rodata)
+    b_u32(elf, 120, 1)
+    b_u32(elf, 124, 4)
+    b_u64(elf, 128, ro_off)
+    b_u64(elf, 136, load_addr + ro_off)
+    b_u64(elf, 144, load_addr + ro_off)
+    b_u64(elf, 152, c.ro_len)
+    b_u64(elf, 160, c.ro_len)
+    b_u64(elf, 168, 4096)
+
+    // Phdr 2: PT_LOAD RW (.bss, 0 bytes on disk)
+    b_u32(elf, 176, 1)
+    b_u32(elf, 180, 6)
+    b_u64(elf, 184, 0)
+    b_u64(elf, 192, load_addr + bss_off)
+    b_u64(elf, 200, load_addr + bss_off)
+    b_u64(elf, 208, 0)
+    b_u64(elf, 216, 4096)
+    b_u64(elf, 224, 4096)
+
+    for i in 0..<c.code_len {
+        elf[code_off + i] = c.code[i]
+    }
+    for i in 0..<c.ro_len {
+        elf[ro_off + i] = c.rodata[i]
+    }
+
+    bool ok = fs.write_exec(out_path, elf[0..<total_sz])
+    if !ok { ctx.fail("failed to write output ELF64") }
+}
+
+// ===== Extended x86-64 Encoders (Narrow Int, SSE2 Float, Atomics, GOT, Fn LEA) =====
+
+x_load_sx(*ctx.Ctx c, i64 dst, i64 base, i64 disp, i64 sz) {
+    if sz == 1 {
+        rex(c, 1, dst, 0, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 190)
+        modrm_disp(c, dst, base, disp)
+    } elif sz == 2 {
+        rex(c, 1, dst, 0, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 191)
+        modrm_disp(c, dst, base, disp)
+    } elif sz == 4 {
+        rex(c, 1, dst, 0, base)
+        ctx.e8(c, 99)
+        modrm_disp(c, dst, base, disp)
+    } else {
+        x_load(c, dst, base, disp, 8)
+    }
+}
+
+x_load_zx(*ctx.Ctx c, i64 dst, i64 base, i64 disp, i64 sz) {
+    if sz == 2 {
+        rex(c, 1, dst, 0, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 183)
+        modrm_disp(c, dst, base, disp)
+    } else {
+        x_load(c, dst, base, disp, sz)
+    }
+}
+
+x_store_sz(*ctx.Ctx c, i64 base, i64 disp, i64 src, i64 sz) {
+    if sz == 2 {
+        ctx.e8(c, 102)
+        if src >= 8 or base >= 8 { rex(c, 0, src, 0, base) }
+        ctx.e8(c, 137)
+        modrm_disp(c, src, base, disp)
+    } elif sz == 4 {
+        if src >= 8 or base >= 8 { rex(c, 0, src, 0, base) }
+        ctx.e8(c, 137)
+        modrm_disp(c, src, base, disp)
+    } else {
+        x_store(c, base, disp, src, sz)
+    }
+}
+
+x_shl_cl(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 211)
+    modrm(c, 3, 4, r)
+}
+
+x_shr_cl(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 211)
+    modrm(c, 3, 5, r)
+}
+
+x_sar_cl(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 211)
+    modrm(c, 3, 7, r)
+}
+
+x_cqo(*ctx.Ctx c) {
+    ctx.e8(c, 72)
+    ctx.e8(c, 153)
+}
+
+x_idiv(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 247)
+    modrm(c, 3, 7, r)
+}
+
+x_div(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 247)
+    modrm(c, 3, 6, r)
+}
+
+x_mul_u64(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 247)
+    modrm(c, 3, 4, r)
+}
+
+x_neg(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 247)
+    modrm(c, 3, 3, r)
+}
+
+x_not(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 247)
+    modrm(c, 3, 2, r)
+}
+
+x_movq_xr(*ctx.Ctx c, i64 xmm, i64 gp) {
+    ctx.e8(c, 102)
+    rex(c, 1, xmm, 0, gp)
+    ctx.e8(c, 15)
+    ctx.e8(c, 110)
+    modrm(c, 3, xmm, gp)
+}
+
+x_movq_rx(*ctx.Ctx c, i64 gp, i64 xmm) {
+    ctx.e8(c, 102)
+    rex(c, 1, xmm, 0, gp)
+    ctx.e8(c, 15)
+    ctx.e8(c, 126)
+    modrm(c, 3, xmm, gp)
+}
+
+x_sd_rr(*ctx.Ctx c, i64 op, i64 dst, i64 src) {
+    ctx.e8(c, 242)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, op)
+    modrm(c, 3, dst, src)
+}
+
+x_ss_rr(*ctx.Ctx c, i64 op, i64 dst, i64 src) {
+    ctx.e8(c, 243)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, op)
+    modrm(c, 3, dst, src)
+}
+
+x_ucomisd(*ctx.Ctx c, i64 a, i64 b) {
+    ctx.e8(c, 102)
+    if a >= 8 or b >= 8 { rex(c, 0, a, 0, b) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 46)
+    modrm(c, 3, a, b)
+}
+
+x_ucomiss(*ctx.Ctx c, i64 a, i64 b) {
+    if a >= 8 or b >= 8 { rex(c, 0, a, 0, b) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 46)
+    modrm(c, 3, a, b)
+}
+
+x_cvtsi2sd(*ctx.Ctx c, i64 xmm, i64 gp) {
+    ctx.e8(c, 242)
+    rex(c, 1, xmm, 0, gp)
+    ctx.e8(c, 15)
+    ctx.e8(c, 42)
+    modrm(c, 3, xmm, gp)
+}
+
+x_cvtsd2si(*ctx.Ctx c, i64 gp, i64 xmm) {
+    ctx.e8(c, 242)
+    rex(c, 1, gp, 0, xmm)
+    ctx.e8(c, 15)
+    ctx.e8(c, 44)
+    modrm(c, 3, gp, xmm)
+}
+
+x_cvtsi2ss(*ctx.Ctx c, i64 xmm, i64 gp) {
+    ctx.e8(c, 243)
+    rex(c, 1, xmm, 0, gp)
+    ctx.e8(c, 15)
+    ctx.e8(c, 42)
+    modrm(c, 3, xmm, gp)
+}
+
+x_cvtss2si(*ctx.Ctx c, i64 gp, i64 xmm) {
+    ctx.e8(c, 243)
+    rex(c, 1, gp, 0, xmm)
+    ctx.e8(c, 15)
+    ctx.e8(c, 44)
+    modrm(c, 3, gp, xmm)
+}
+
+x_cvtss2sd(*ctx.Ctx c, i64 dst, i64 src) {
+    ctx.e8(c, 243)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 90)
+    modrm(c, 3, dst, src)
+}
+
+x_cvtsd2ss(*ctx.Ctx c, i64 dst, i64 src) {
+    ctx.e8(c, 242)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 90)
+    modrm(c, 3, dst, src)
+}
+
+x_call_bss(*ctx.Ctx c, i64 bss_off) {
+    // call qword [rip + rel32] targeting .bss + bss_off (for dynamic GOT)
+    ctx.e8(c, 255)
+    ctx.e8(c, 21)
+    c.bf_patch[c.bf_cnt] = c.code_len
+    c.bf_off[c.bf_cnt]   = bss_off
+    c.bf_cnt += 1
+    ctx.e32(c, 0)
+}
+
+x_lea_fn(*ctx.Ctx c, i64 dst, i64 fn_id) {
+    // lea dst, [rip + fn_off] (recorded in cf_patch so ELF relocator resolves it)
+    rex(c, 1, dst, 0, 0)
+    ctx.e8(c, 141)
+    modrm(c, 0, dst, 5)
+    c.cf_patch[c.cf_cnt] = c.code_len
+    c.cf_fn[c.cf_cnt]    = fn_id
+    c.cf_cnt += 1
+    ctx.e32(c, 0)
+}
+
+x_mfence(*ctx.Ctx c) {
+    ctx.e8(c, 15)
+    ctx.e8(c, 174)
+    ctx.e8(c, 240)
+}
+
+x_rdtsc(*ctx.Ctx c) {
+    ctx.e8(c, 15)
+    ctx.e8(c, 49)
+}
+
+// ===== Compact Immediate, Shift, Branch (rel8), SIB & SSE2/SIMD Encoders =====
+
+x_and_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    rex(c, 1, 0, 0, dst)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 131)
+        modrm(c, 3, 4, dst)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 129)
+        modrm(c, 3, 4, dst)
+        ctx.e32(c, imm)
+    }
+}
+
+x_or_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    rex(c, 1, 0, 0, dst)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 131)
+        modrm(c, 3, 1, dst)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 129)
+        modrm(c, 3, 1, dst)
+        ctx.e32(c, imm)
+    }
+}
+
+x_xor_ri(*ctx.Ctx c, i64 dst, i64 imm) {
+    rex(c, 1, 0, 0, dst)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 131)
+        modrm(c, 3, 6, dst)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 129)
+        modrm(c, 3, 6, dst)
+        ctx.e32(c, imm)
+    }
+}
+
+x_shl_ri(*ctx.Ctx c, i64 dst, i64 cnt) {
+    rex(c, 1, 0, 0, dst)
+    ctx.e8(c, 193)
+    modrm(c, 3, 4, dst)
+    ctx.e8(c, cnt & 63)
+}
+
+x_shr_ri(*ctx.Ctx c, i64 dst, i64 cnt) {
+    rex(c, 1, 0, 0, dst)
+    ctx.e8(c, 193)
+    modrm(c, 3, 5, dst)
+    ctx.e8(c, cnt & 63)
+}
+
+x_sar_ri(*ctx.Ctx c, i64 dst, i64 cnt) {
+    rex(c, 1, 0, 0, dst)
+    ctx.e8(c, 193)
+    modrm(c, 3, 7, dst)
+    ctx.e8(c, cnt & 63)
+}
+
+x_imul_rri(*ctx.Ctx c, i64 dst, i64 src, i64 imm) {
+    rex(c, 1, dst, 0, src)
+    if imm >= -128 and imm <= 127 {
+        ctx.e8(c, 107)
+        modrm(c, 3, dst, src)
+        ctx.e8(c, imm)
+    } else {
+        ctx.e8(c, 105)
+        modrm(c, 3, dst, src)
+        ctx.e32(c, imm)
+    }
+}
+
+x_imul_s64(*ctx.Ctx c, i64 r) {
+    rex(c, 1, 0, 0, r)
+    ctx.e8(c, 247)
+    modrm(c, 3, 5, r)
+}
+
+x_jmp_rel8(*ctx.Ctx c, i64 rel) {
+    ctx.e8(c, 235)
+    ctx.e8(c, rel)
+}
+
+x_jcc_rel8(*ctx.Ctx c, i64 cc, i64 rel) {
+    ctx.e8(c, 112 + cc)
+    ctx.e8(c, rel)
+}
+
+x_extend_reg(*ctx.Ctx c, i64 reg, i64 sz, bool sgn) {
+    if sz == 1 {
+        rex(c, 1, reg, 0, reg)
+        ctx.e8(c, 15)
+        if sgn { ctx.e8(c, 190) } else { ctx.e8(c, 182) }
+        modrm(c, 3, reg, reg)
+    } elif sz == 2 {
+        rex(c, 1, reg, 0, reg)
+        ctx.e8(c, 15)
+        if sgn { ctx.e8(c, 191) } else { ctx.e8(c, 183) }
+        modrm(c, 3, reg, reg)
+    } elif sz == 4 {
+        if sgn {
+            rex(c, 1, reg, 0, reg)
+            ctx.e8(c, 99)
+            modrm(c, 3, reg, reg)
+        } else {
+            if reg >= 8 { rex(c, 0, reg, 0, reg) }
+            ctx.e8(c, 137)
+            modrm(c, 3, reg, reg)
+        }
+    }
+}
+
+modrm_sib(*ctx.Ctx c, i64 reg, i64 base, i64 idx, i64 scale, i64 disp) {
+    i64 ss = 0
+    if scale == 2   { ss = 1 }
+    elif scale == 4 { ss = 2 }
+    elif scale == 8 { ss = 3 }
+    i64 sib = (ss << 6) | ((idx & 7) << 3) | (base & 7)
+    if disp == 0 and (base & 7) != 5 {
+        modrm(c, 0, reg, 4)
+        ctx.e8(c, sib)
+    } elif disp >= -128 and disp <= 127 {
+        modrm(c, 1, reg, 4)
+        ctx.e8(c, sib)
+        ctx.e8(c, disp)
+    } else {
+        modrm(c, 2, reg, 4)
+        ctx.e8(c, sib)
+        ctx.e32(c, disp)
+    }
+}
+
+x_lea_sib(*ctx.Ctx c, i64 dst, i64 base, i64 idx, i64 scale, i64 disp) {
+    rex(c, 1, dst, idx, base)
+    ctx.e8(c, 141)
+    modrm_sib(c, dst, base, idx, scale, disp)
+}
+
+x_load_sib_u(*ctx.Ctx c, i64 dst, i64 base, i64 idx, i64 scale, i64 sz) {
+    if sz == 1 {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 182)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    } elif sz == 2 {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 183)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    } elif sz == 4 {
+        if dst >= 8 or idx >= 8 or base >= 8 { rex(c, 0, dst, idx, base) }
+        ctx.e8(c, 139)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    } else {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 139)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    }
+}
+
+x_load_sib_s(*ctx.Ctx c, i64 dst, i64 base, i64 idx, i64 scale, i64 sz) {
+    if sz == 1 {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 190)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    } elif sz == 2 {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 15)
+        ctx.e8(c, 191)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    } elif sz == 4 {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 99)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    } else {
+        rex(c, 1, dst, idx, base)
+        ctx.e8(c, 139)
+        modrm_sib(c, dst, base, idx, scale, 0)
+    }
+}
+
+x_store_sib(*ctx.Ctx c, i64 base, i64 idx, i64 scale, i64 src, i64 sz) {
+    if sz == 1 {
+        if src >= 4 or idx >= 8 or base >= 8 { rex(c, 0, src, idx, base) }
+        ctx.e8(c, 136)
+        modrm_sib(c, src, base, idx, scale, 0)
+    } elif sz == 2 {
+        ctx.e8(c, 102)
+        if src >= 8 or idx >= 8 or base >= 8 { rex(c, 0, src, idx, base) }
+        ctx.e8(c, 137)
+        modrm_sib(c, src, base, idx, scale, 0)
+    } elif sz == 4 {
+        if src >= 8 or idx >= 8 or base >= 8 { rex(c, 0, src, idx, base) }
+        ctx.e8(c, 137)
+        modrm_sib(c, src, base, idx, scale, 0)
+    } else {
+        rex(c, 1, src, idx, base)
+        ctx.e8(c, 137)
+        modrm_sib(c, src, base, idx, scale, 0)
+    }
+}
+
+x_store_sib_imm8(*ctx.Ctx c, i64 base, i64 idx, i64 scale, i64 imm8) {
+    if idx >= 8 or base >= 8 { rex(c, 0, 0, idx, base) }
+    ctx.e8(c, 198)
+    modrm_sib(c, 0, base, idx, scale, 0)
+    ctx.e8(c, imm8 & 255)
+}
+
+x_movapd_xx(*ctx.Ctx c, i64 dst, i64 src) {
+    if dst == src { return }
+    ctx.e8(c, 102)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 40)
+    modrm(c, 3, dst, src)
+}
+
+x_xorpd_xx(*ctx.Ctx c, i64 dst, i64 src) {
+    ctx.e8(c, 102)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 87)
+    modrm(c, 3, dst, src)
+}
+
+x_movsd_ld(*ctx.Ctx c, i64 xmm, i64 base, i64 disp) {
+    ctx.e8(c, 242)
+    if xmm >= 8 or base >= 8 { rex(c, 0, xmm, 0, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 16)
+    modrm_disp(c, xmm, base, disp)
+}
+
+x_movsd_st(*ctx.Ctx c, i64 base, i64 disp, i64 xmm) {
+    ctx.e8(c, 242)
+    if xmm >= 8 or base >= 8 { rex(c, 0, xmm, 0, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 17)
+    modrm_disp(c, xmm, base, disp)
+}
+
+x_movss_ld(*ctx.Ctx c, i64 xmm, i64 base, i64 disp) {
+    ctx.e8(c, 243)
+    if xmm >= 8 or base >= 8 { rex(c, 0, xmm, 0, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 16)
+    modrm_disp(c, xmm, base, disp)
+}
+
+x_movss_st(*ctx.Ctx c, i64 base, i64 disp, i64 xmm) {
+    ctx.e8(c, 243)
+    if xmm >= 8 or base >= 8 { rex(c, 0, xmm, 0, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 17)
+    modrm_disp(c, xmm, base, disp)
+}
+
+x_movsd_ld_sib(*ctx.Ctx c, i64 xmm, i64 base, i64 idx, i64 scale, i64 disp) {
+    ctx.e8(c, 242)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 16)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+x_movsd_st_sib(*ctx.Ctx c, i64 base, i64 idx, i64 scale, i64 disp, i64 xmm) {
+    ctx.e8(c, 242)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 17)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+x_movss_ld_sib(*ctx.Ctx c, i64 xmm, i64 base, i64 idx, i64 scale, i64 disp) {
+    ctx.e8(c, 243)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 16)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+x_movss_st_sib(*ctx.Ctx c, i64 base, i64 idx, i64 scale, i64 disp, i64 xmm) {
+    ctx.e8(c, 243)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 17)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+x_mulsd_sib(*ctx.Ctx c, i64 xmm, i64 base, i64 idx, i64 scale, i64 disp) {
+    ctx.e8(c, 242)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 89)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+x_addsd_sib(*ctx.Ctx c, i64 xmm, i64 base, i64 idx, i64 scale, i64 disp) {
+    ctx.e8(c, 242)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 88)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+// Packed SSE2 128-bit SIMD encoders (2x f64 per op, baseline x86-64)
+x_movupd_ld_sib(*ctx.Ctx c, i64 xmm, i64 base, i64 idx, i64 scale, i64 disp) {
+    ctx.e8(c, 102)
+    if xmm >= 8 or idx >= 8 or base >= 8 { rex(c, 0, xmm, idx, base) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 16)
+    modrm_sib(c, xmm, base, idx, scale, disp)
+}
+
+x_mulpd_xx(*ctx.Ctx c, i64 dst, i64 src) {
+    ctx.e8(c, 102)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 89)
+    modrm(c, 3, dst, src)
+}
+
+x_addpd_xx(*ctx.Ctx c, i64 dst, i64 src) {
+    ctx.e8(c, 102)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 88)
+    modrm(c, 3, dst, src)
+}
+
+x_unpckhpd_xx(*ctx.Ctx c, i64 dst, i64 src) {
+    ctx.e8(c, 102)
+    if dst >= 8 or src >= 8 { rex(c, 0, dst, 0, src) }
+    ctx.e8(c, 15)
+    ctx.e8(c, 21)
+    modrm(c, 3, dst, src)
+}
+
+// ===== Extended Runtime Helpers (f64, UTF-32, cstr, Linux Threads, Traps) =====
+
+private emit_panic_stub(*ctx.Ctx c, ascii msg) {
+    i64 ro = ctx.ro_add_str(c, msg)
+    x_lea_ro(c, ctx.RSI, ro)
+    x_mov_ri(c, ctx.RDX, i64(msg.len))
+    x_mov_ri(c, ctx.RDI, 2)
+    x_mov_ri(c, ctx.RAX, 1)
+    x_syscall(c)
+    x_mov_ri(c, ctx.RDI, 1)
+    x_mov_ri(c, ctx.RAX, 60)
+    x_syscall(c)
+}
+
+emit_runtime_ext(*ctx.Ctx c) {
+    // Panic stubs
+    c.g_pool[RT_PANIC_ASSERT] = c.code_len
+    emit_panic_stub(c, "panic: assertion failed\n")
+    c.g_pool[RT_PANIC_BND] = c.code_len
+    emit_panic_stub(c, "panic: index out of bounds\n")
+    c.g_pool[RT_PANIC_OVF] = c.code_len
+    emit_panic_stub(c, "panic: integer overflow\n")
+    c.g_pool[RT_PANIC_DIV0] = c.code_len
+    emit_panic_stub(c, "panic: division by zero\n")
+
+    i64 ro_minus = ctx.ro_add_str(c, "-")
+    i64 ro_dot   = ctx.ro_add_str(c, ".")
+
+    // __rt_print_f64(rdi = f64 bits)
+    c.g_pool[RT_PRINT_F64] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.R12)
+    x_sub_ri(c, ctx.RSP, 24)
+    x_store(c, ctx.RBP, -16, ctx.RDI, 8)
+    x_test_rr(c, ctx.RDI, ctx.RDI)
+    i64 f64_pos = x_jcc(c, ctx.CC_GE)
+    x_lea_ro(c, ctx.RDI, ro_minus)
+    x_mov_ri(c, ctx.RSI, 1)
+    x_call_at(c, c.rt_write)
+    x_load(c, ctx.RAX, ctx.RBP, -16, 8)
+    x_mov_ri(c, ctx.RCX, 0x7FFFFFFFFFFFFFFF)
+    x_and_rr(c, ctx.RAX, ctx.RCX)
+    x_store(c, ctx.RBP, -16, ctx.RAX, 8)
+    ctx.patch_rel32(c, f64_pos, c.code_len)
+    // xmm0 = [rbp-16]; r12 = trunc(xmm0); print_u64(r12); print "."
+    x_load(c, ctx.RAX, ctx.RBP, -16, 8)
+    x_movq_xr(c, 0, ctx.RAX)
+    x_cvtsd2si(c, ctx.R12, 0)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_call_at(c, c.rt_print_u64)
+    x_lea_ro(c, ctx.RDI, ro_dot)
+    x_mov_ri(c, ctx.RSI, 1)
+    x_call_at(c, c.rt_write)
+    // frac = trunc((xmm0 - f64(r12)) * 1000000.0)
+    x_load(c, ctx.RAX, ctx.RBP, -16, 8)
+    x_movq_xr(c, 0, ctx.RAX)
+    x_cvtsi2sd(c, 1, ctx.R12)
+    x_sd_rr(c, 92, 0, 1) // subsd xmm0, xmm1
+    x_mov_ri(c, ctx.RAX, 1000000)
+    x_cvtsi2sd(c, 1, ctx.RAX)
+    x_sd_rr(c, 89, 0, 1) // mulsd xmm0, xmm1
+    x_cvtsd2si(c, ctx.RAX, 0)
+    x_mov_ri(c, ctx.RCX, 10)
+    x_mov_ri(c, ctx.R8, 6)
+    x_lea(c, ctx.RSI, ctx.RBP, -18)
+    i64 dloop = c.code_len
+    x_mov_ri(c, ctx.RDX, 0)
+    x_div(c, ctx.RCX)
+    x_add_ri(c, ctx.RDX, 48)
+    x_sub_ri(c, ctx.RSI, 1)
+    x_store(c, ctx.RSI, 0, ctx.RDX, 1)
+    x_sub_ri(c, ctx.R8, 1)
+    x_test_rr(c, ctx.R8, ctx.R8)
+    i64 jdl = x_jcc(c, ctx.CC_NE)
+    ctx.patch_rel32(c, jdl, dloop)
+    x_lea(c, ctx.RDI, ctx.RBP, -24)
+    x_mov_ri(c, ctx.RSI, 6)
+    x_call_at(c, c.rt_write)
+    x_add_ri(c, ctx.RSP, 24)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_print_utf32(rdi = ptr to u32, rsi = cp_len)
+    c.g_pool[RT_PRINT_UTF32] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_sub_ri(c, ctx.RSP, 16)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_mov_rr(c, ctx.R13, ctx.RSI)
+    i64 u32_lp = c.code_len
+    x_test_rr(c, ctx.R13, ctx.R13)
+    i64 u32_dn = x_jcc(c, ctx.CC_E)
+    x_load(c, ctx.RAX, ctx.R12, 0, 4)
+    x_add_ri(c, ctx.R12, 4)
+    x_sub_ri(c, ctx.R13, 1)
+    x_cmp_ri(c, ctx.RAX, 128)
+    i64 n1 = x_jcc(c, ctx.CC_AE)
+    x_store(c, ctx.RBP, -24, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RSI, 1)
+    i64 e1 = x_jmp(c)
+    ctx.patch_rel32(c, n1, c.code_len)
+    x_cmp_ri(c, ctx.RAX, 2048)
+    i64 n2 = x_jcc(c, ctx.CC_AE)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_mov_ri(c, ctx.RCX, 6)
+    x_shr_cl(c, ctx.RDX)
+    x_mov_ri(c, ctx.R8, 192)
+    x_or_rr(c, ctx.RDX, ctx.R8)
+    x_store(c, ctx.RBP, -24, ctx.RDX, 1)
+    x_mov_ri(c, ctx.R8, 63)
+    x_and_rr(c, ctx.RAX, ctx.R8)
+    x_mov_ri(c, ctx.R8, 128)
+    x_or_rr(c, ctx.RAX, ctx.R8)
+    x_store(c, ctx.RBP, -23, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RSI, 2)
+    i64 e2 = x_jmp(c)
+    ctx.patch_rel32(c, n2, c.code_len)
+    x_cmp_ri(c, ctx.RAX, 65536)
+    i64 n3 = x_jcc(c, ctx.CC_AE)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_mov_ri(c, ctx.RCX, 12)
+    x_shr_cl(c, ctx.RDX)
+    x_mov_ri(c, ctx.R8, 224)
+    x_or_rr(c, ctx.RDX, ctx.R8)
+    x_store(c, ctx.RBP, -24, ctx.RDX, 1)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_mov_ri(c, ctx.RCX, 6)
+    x_shr_cl(c, ctx.RDX)
+    x_mov_ri(c, ctx.R8, 63)
+    x_and_rr(c, ctx.RDX, ctx.R8)
+    x_mov_ri(c, ctx.R8, 128)
+    x_or_rr(c, ctx.RDX, ctx.R8)
+    x_store(c, ctx.RBP, -23, ctx.RDX, 1)
+    x_mov_ri(c, ctx.R8, 63)
+    x_and_rr(c, ctx.RAX, ctx.R8)
+    x_mov_ri(c, ctx.R8, 128)
+    x_or_rr(c, ctx.RAX, ctx.R8)
+    x_store(c, ctx.RBP, -22, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RSI, 3)
+    i64 e3 = x_jmp(c)
+    ctx.patch_rel32(c, n3, c.code_len)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_mov_ri(c, ctx.RCX, 18)
+    x_shr_cl(c, ctx.RDX)
+    x_mov_ri(c, ctx.R8, 240)
+    x_or_rr(c, ctx.RDX, ctx.R8)
+    x_store(c, ctx.RBP, -24, ctx.RDX, 1)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_mov_ri(c, ctx.RCX, 12)
+    x_shr_cl(c, ctx.RDX)
+    x_mov_ri(c, ctx.R8, 63)
+    x_and_rr(c, ctx.RDX, ctx.R8)
+    x_mov_ri(c, ctx.R8, 128)
+    x_or_rr(c, ctx.RDX, ctx.R8)
+    x_store(c, ctx.RBP, -23, ctx.RDX, 1)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_mov_ri(c, ctx.RCX, 6)
+    x_shr_cl(c, ctx.RDX)
+    x_mov_ri(c, ctx.R8, 63)
+    x_and_rr(c, ctx.RDX, ctx.R8)
+    x_mov_ri(c, ctx.R8, 128)
+    x_or_rr(c, ctx.RDX, ctx.R8)
+    x_store(c, ctx.RBP, -22, ctx.RDX, 1)
+    x_mov_ri(c, ctx.R8, 63)
+    x_and_rr(c, ctx.RAX, ctx.R8)
+    x_mov_ri(c, ctx.R8, 128)
+    x_or_rr(c, ctx.RAX, ctx.R8)
+    x_store(c, ctx.RBP, -21, ctx.RAX, 1)
+    x_mov_ri(c, ctx.RSI, 4)
+    ctx.patch_rel32(c, e1, c.code_len)
+    ctx.patch_rel32(c, e2, c.code_len)
+    ctx.patch_rel32(c, e3, c.code_len)
+    x_lea(c, ctx.RDI, ctx.RBP, -24)
+    x_call_at(c, c.rt_write)
+    i64 u32_bk = x_jmp(c)
+    ctx.patch_rel32(c, u32_bk, u32_lp)
+    ctx.patch_rel32(c, u32_dn, c.code_len)
+    x_add_ri(c, ctx.RSP, 16)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_utf32_eq(rdi = a_slice, rsi = b_slice) -> rax (0/1)
+    c.g_pool[RT_UTF32_EQ] = c.code_len
+    x_load(c, ctx.RAX, ctx.RDI, 8, 8)
+    x_load(c, ctx.RCX, ctx.RSI, 8, 8)
+    x_cmp_rr(c, ctx.RAX, ctx.RCX)
+    i64 uq_ne = x_jcc(c, ctx.CC_NE)
+    x_load(c, ctx.RDI, ctx.RDI, 0, 8)
+    x_load(c, ctx.RSI, ctx.RSI, 0, 8)
+    i64 uq_lp = c.code_len
+    x_test_rr(c, ctx.RCX, ctx.RCX)
+    i64 uq_yes = x_jcc(c, ctx.CC_E)
+    x_load(c, ctx.R8, ctx.RDI, 0, 4)
+    x_load(c, ctx.R9, ctx.RSI, 0, 4)
+    x_cmp_rr(c, ctx.R8, ctx.R9)
+    i64 uq_no = x_jcc(c, ctx.CC_NE)
+    x_add_ri(c, ctx.RDI, 4)
+    x_add_ri(c, ctx.RSI, 4)
+    x_sub_ri(c, ctx.RCX, 1)
+    i64 uq_bk = x_jmp(c)
+    ctx.patch_rel32(c, uq_bk, uq_lp)
+    ctx.patch_rel32(c, uq_yes, c.code_len)
+    x_mov_ri(c, ctx.RAX, 1)
+    x_ret(c)
+    ctx.patch_rel32(c, uq_ne, c.code_len)
+    ctx.patch_rel32(c, uq_no, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_ret(c)
+
+    // __rt_os_cstr(rdi = arena_ptr, rsi = ascii_slice_ptr) -> rax (*u8 NUL-terminated)
+    c.g_pool[RT_OS_CSTR] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_sub_ri(c, ctx.RSP, 16)
+    x_mov_rr(c, ctx.R12, ctx.RSI)
+    x_load(c, ctx.R13, ctx.R12, 8, 8)
+    x_mov_rr(c, ctx.RSI, ctx.RDI)
+    x_lea(c, ctx.RDI, ctx.RBP, -32)
+    x_mov_rr(c, ctx.RDX, ctx.R13)
+    x_add_ri(c, ctx.RDX, 1)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_call_at(c, c.rt_arena_alloc)
+    x_load(c, ctx.RDI, ctx.RBP, -32, 8)
+    x_load(c, ctx.RSI, ctx.R12, 0, 8)
+    x_mov_rr(c, ctx.RCX, ctx.R13)
+    x_push(c, ctx.RDI)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    x_pop(c, ctx.RAX)
+    x_add_ri(c, ctx.RSP, 16)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_thread_spawn(rdi = fn_addr, rsi = arg) -> rax = tcb handle
+    c.g_pool[RT_THREAD_SPAWN] = c.code_len
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_mov_rr(c, ctx.R13, ctx.RSI)
+    x_mov_ri(c, ctx.RDI, 0)
+    x_mov_ri(c, ctx.RSI, 65536)
+    x_mov_ri(c, ctx.RDX, 3)
+    x_mov_ri(c, ctx.R10, 34)
+    x_mov_ri(c, ctx.R8, -1)
+    x_mov_ri(c, ctx.R9, 0)
+    x_mov_ri(c, ctx.RAX, 9)
+    x_syscall(c)
+    x_mov_rr(c, ctx.RSI, ctx.RAX)
+    x_add_ri(c, ctx.RSI, 65472)
+    x_store(c, ctx.RSI, 0, ctx.RAX, 8)
+    x_store(c, ctx.RSI, 8, ctx.R12, 8)
+    x_store(c, ctx.RSI, 16, ctx.R13, 8)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_store_sz(c, ctx.RSI, 24, ctx.RCX, 4)
+    x_mov_rr(c, ctx.R12, ctx.RSI)
+    x_mov_ri(c, ctx.RDI, 0x210F00)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_lea(c, ctx.R10, ctx.RSI, 24)
+    x_mov_ri(c, ctx.R8, 0)
+    x_mov_ri(c, ctx.RAX, 56)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 is_par = x_jcc(c, ctx.CC_NE)
+    x_load(c, ctx.R12, ctx.RSP, 8, 8)
+    x_load(c, ctx.RDI, ctx.RSP, 16, 8)
+    ctx.e8(c, 65)
+    ctx.e8(c, 255)
+    ctx.e8(c, 212)
+    x_mov_ri(c, ctx.RDI, 0)
+    x_mov_ri(c, ctx.RAX, 60)
+    x_syscall(c)
+    ctx.patch_rel32(c, is_par, c.code_len)
+    x_mov_rr(c, ctx.RAX, ctx.R12)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_ret(c)
+
+    // __rt_thread_join(rdi = tcb)
+    c.g_pool[RT_THREAD_JOIN] = c.code_len
+    x_push(c, ctx.R12)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    i64 j_lp = c.code_len
+    x_load(c, ctx.RDX, ctx.R12, 24, 4)
+    x_test_rr(c, ctx.RDX, ctx.RDX)
+    i64 j_dn = x_jcc(c, ctx.CC_E)
+    x_lea(c, ctx.RDI, ctx.R12, 24)
+    x_mov_ri(c, ctx.RSI, 0)
+    x_mov_ri(c, ctx.R10, 0)
+    x_mov_ri(c, ctx.R8, 0)
+    x_mov_ri(c, ctx.R9, 0)
+    x_mov_ri(c, ctx.RAX, 202)
+    x_syscall(c)
+    i64 j_bk = x_jmp(c)
+    ctx.patch_rel32(c, j_bk, j_lp)
+    ctx.patch_rel32(c, j_dn, c.code_len)
+    x_load(c, ctx.RDI, ctx.R12, 0, 8)
+    x_mov_ri(c, ctx.RSI, 65536)
+    x_mov_ri(c, ctx.RAX, 11)
+    x_syscall(c)
+    x_pop(c, ctx.R12)
+    x_ret(c)
+}
+
+// ===== Dynamic ELF64 Emitter (PT_INTERP + PT_DYNAMIC + .dynstr + .dynsym + .hash + .rela.dyn -> GOT) =====
+
+private d_u32(*ctx.Ctx c, i64 v) {
+    ctx.out_u32(c, v)
+}
+
+private d_u64(*ctx.Ctx c, i64 v) {
+    ctx.out_u32(c, v & 0xFFFFFFFF)
+    ctx.out_u32(c, (v >> 32) & 0xFFFFFFFF)
+}
+
+private d_pad8(*ctx.Ctx c) {
+    while (c.g_out_len & 7) != 0 { ctx.out_u8(c, 0) }
+}
+
+emit_elf64_dyn(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    i64 elib_cnt = c.ir_buf[5]
+    i64 esym_cnt = c.ir_buf[6]
+    if esym_cnt == 0 {
+        emit_elf64(c, arena, out_path)
+        return
+    }
+
+    // 5 program headers: PT_INTERP, PT_LOAD(RX), PT_LOAD(R), PT_LOAD(RW), PT_DYNAMIC => 64 + 5*56 = 344
+    i64 code_off  = 344
+    i64 load_addr = 0x400000
+    i64 code_end  = code_off + c.code_len
+    i64 ro_off    = (code_end + 4095) & -4096
+    i64 ro_delta  = ro_off - code_off
+    i64 dyn_base  = (ro_off + c.ro_len + 7) & -8
+
+    // Build dynamic linking tables inside c.g_out[0..]
+    c.g_out_len = 0
+    // 1. PT_INTERP string
+    i64 interp_off = dyn_base
+    ascii interp = "/lib64/ld-linux-x86-64.so.2"
+    ctx.out_str(c, interp)
+    ctx.out_u8(c, 0)
+    i64 interp_len = i64(interp.len) + 1
+    d_pad8(c)
+
+    // 2. .dynstr (\0 + lib names + sym names)
+    i64 dynstr_off = dyn_base + c.g_out_len
+    i64 ds_start = c.g_out_len
+    ctx.out_u8(c, 0)
+    for i in 0..<elib_cnt {
+        i64 lb = 164864 + i * 4
+        c.ir_buf[lb + 2] = c.g_out_len - ds_start
+        ctx.out_span(c, c.ir_buf[lb], c.ir_buf[lb + 1])
+        ctx.out_u8(c, 0)
+    }
+    for i in 0..<esym_cnt {
+        i64 sb = 165888 + i * 8
+        c.ir_buf[sb + 4] = c.g_out_len - ds_start
+        ctx.out_span(c, c.ir_buf[sb], c.ir_buf[sb + 1])
+        ctx.out_u8(c, 0)
+    }
+    i64 dynstr_sz = c.g_out_len - ds_start
+    d_pad8(c)
+
+    // 3. .dynsym (index 0 = null, 1..esym_cnt = UNDEF GLOBAL FUNC, 24 bytes each)
+    i64 dynsym_off = dyn_base + c.g_out_len
+    for z in 0..<24 { ctx.out_u8(c, 0) }
+    for i in 0..<esym_cnt {
+        i64 sb = 165888 + i * 8
+        d_u32(c, c.ir_buf[sb + 4]) // st_name
+        ctx.out_u8(c, 18)          // STB_GLOBAL(1)<<4 | STT_FUNC(2)
+        ctx.out_u8(c, 0)           // st_other
+        ctx.out_u8(c, 0)           // st_shndx lo
+        ctx.out_u8(c, 0)           // st_shndx hi
+        d_u64(c, 0)                // st_value
+        d_u64(c, 0)                // st_size
+    }
+
+    // 4. SysV .hash (nbucket=1, nchain=esym_cnt+1, zeros)
+    i64 hash_off = dyn_base + c.g_out_len
+    d_u32(c, 1)
+    d_u32(c, esym_cnt + 1)
+    d_u32(c, 0)
+    for i in 0..<(esym_cnt + 1) { d_u32(c, 0) }
+    d_pad8(c)
+
+    // Compute bss_off now that we know total dyn_blob size
+    // Remaining: rela_dyn (esym_cnt * 24) + .dynamic ((elib_cnt + 9) * 16)
+    i64 rela_off = dyn_base + c.g_out_len
+    i64 rela_sz = esym_cnt * 24
+    i64 dynamic_off = rela_off + rela_sz
+    i64 dynamic_len = (elib_cnt + 9) * 16
+    i64 total_sz = dynamic_off + dynamic_len
+    i64 bss_off = (total_sz + 4095) & -4096
+    i64 bss_delta = bss_off - code_off
+
+    // 5. .rela.dyn (R_X86_64_GLOB_DAT = 6 -> GOT at bss_off + 256 + i*8)
+    for i in 0..<esym_cnt {
+        d_u64(c, load_addr + bss_off + 256 + i * 8)
+        d_u64(c, ((i + 1) << 32) | 6)
+        d_u64(c, 0)
+    }
+
+    // 6. .dynamic
+    for i in 0..<elib_cnt {
+        i64 lb = 164864 + i * 4
+        d_u64(c, 1)                // DT_NEEDED
+        d_u64(c, c.ir_buf[lb + 2])
+    }
+    d_u64(c, 4)
+    d_u64(c, load_addr + hash_off)
+    d_u64(c, 5)
+    d_u64(c, load_addr + dynstr_off)
+    d_u64(c, 6)
+    d_u64(c, load_addr + dynsym_off)
+    d_u64(c, 10)
+    d_u64(c, dynstr_sz)
+    d_u64(c, 11)
+    d_u64(c, 24)
+    d_u64(c, 7)
+    d_u64(c, load_addr + rela_off)
+    d_u64(c, 8)
+    d_u64(c, rela_sz)
+    d_u64(c, 9)
+    d_u64(c, 24)
+    d_u64(c, 0)
+    d_u64(c, 0)
+
+    // Patch all code fixups
+    for i in 0..<c.cf_cnt {
+        ctx.patch_rel32(c, c.cf_patch[i], c.fn_code_off[c.cf_fn[i]])
+    }
+    for i in 0..<c.rf_cnt {
+        ctx.patch_rel32(c, c.rf_patch[i], ro_delta + c.rf_ro[i])
+    }
+    for i in 0..<c.bf_cnt {
+        ctx.patch_rel32(c, c.bf_patch[i], bss_delta + c.bf_off[i])
+    }
+
+    []u8 elf = mem.alloc_bytes(arena, u64(total_sz))
+
+    // ELF64 Header (64 bytes, 5 phdrs)
+    elf[0] = u8(127)
+    elf[1] = u8(69)
+    elf[2] = u8(76)
+    elf[3] = u8(70)
+    elf[4] = u8(2)
+    elf[5] = u8(1)
+    elf[6] = u8(1)
+    elf[7] = u8(0)
+    b_u16(elf, 16, 2)
+    b_u16(elf, 18, 62)
+    b_u32(elf, 20, 1)
+    b_u64(elf, 24, load_addr + code_off + c.rt_start)
+    b_u64(elf, 32, 64)
+    b_u16(elf, 52, 64)
+    b_u16(elf, 54, 56)
+    b_u16(elf, 56, 5)
+
+    // Phdr 0: PT_INTERP
+    b_u32(elf, 64,  3)
+    b_u32(elf, 68,  4)
+    b_u64(elf, 72,  interp_off)
+    b_u64(elf, 80,  load_addr + interp_off)
+    b_u64(elf, 88,  load_addr + interp_off)
+    b_u64(elf, 96,  interp_len)
+    b_u64(elf, 104, interp_len)
+    b_u64(elf, 112, 1)
+
+    // Phdr 1: PT_LOAD RX (header + code)
+    b_u32(elf, 120, 1)
+    b_u32(elf, 124, 5)
+    b_u64(elf, 128, 0)
+    b_u64(elf, 136, load_addr)
+    b_u64(elf, 144, load_addr)
+    b_u64(elf, 152, code_end)
+    b_u64(elf, 160, code_end)
+    b_u64(elf, 168, 4096)
+
+    // Phdr 2: PT_LOAD R (rodata + dyn tables)
+    i64 ro_total = total_sz - ro_off
+    b_u32(elf, 176, 1)
+    b_u32(elf, 180, 4)
+    b_u64(elf, 184, ro_off)
+    b_u64(elf, 192, load_addr + ro_off)
+    b_u64(elf, 200, load_addr + ro_off)
+    b_u64(elf, 208, ro_total)
+    b_u64(elf, 216, ro_total)
+    b_u64(elf, 224, 4096)
+
+    // Phdr 3: PT_LOAD RW (.bss + GOT)
+    b_u32(elf, 232, 1)
+    b_u32(elf, 236, 6)
+    b_u64(elf, 240, 0)
+    b_u64(elf, 248, load_addr + bss_off)
+    b_u64(elf, 256, load_addr + bss_off)
+    b_u64(elf, 264, 0)
+    b_u64(elf, 272, 4096)
+    b_u64(elf, 280, 4096)
+
+    // Phdr 4: PT_DYNAMIC
+    b_u32(elf, 288, 2)
+    b_u32(elf, 292, 4)
+    b_u64(elf, 296, dynamic_off)
+    b_u64(elf, 304, load_addr + dynamic_off)
+    b_u64(elf, 312, load_addr + dynamic_off)
+    b_u64(elf, 320, dynamic_len)
+    b_u64(elf, 328, dynamic_len)
+    b_u64(elf, 336, 8)
+
+    for i in 0..<c.code_len { elf[code_off + i] = c.code[i] }
+    for i in 0..<c.ro_len   { elf[ro_off + i] = c.rodata[i] }
+    for i in 0..<c.g_out_len { elf[dyn_base + i] = c.g_out[i] }
+
+    bool ok = fs.write_exec(out_path, elf[0..<total_sz])
+    if !ok { ctx.fail("failed to write dynamic ELF64") }
+}

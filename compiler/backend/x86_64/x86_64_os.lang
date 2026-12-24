@@ -1,0 +1,454 @@
+// x86-64 non-Linux runtimes (Windows PE32+ and freestanding).
+
+import frontend/ctx
+import backend/x86_64/x86_64
+
+private emit_shared_x64_helpers(*ctx.Ctx c) {
+    c.ro_nl    = ctx.ro_add_str(c, "\n")
+    c.ro_space = ctx.ro_add_str(c, " ")
+    i64 ro_true  = ctx.ro_add_str(c, "true")
+    i64 ro_false = ctx.ro_add_str(c, "false")
+    i64 ro_minus = ctx.ro_add_str(c, "-")
+    i64 ro_dot   = ctx.ro_add_str(c, ".")
+
+    // __rt_print_u64(rdi=val)
+    c.rt_print_u64 = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_sub_ri(c, ctx.RSP, 32)
+    x86_64.x_mov_rr(c, ctx.RAX, ctx.RDI)
+    x86_64.x_lea(c, ctx.RSI, ctx.RBP, 0)
+    x86_64.x_mov_ri(c, ctx.RCX, 10)
+    i64 pu_lp = c.code_len
+    x86_64.x_mov_ri(c, ctx.RDX, 0)
+    x86_64.x_div(c, ctx.RCX)
+    x86_64.x_add_ri(c, ctx.RDX, 48)
+    x86_64.x_sub_ri(c, ctx.RSI, 1)
+    x86_64.x_store(c, ctx.RSI, 0, ctx.RDX, 1)
+    x86_64.x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 pu_j = x86_64.x_jcc(c, ctx.CC_NE)
+    ctx.patch_rel32(c, pu_j, pu_lp)
+    x86_64.x_mov_rr(c, ctx.RDI, ctx.RSI)
+    x86_64.x_mov_rr(c, ctx.RSI, ctx.RBP)
+    x86_64.x_sub_rr(c, ctx.RSI, ctx.RDI)
+    x86_64.x_call_at(c, c.rt_write)
+    x86_64.x_add_ri(c, ctx.RSP, 32)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_print_i64(rdi=val)
+    c.rt_print_i64 = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_sub_ri(c, ctx.RSP, 8)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RDI)
+    x86_64.x_test_rr(c, ctx.R12, ctx.R12)
+    i64 pi_pos = x86_64.x_jcc(c, ctx.CC_GE)
+    x86_64.x_lea_ro(c, ctx.RDI, ro_minus)
+    x86_64.x_mov_ri(c, ctx.RSI, 1)
+    x86_64.x_call_at(c, c.rt_write)
+    x86_64.x_neg(c, ctx.R12)
+    ctx.patch_rel32(c, pi_pos, c.code_len)
+    x86_64.x_mov_rr(c, ctx.RDI, ctx.R12)
+    x86_64.x_call_at(c, c.rt_print_u64)
+    x86_64.x_add_ri(c, ctx.RSP, 8)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_print_bool(rdi=val)
+    c.rt_print_bool = c.code_len
+    x86_64.x_test_rr(c, ctx.RDI, ctx.RDI)
+    i64 pb_f = x86_64.x_jcc(c, ctx.CC_E)
+    x86_64.x_lea_ro(c, ctx.RDI, ro_true)
+    x86_64.x_mov_ri(c, ctx.RSI, 4)
+    i64 pb_j1 = x86_64.x_jmp(c)
+    ctx.patch_rel32(c, pb_j1, c.rt_write)
+    ctx.patch_rel32(c, pb_f, c.code_len)
+    x86_64.x_lea_ro(c, ctx.RDI, ro_false)
+    x86_64.x_mov_ri(c, ctx.RSI, 5)
+    i64 pb_j2 = x86_64.x_jmp(c)
+    ctx.patch_rel32(c, pb_j2, c.rt_write)
+
+    // __rt_str_eq(rdi=a, rsi=b) -> rax
+    c.rt_str_eq = c.code_len
+    x86_64.x_load(c, ctx.RAX, ctx.RDI, 8, 8)
+    x86_64.x_load(c, ctx.RCX, ctx.RSI, 8, 8)
+    x86_64.x_cmp_rr(c, ctx.RAX, ctx.RCX)
+    i64 se_ne = x86_64.x_jcc(c, ctx.CC_NE)
+    x86_64.x_load(c, ctx.RDI, ctx.RDI, 0, 8)
+    x86_64.x_load(c, ctx.RSI, ctx.RSI, 0, 8)
+    i64 se_lp = c.code_len
+    x86_64.x_test_rr(c, ctx.RCX, ctx.RCX)
+    i64 se_ok = x86_64.x_jcc(c, ctx.CC_E)
+    x86_64.x_load(c, ctx.R8, ctx.RDI, 0, 1)
+    x86_64.x_load(c, ctx.R9, ctx.RSI, 0, 1)
+    x86_64.x_cmp_rr(c, ctx.R8, ctx.R9)
+    i64 se_no = x86_64.x_jcc(c, ctx.CC_NE)
+    x86_64.x_add_ri(c, ctx.RDI, 1)
+    x86_64.x_add_ri(c, ctx.RSI, 1)
+    x86_64.x_sub_ri(c, ctx.RCX, 1)
+    i64 se_bk = x86_64.x_jmp(c)
+    ctx.patch_rel32(c, se_bk, se_lp)
+    ctx.patch_rel32(c, se_ok, c.code_len)
+    x86_64.x_mov_ri(c, ctx.RAX, 1)
+    x86_64.x_ret(c)
+    ctx.patch_rel32(c, se_ne, c.code_len)
+    ctx.patch_rel32(c, se_no, c.code_len)
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    x86_64.x_ret(c)
+
+    // __rt_arena_alloc(rdi=dst, rsi=arena, rdx=count, rcx=elem_sz)
+    c.rt_arena_alloc = c.code_len
+    x86_64.x_mov_rr(c, ctx.R8, ctx.RDX)
+    x86_64.x_imul_rr(c, ctx.R8, ctx.RCX)
+    x86_64.x_load(c, ctx.R9, ctx.RSI, 8, 8)
+    x86_64.x_add_ri(c, ctx.R9, 7)
+    x86_64.x_mov_ri(c, ctx.RAX, -8)
+    x86_64.x_and_rr(c, ctx.R9, ctx.RAX)
+    x86_64.x_mov_rr(c, ctx.R10, ctx.R9)
+    x86_64.x_add_rr(c, ctx.R10, ctx.R8)
+    x86_64.x_store(c, ctx.RSI, 8, ctx.R10, 8)
+    x86_64.x_load(c, ctx.RAX, ctx.RSI, 0, 8)
+    x86_64.x_add_rr(c, ctx.RAX, ctx.R9)
+    x86_64.x_store(c, ctx.RDI, 0, ctx.RAX, 8)
+    x86_64.x_store(c, ctx.RDI, 8, ctx.RDX, 8)
+    x86_64.x_push(c, ctx.RDI)
+    x86_64.x_mov_rr(c, ctx.RDI, ctx.RAX)
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.R8)
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    ctx.e8(c, 243)
+    ctx.e8(c, 170)
+    x86_64.x_pop(c, ctx.RDI)
+    x86_64.x_ret(c)
+
+    // __rt_print_f64(rdi=bits)
+    c.g_pool[x86_64.RT_PRINT_F64] = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_sub_ri(c, ctx.RSP, 24)
+    x86_64.x_store(c, ctx.RBP, -16, ctx.RDI, 8)
+    x86_64.x_test_rr(c, ctx.RDI, ctx.RDI)
+    i64 fp_pos = x86_64.x_jcc(c, ctx.CC_GE)
+    x86_64.x_lea_ro(c, ctx.RDI, ro_minus)
+    x86_64.x_mov_ri(c, ctx.RSI, 1)
+    x86_64.x_call_at(c, c.rt_write)
+    x86_64.x_load(c, ctx.RAX, ctx.RBP, -16, 8)
+    x86_64.x_mov_ri(c, ctx.RCX, 0x7FFFFFFFFFFFFFFF)
+    x86_64.x_and_rr(c, ctx.RAX, ctx.RCX)
+    x86_64.x_store(c, ctx.RBP, -16, ctx.RAX, 8)
+    ctx.patch_rel32(c, fp_pos, c.code_len)
+    x86_64.x_load(c, ctx.RAX, ctx.RBP, -16, 8)
+    x86_64.x_movq_xr(c, 0, ctx.RAX)
+    x86_64.x_cvtsd2si(c, ctx.R12, 0)
+    x86_64.x_mov_rr(c, ctx.RDI, ctx.R12)
+    x86_64.x_call_at(c, c.rt_print_u64)
+    x86_64.x_lea_ro(c, ctx.RDI, ro_dot)
+    x86_64.x_mov_ri(c, ctx.RSI, 1)
+    x86_64.x_call_at(c, c.rt_write)
+    x86_64.x_load(c, ctx.RAX, ctx.RBP, -16, 8)
+    x86_64.x_movq_xr(c, 0, ctx.RAX)
+    x86_64.x_cvtsi2sd(c, 1, ctx.R12)
+    x86_64.x_sd_rr(c, 92, 0, 1)
+    x86_64.x_mov_ri(c, ctx.RAX, 1000000)
+    x86_64.x_cvtsi2sd(c, 1, ctx.RAX)
+    x86_64.x_sd_rr(c, 89, 0, 1)
+    x86_64.x_cvtsd2si(c, ctx.RAX, 0)
+    x86_64.x_mov_ri(c, ctx.RCX, 10)
+    x86_64.x_mov_ri(c, ctx.R8, 6)
+    x86_64.x_lea(c, ctx.RSI, ctx.RBP, -18)
+    i64 dlp = c.code_len
+    x86_64.x_mov_ri(c, ctx.RDX, 0)
+    x86_64.x_div(c, ctx.RCX)
+    x86_64.x_add_ri(c, ctx.RDX, 48)
+    x86_64.x_sub_ri(c, ctx.RSI, 1)
+    x86_64.x_store(c, ctx.RSI, 0, ctx.RDX, 1)
+    x86_64.x_sub_ri(c, ctx.R8, 1)
+    x86_64.x_test_rr(c, ctx.R8, ctx.R8)
+    i64 jdl = x86_64.x_jcc(c, ctx.CC_NE)
+    ctx.patch_rel32(c, jdl, dlp)
+    x86_64.x_lea(c, ctx.RDI, ctx.RBP, -24)
+    x86_64.x_mov_ri(c, ctx.RSI, 6)
+    x86_64.x_call_at(c, c.rt_write)
+    x86_64.x_add_ri(c, ctx.RSP, 24)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_print_utf32 / __rt_utf32_eq / __rt_os_cstr
+    c.g_pool[x86_64.RT_PRINT_UTF32] = c.rt_write
+    c.g_pool[x86_64.RT_UTF32_EQ]    = c.rt_str_eq
+    c.g_pool[x86_64.RT_OS_CSTR]     = c.code_len
+    x86_64.x_load(c, ctx.RAX, ctx.RSI, 0, 8)
+    x86_64.x_ret(c)
+
+    // Panic stubs route to rt_panic
+    c.g_pool[x86_64.RT_PANIC_ASSERT] = c.rt_panic
+    c.g_pool[x86_64.RT_PANIC_BND]    = c.rt_panic
+    c.g_pool[x86_64.RT_PANIC_OVF]    = c.rt_panic
+    c.g_pool[x86_64.RT_PANIC_DIV0]   = c.rt_panic
+}
+
+private emit_win64_runtime(*ctx.Ctx c) {
+    // Windows PE32+ KERNEL32.dll 10-slot IAT (c.bf_off = slot * 8):
+    // 0:ExitProcess, 1:GetStdHandle, 2:WriteFile, 3:VirtualAlloc, 4:VirtualFree,
+    // 5:CloseHandle, 6:QueryPerformanceCounter, 7:QueryPerformanceFrequency,
+    // 8:CreateThread, 9:WaitForSingleObject
+    i64 ro_panic = ctx.ro_add_str(c, "panic: runtime trap\n")
+
+    // __rt_os_exit(rdi=code)
+    c.rt_os_exit = c.code_len
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.RDI)
+    ctx.e8(c, 72)
+    ctx.e8(c, 131)
+    ctx.e8(c, 228)
+    ctx.e8(c, 240) // and rsp, -16
+    x86_64.x_sub_ri(c, ctx.RSP, 32)
+    x86_64.x_call_bss(c, 0)
+    ctx.e8(c, 15)
+    ctx.e8(c, 11)
+
+    // __rt_panic(): write panic message to STD_ERROR_HANDLE (-12) and ExitProcess(1)
+    c.rt_panic = c.code_len
+    ctx.e8(c, 72)
+    ctx.e8(c, 131)
+    ctx.e8(c, 228)
+    ctx.e8(c, 240) // and rsp, -16
+    x86_64.x_sub_ri(c, ctx.RSP, 64)
+    x86_64.x_mov_ri(c, ctx.RCX, -12) // STD_ERROR_HANDLE
+    x86_64.x_call_bss(c, 8)          // GetStdHandle (slot 1)
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.RAX)
+    x86_64.x_lea_ro(c, ctx.RDX, ro_panic)
+    x86_64.x_mov_ri(c, ctx.R8, 20)
+    x86_64.x_lea(c, ctx.R9, ctx.RSP, 48)
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    x86_64.x_store(c, ctx.RSP, 32, ctx.RAX, 8)
+    x86_64.x_call_bss(c, 16)         // WriteFile (slot 2)
+    x86_64.x_mov_ri(c, ctx.RDI, 1)
+    i64 pj = x86_64.x_jmp(c)
+    ctx.patch_rel32(c, pj, c.rt_os_exit)
+
+    // __rt_write(rdi=ptr, rsi=len)
+    c.rt_write = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_push(c, ctx.R13)
+    x86_64.x_sub_ri(c, ctx.RSP, 64)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RDI)
+    x86_64.x_mov_rr(c, ctx.R13, ctx.RSI)
+    x86_64.x_mov_ri(c, ctx.RCX, -11) // STD_OUTPUT_HANDLE
+    x86_64.x_call_bss(c, 8)          // GetStdHandle
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.RAX)
+    x86_64.x_mov_rr(c, ctx.RDX, ctx.R12)
+    x86_64.x_mov_rr(c, ctx.R8, ctx.R13)
+    x86_64.x_lea(c, ctx.R9, ctx.RBP, -24)
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    x86_64.x_store(c, ctx.RSP, 32, ctx.RAX, 8)
+    x86_64.x_call_bss(c, 16)         // WriteFile
+    x86_64.x_add_ri(c, ctx.RSP, 64)
+    x86_64.x_pop(c, ctx.R13)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_arena_create(rdi=dst, rsi=cap)
+    c.rt_arena_create = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_push(c, ctx.R13)
+    x86_64.x_sub_ri(c, ctx.RSP, 48)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RDI)
+    x86_64.x_mov_rr(c, ctx.R13, ctx.RSI)
+    x86_64.x_mov_ri(c, ctx.RCX, 0)
+    x86_64.x_mov_rr(c, ctx.RDX, ctx.R13)
+    x86_64.x_mov_ri(c, ctx.R8, 0x3000)
+    x86_64.x_mov_ri(c, ctx.R9, 4)
+    x86_64.x_call_bss(c, 24) // VirtualAlloc
+    x86_64.x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x86_64.x_mov_ri(c, ctx.RCX, 0)
+    x86_64.x_store(c, ctx.R12, 8, ctx.RCX, 8)
+    x86_64.x_store(c, ctx.R12, 16, ctx.R13, 8)
+    x86_64.x_add_ri(c, ctx.RSP, 48)
+    x86_64.x_pop(c, ctx.R13)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_arena_destroy(rdi=arena)
+    c.rt_arena_destroy = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_sub_ri(c, ctx.RSP, 48)
+    x86_64.x_load(c, ctx.RCX, ctx.RDI, 0, 8)
+    x86_64.x_mov_ri(c, ctx.RDX, 0)
+    x86_64.x_mov_ri(c, ctx.R8, 0x8000)
+    x86_64.x_call_bss(c, 32) // VirtualFree
+    x86_64.x_add_ri(c, ctx.RSP, 48)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_time_now_ns() -> rax
+    c.rt_time_now_ns = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_sub_ri(c, ctx.RSP, 48)
+    x86_64.x_lea(c, ctx.RCX, ctx.RBP, -8)
+    x86_64.x_call_bss(c, 48) // QueryPerformanceCounter (slot 6)
+    x86_64.x_lea(c, ctx.RCX, ctx.RBP, -16)
+    x86_64.x_call_bss(c, 56) // QueryPerformanceFrequency (slot 7)
+    x86_64.x_load(c, ctx.RCX, ctx.RBP, -16, 8)
+    x86_64.x_load(c, ctx.RAX, ctx.RBP, -8, 8)
+    x86_64.x_mov_ri(c, ctx.R8, 1000000000)
+    x86_64.x_mul_u64(c, ctx.R8)
+    x86_64.x_div(c, ctx.RCX)
+    x86_64.x_add_ri(c, ctx.RSP, 48)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // Win64 thread trampoline: Win64 calls with rcx = blk { fn_addr, arg }; calls fn_addr(rdi=arg)
+    i64 win_tramp = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_sub_ri(c, ctx.RSP, 40)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RCX)
+    x86_64.x_load(c, ctx.RAX, ctx.R12, 0, 8)
+    x86_64.x_load(c, ctx.RDI, ctx.R12, 8, 8)
+    ctx.e8(c, 255)
+    ctx.e8(c, 208) // call rax
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.R12)
+    x86_64.x_mov_ri(c, ctx.RDX, 0)
+    x86_64.x_mov_ri(c, ctx.R8, 0x8000)
+    x86_64.x_call_bss(c, 32) // VirtualFree(blk)
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    x86_64.x_add_ri(c, ctx.RSP, 40)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_thread_spawn(rdi=fn_addr, rsi=arg) -> rax=HANDLE
+    c.g_pool[x86_64.RT_THREAD_SPAWN] = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_push(c, ctx.R13)
+    x86_64.x_sub_ri(c, ctx.RSP, 48)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RDI)
+    x86_64.x_mov_rr(c, ctx.R13, ctx.RSI)
+    x86_64.x_mov_ri(c, ctx.RCX, 0)
+    x86_64.x_mov_ri(c, ctx.RDX, 4096)
+    x86_64.x_mov_ri(c, ctx.R8, 0x3000)
+    x86_64.x_mov_ri(c, ctx.R9, 4)
+    x86_64.x_call_bss(c, 24) // VirtualAlloc
+    x86_64.x_store(c, ctx.RAX, 0, ctx.R12, 8)
+    x86_64.x_store(c, ctx.RAX, 8, ctx.R13, 8)
+    x86_64.x_mov_rr(c, ctx.R9, ctx.RAX)
+    x86_64.x_mov_ri(c, ctx.RCX, 0)
+    x86_64.x_mov_ri(c, ctx.RDX, 0)
+    // lea r8, [rip + win_tramp]
+    x86_64.rex(c, 1, ctx.R8, 0, 0)
+    ctx.e8(c, 141)
+    x86_64.modrm(c, 0, ctx.R8, 5)
+    i64 lp_tr = c.code_len
+    ctx.e32(c, 0)
+    ctx.patch_rel32(c, lp_tr, win_tramp)
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    x86_64.x_store(c, ctx.RSP, 32, ctx.RAX, 8)
+    x86_64.x_store(c, ctx.RSP, 40, ctx.RAX, 8)
+    x86_64.x_call_bss(c, 64) // CreateThread (slot 8)
+    x86_64.x_add_ri(c, ctx.RSP, 48)
+    x86_64.x_pop(c, ctx.R13)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    // __rt_thread_join(rdi=HANDLE)
+    c.g_pool[x86_64.RT_THREAD_JOIN] = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_sub_ri(c, ctx.RSP, 40)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RDI)
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.R12)
+    x86_64.x_mov_ri(c, ctx.RDX, 0xFFFFFFFF)
+    x86_64.x_call_bss(c, 72) // WaitForSingleObject (slot 9)
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.R12)
+    x86_64.x_call_bss(c, 40) // CloseHandle (slot 5)
+    x86_64.x_add_ri(c, ctx.RSP, 40)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
+
+    emit_shared_x64_helpers(c)
+
+    // Defense-in-depth: unsupported builtins are rejected at compile time in x86_64_ir.lang
+    c.rt_fs_write_file = c.rt_panic
+    c.rt_fs_write_exec = c.rt_panic
+    c.rt_fs_read_file  = c.rt_panic
+    c.rt_os_argc       = c.rt_panic
+    c.rt_os_arg        = c.rt_panic
+    c.rt_os_run        = c.rt_panic
+
+    // _start (PE32+ entry point)
+    c.rt_start = c.code_len
+    ctx.e8(c, 72)
+    ctx.e8(c, 131)
+    ctx.e8(c, 228)
+    ctx.e8(c, 240) // and rsp, -16
+    i64 cm = x86_64.x_call(c)
+    c.cf_patch[c.cf_cnt] = cm
+    c.cf_fn[c.cf_cnt]    = c.main_fn_id
+    c.cf_cnt += 1
+    x86_64.x_mov_ri(c, ctx.RDI, 0)
+    x86_64.x_call_at(c, c.rt_os_exit)
+}
+
+private emit_freestanding_x64_runtime(*ctx.Ctx c) {
+    c.rt_os_exit = c.code_len
+    ctx.e8(c, 244) // hlt
+    i64 hj = x86_64.x_jmp(c)
+    ctx.patch_rel32(c, hj, c.rt_os_exit)
+
+    c.rt_write = c.code_len
+    x86_64.x_ret(c)
+
+    c.rt_panic = c.code_len
+    ctx.e8(c, 15)
+    ctx.e8(c, 11) // ud2
+
+    c.rt_arena_create  = c.rt_write
+    c.rt_arena_destroy = c.rt_write
+    c.rt_time_now_ns   = c.rt_write
+    c.rt_fs_write_file = c.rt_write
+    c.rt_fs_write_exec = c.rt_write
+    c.rt_fs_read_file  = c.rt_write
+    c.rt_os_argc       = c.rt_write
+    c.rt_os_arg        = c.rt_write
+    c.rt_os_run        = c.rt_write
+    c.g_pool[x86_64.RT_THREAD_SPAWN] = c.rt_write
+    c.g_pool[x86_64.RT_THREAD_JOIN]  = c.rt_write
+
+    emit_shared_x64_helpers(c)
+
+    c.rt_start = c.code_len
+    i64 cm = x86_64.x_call(c)
+    c.cf_patch[c.cf_cnt] = cm
+    c.cf_fn[c.cf_cnt]    = c.main_fn_id
+    c.cf_cnt += 1
+    x86_64.x_ret(c)
+}
+
+x64_emit_os_runtime(*ctx.Ctx c) {
+    if c.target_os == ctx.OS_LINUX {
+        x86_64.emit_runtime(c)
+        x86_64.emit_runtime_ext(c)
+    } elif c.target_os == ctx.OS_WINDOWS {
+        emit_win64_runtime(c)
+    } else {
+        emit_freestanding_x64_runtime(c)
+    }
+}

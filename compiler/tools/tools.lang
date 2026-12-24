@@ -1,0 +1,736 @@
+// Standalone x86-64 assembler and AST-bound doc generator/checker.
+
+import frontend/ctx
+import frontend/lexer
+import backend/x86_64/x86_64
+import mem
+import fs
+import os
+
+// Pool region inside c.g_pool for assembled .asm symbols & fixups (disjoint from GPU pool):
+//   c.g_pool[90000] = asm_sym_cnt
+//   c.g_pool[90001] = asm_str_len (in c.g_sec[196608..])
+//   c.g_pool[90016 + i*4 + 0] = name off in c.g_sec
+//   c.g_pool[90016 + i*4 + 1] = name len
+//   c.g_pool[90016 + i*4 + 2] = code_off in c.code
+//   c.g_pool[94000] = fixup_cnt
+//   c.g_pool[94016 + i*4 + 0] = label off in c.g_sec
+//   c.g_pool[94016 + i*4 + 1] = label len
+//   c.g_pool[94016 + i*4 + 2] = patch_off in c.code
+const i64 ASM_STR_BASE  = 196608
+const i64 ASM_SYM_CNT   = 90000
+const i64 ASM_STR_LEN   = 90001
+const i64 ASM_SYM_BASE  = 90016
+const i64 ASM_FIX_CNT   = 94000
+const i64 ASM_FIX_BASE  = 94016
+
+// ===== Standalone x86-64 .asm Assembler =====
+
+private bool asm_is_sp(i64 ch) {
+    return ch == 32 or ch == 9 or ch == 13
+}
+
+private i64 asm_to_lo(i64 ch) {
+    if ch >= 65 and ch <= 90 { return ch + 32 }
+    return ch
+}
+
+private bool asm_ieq(ascii s, i64 lo, i64 hi, ascii lit) {
+    i64 n = hi - lo
+    if n != i64(lit.len) { return false }
+    for i in 0..<n {
+        if asm_to_lo(i64(u8(s[lo + i]))) != asm_to_lo(i64(u8(lit[i]))) { return false }
+    }
+    return true
+}
+
+private i64 asm_trim_lo(ascii s, i64 lo, i64 hi) {
+    while lo < hi and asm_is_sp(i64(u8(s[lo]))) { lo += 1 }
+    return lo
+}
+
+private i64 asm_trim_hi(ascii s, i64 lo, i64 hi) {
+    while hi > lo and asm_is_sp(i64(u8(s[hi - 1]))) { hi -= 1 }
+    return hi
+}
+
+private i64 asm_parse_reg(ascii s, i64 lo, i64 hi) {
+    lo = asm_trim_lo(s, lo, hi)
+    hi = asm_trim_hi(s, lo, hi)
+    if asm_ieq(s, lo, hi, "rax") { return ctx.RAX }
+    if asm_ieq(s, lo, hi, "rcx") { return ctx.RCX }
+    if asm_ieq(s, lo, hi, "rdx") { return ctx.RDX }
+    if asm_ieq(s, lo, hi, "rbx") { return ctx.RBX }
+    if asm_ieq(s, lo, hi, "rsp") { return ctx.RSP }
+    if asm_ieq(s, lo, hi, "rbp") { return ctx.RBP }
+    if asm_ieq(s, lo, hi, "rsi") { return ctx.RSI }
+    if asm_ieq(s, lo, hi, "rdi") { return ctx.RDI }
+    if asm_ieq(s, lo, hi, "r8")  { return ctx.R8 }
+    if asm_ieq(s, lo, hi, "r9")  { return ctx.R9 }
+    if asm_ieq(s, lo, hi, "r10") { return ctx.R10 }
+    if asm_ieq(s, lo, hi, "r11") { return ctx.R11 }
+    if asm_ieq(s, lo, hi, "r12") { return ctx.R12 }
+    if asm_ieq(s, lo, hi, "r13") { return ctx.R13 }
+    if asm_ieq(s, lo, hi, "r14") { return ctx.R14 }
+    if asm_ieq(s, lo, hi, "r15") { return ctx.R15 }
+    return -1
+}
+
+private bool asm_is_int(ascii s, i64 lo, i64 hi) {
+    lo = asm_trim_lo(s, lo, hi)
+    hi = asm_trim_hi(s, lo, hi)
+    if lo >= hi { return false }
+    i64 i = lo
+    if i64(u8(s[i])) == 45 or i64(u8(s[i])) == 43 { i += 1 }
+    if i >= hi { return false }
+    if i + 2 <= hi and i64(u8(s[i])) == 48 and (i64(u8(s[i + 1])) == 120 or i64(u8(s[i + 1])) == 88) {
+        i += 2
+        if i >= hi { return false }
+        while i < hi {
+            i64 ch = i64(u8(s[i]))
+            bool ok = (ch >= 48 and ch <= 57) or (ch >= 97 and ch <= 102) or (ch >= 65 and ch <= 70)
+            if !ok { return false }
+            i += 1
+        }
+        return true
+    }
+    while i < hi {
+        i64 ch = i64(u8(s[i]))
+        if ch < 48 or ch > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+private i64 asm_parse_int(ascii s, i64 lo, i64 hi) {
+    lo = asm_trim_lo(s, lo, hi)
+    hi = asm_trim_hi(s, lo, hi)
+    i64 i = lo
+    bool neg = false
+    if i64(u8(s[i])) == 45 {
+        neg = true
+        i += 1
+    }
+    elif i64(u8(s[i])) == 43 { i += 1 }
+    i64 base = 10
+    if i + 2 <= hi and i64(u8(s[i])) == 48 and (i64(u8(s[i + 1])) == 120 or i64(u8(s[i + 1])) == 88) {
+        base = 16
+        i += 2
+    }
+    i64 val = 0
+    while i < hi {
+        i64 ch = i64(u8(s[i]))
+        i64 d = 0
+        if ch >= 48 and ch <= 57 { d = ch - 48 }
+        elif ch >= 97 and ch <= 102 { d = ch - 87 }
+        else { d = ch - 55 }
+        val = val * base + d
+        i += 1
+    }
+    if neg { return 0 - val }
+    return val
+}
+
+// Parse memory operand [reg] or [reg +/- imm]. Returns base reg (0..15) or -1; stores disp in c.g_pool[90005].
+private i64 asm_parse_mem(*ctx.Ctx c, ascii s, i64 lo, i64 hi) {
+    lo = asm_trim_lo(s, lo, hi)
+    hi = asm_trim_hi(s, lo, hi)
+    if hi - lo < 3 { return -1 }
+    if i64(u8(s[lo])) != 91 or i64(u8(s[hi - 1])) != 93 { return -1 }
+    i64 ilo = asm_trim_lo(s, lo + 1, hi - 1)
+    i64 ihi = asm_trim_hi(s, ilo, hi - 1)
+    i64 op_pos = ihi
+    bool neg = false
+    i64 k = ilo
+    while k < ihi {
+        if i64(u8(s[k])) == 43 or i64(u8(s[k])) == 45 {
+            op_pos = k
+            neg = (i64(u8(s[k])) == 45)
+            break
+        }
+        k += 1
+    }
+    i64 br = asm_parse_reg(s, ilo, op_pos)
+    if br < 0 { return -1 }
+    i64 disp = 0
+    if op_pos < ihi {
+        if !asm_is_int(s, op_pos + 1, ihi) { return -1 }
+        disp = asm_parse_int(s, op_pos + 1, ihi)
+        if neg { disp = 0 - disp }
+    }
+    c.g_pool[90005] = disp
+    return br
+}
+
+private i64 asm_save_str(*ctx.Ctx c, ascii s, i64 lo, i64 hi) {
+    i64 off = ASM_STR_BASE + c.g_pool[ASM_STR_LEN]
+    i64 n = hi - lo
+    for i in 0..<n {
+        c.g_sec[off + i] = u8(s[lo + i])
+    }
+    c.g_pool[ASM_STR_LEN] = c.g_pool[ASM_STR_LEN] + n
+    return off
+}
+
+private bool asm_sec_eq(*ctx.Ctx c, i64 o1, i64 l1, i64 o2, i64 l2) {
+    if l1 != l2 { return false }
+    for i in 0..<l1 {
+        if c.g_sec[o1 + i] != c.g_sec[o2 + i] { return false }
+    }
+    return true
+}
+
+i64 tools_asm_find_sym(*ctx.Ctx c, i64 src_off, i64 src_len) {
+    i64 cnt = c.g_pool[ASM_SYM_CNT]
+    for i in 0..<cnt {
+        i64 sb = ASM_SYM_BASE + i * 4
+        i64 so = c.g_pool[sb]
+        i64 sl = c.g_pool[sb + 1]
+        if sl == src_len {
+            bool eq = true
+            for k in 0..<sl {
+                if c.g_sec[so + k] != c.src[src_off + k] {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return c.g_pool[sb + 2] }
+        }
+    }
+    return -1
+}
+
+private i64 asm_find_sym_sec(*ctx.Ctx c, i64 sec_off, i64 sec_len) {
+    i64 cnt = c.g_pool[ASM_SYM_CNT]
+    for i in 0..<cnt {
+        i64 sb = ASM_SYM_BASE + i * 4
+        if asm_sec_eq(c, c.g_pool[sb], c.g_pool[sb + 1], sec_off, sec_len) {
+            return c.g_pool[sb + 2]
+        }
+    }
+    return -1
+}
+
+private i64 asm_find_sym_lit(*ctx.Ctx c, ascii lit) {
+    i64 cnt = c.g_pool[ASM_SYM_CNT]
+    i64 n = i64(lit.len)
+    for i in 0..<cnt {
+        i64 sb = ASM_SYM_BASE + i * 4
+        if c.g_pool[sb + 1] == n {
+            bool eq = true
+            for k in 0..<n {
+                if c.g_sec[c.g_pool[sb] + k] != u8(lit[k]) {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return c.g_pool[sb + 2] }
+        }
+    }
+    return -1
+}
+
+private asm_add_fixup(*ctx.Ctx c, ascii s, i64 lo, i64 hi, i64 patch_off) {
+    lo = asm_trim_lo(s, lo, hi)
+    hi = asm_trim_hi(s, lo, hi)
+    i64 fi = c.g_pool[ASM_FIX_CNT]
+    c.g_pool[ASM_FIX_CNT] = fi + 1
+    i64 fb = ASM_FIX_BASE + fi * 4
+    c.g_pool[fb]     = asm_save_str(c, s, lo, hi)
+    c.g_pool[fb + 1] = hi - lo
+    c.g_pool[fb + 2] = patch_off
+}
+
+private asm_emit_line(*ctx.Ctx c, ascii s, i64 lo, i64 hi) {
+    // Strip comments (';' or '//')
+    i64 k = lo
+    while k < hi {
+        if i64(u8(s[k])) == 59 {
+            hi = k
+            break
+        }
+        if i64(u8(s[k])) == 47 and k + 1 < hi and i64(u8(s[k + 1])) == 47 {
+            hi = k
+            break
+        }
+        k += 1
+    }
+    lo = asm_trim_lo(s, lo, hi)
+    hi = asm_trim_hi(s, lo, hi)
+    if lo >= hi { return }
+
+    // Label definition: name:
+    i64 colon = hi
+    k = lo
+    while k < hi {
+        if i64(u8(s[k])) == 58 {
+            colon = k
+            break
+        }
+        if asm_is_sp(i64(u8(s[k]))) { break }
+        k += 1
+    }
+    if colon < hi {
+        i64 llo = asm_trim_lo(s, lo, colon)
+        i64 lhi = asm_trim_hi(s, llo, colon)
+        i64 si = c.g_pool[ASM_SYM_CNT]
+        c.g_pool[ASM_SYM_CNT] = si + 1
+        i64 sb = ASM_SYM_BASE + si * 4
+        c.g_pool[sb]     = asm_save_str(c, s, llo, lhi)
+        c.g_pool[sb + 1] = lhi - llo
+        c.g_pool[sb + 2] = c.code_len
+        lo = asm_trim_lo(s, colon + 1, hi)
+        if lo >= hi { return }
+    }
+
+    // Split mnemonic and operands
+    i64 mend = lo
+    while mend < hi and !asm_is_sp(i64(u8(s[mend]))) { mend += 1 }
+    i64 rlo = asm_trim_lo(s, mend, hi)
+    i64 rhi = asm_trim_hi(s, rlo, hi)
+
+    i64 o1lo = rlo
+    i64 o1hi = rhi
+    i64 o2lo = rhi
+    i64 o2hi = rhi
+    k = rlo
+    while k < rhi {
+        if i64(u8(s[k])) == 44 {
+            o1hi = asm_trim_hi(s, rlo, k)
+            o2lo = asm_trim_lo(s, k + 1, rhi)
+            break
+        }
+        k += 1
+    }
+
+    if asm_ieq(s, lo, mend, "ret") {
+        x86_64.x_ret(c)
+        return
+    }
+    if asm_ieq(s, lo, mend, "nop") {
+        ctx.e8(c, 144)
+        return
+    }
+    if asm_ieq(s, lo, mend, "syscall") {
+        x86_64.x_syscall(c)
+        return
+    }
+
+    i64 r1 = asm_parse_reg(s, o1lo, o1hi)
+    i64 r2 = asm_parse_reg(s, o2lo, o2hi)
+
+    if asm_ieq(s, lo, mend, "push") and r1 >= 0 {
+        x86_64.x_push(c, r1)
+        return
+    }
+    if asm_ieq(s, lo, mend, "pop") and r1 >= 0 {
+        x86_64.x_pop(c, r1)
+        return
+    }
+    if asm_ieq(s, lo, mend, "inc") and r1 >= 0 {
+        x86_64.x_add_ri(c, r1, 1)
+        return
+    }
+    if asm_ieq(s, lo, mend, "dec") and r1 >= 0 {
+        x86_64.x_sub_ri(c, r1, 1)
+        return
+    }
+    if asm_ieq(s, lo, mend, "neg")  and r1 >= 0 {
+        x86_64.rex(c, 1, 0, 0, r1)
+        ctx.e8(c, 247)
+        x86_64.modrm(c, 3, 3, r1)
+        return
+    }
+    if asm_ieq(s, lo, mend, "not")  and r1 >= 0 {
+        x86_64.rex(c, 1, 0, 0, r1)
+        ctx.e8(c, 247)
+        x86_64.modrm(c, 3, 2, r1)
+        return
+    }
+
+    if asm_ieq(s, lo, mend, "mov") {
+        if r1 >= 0 and r2 >= 0 {
+            x86_64.x_mov_rr(c, r1, r2)
+            return
+        }
+        if r1 >= 0 and asm_is_int(s, o2lo, o2hi) {
+            x86_64.x_mov_ri(c, r1, asm_parse_int(s, o2lo, o2hi))
+            return
+        }
+        if r1 >= 0 {
+            i64 mb = asm_parse_mem(c, s, o2lo, o2hi)
+            if mb >= 0 {
+                x86_64.x_load(c, r1, mb, c.g_pool[90005], 8)
+                return
+            }
+        }
+        if r2 >= 0 {
+            i64 mb = asm_parse_mem(c, s, o1lo, o1hi)
+            if mb >= 0 {
+                x86_64.x_store(c, mb, c.g_pool[90005], r2, 8)
+                return
+            }
+        }
+        ctx.fail("asm: invalid mov operands")
+    }
+    if asm_ieq(s, lo, mend, "add") {
+        if r1 >= 0 and r2 >= 0 {
+            x86_64.x_add_rr(c, r1, r2)
+            return
+        }
+        if r1 >= 0 and asm_is_int(s, o2lo, o2hi) {
+            x86_64.x_add_ri(c, r1, asm_parse_int(s, o2lo, o2hi))
+            return
+        }
+        ctx.fail("asm: invalid add operands")
+    }
+    if asm_ieq(s, lo, mend, "sub") {
+        if r1 >= 0 and r2 >= 0 {
+            x86_64.x_sub_rr(c, r1, r2)
+            return
+        }
+        if r1 >= 0 and asm_is_int(s, o2lo, o2hi) {
+            x86_64.x_sub_ri(c, r1, asm_parse_int(s, o2lo, o2hi))
+            return
+        }
+        ctx.fail("asm: invalid sub operands")
+    }
+    if asm_ieq(s, lo, mend, "imul") and r1 >= 0 and r2 >= 0 {
+        x86_64.x_imul_rr(c, r1, r2)
+        return
+    }
+    if asm_ieq(s, lo, mend, "and") and r1 >= 0 and r2 >= 0 {
+        x86_64.x_and_rr(c, r1, r2)
+        return
+    }
+    if asm_ieq(s, lo, mend, "or") and r1 >= 0 and r2 >= 0 {
+        x86_64.x_or_rr(c, r1, r2)
+        return
+    }
+    if asm_ieq(s, lo, mend, "xor") and r1 >= 0 and r2 >= 0 {
+        x86_64.x_xor_rr(c, r1, r2)
+        return
+    }
+    if asm_ieq(s, lo, mend, "test") and r1 >= 0 and r2 >= 0 {
+        x86_64.x_test_rr(c, r1, r2)
+        return
+    }
+    if asm_ieq(s, lo, mend, "cmp") {
+        if r1 >= 0 and r2 >= 0 {
+            x86_64.x_cmp_rr(c, r1, r2)
+            return
+        }
+        if r1 >= 0 and asm_is_int(s, o2lo, o2hi) {
+            x86_64.x_cmp_ri(c, r1, asm_parse_int(s, o2lo, o2hi))
+            return
+        }
+        ctx.fail("asm: invalid cmp operands")
+    }
+    if asm_ieq(s, lo, mend, "jmp") {
+        i64 p = x86_64.x_jmp(c)
+        asm_add_fixup(c, s, o1lo, o1hi, p)
+        return
+    }
+    if asm_ieq(s, lo, mend, "call") {
+        ctx.e8(c, 232)
+        i64 p = c.code_len
+        ctx.e32(c, 0)
+        asm_add_fixup(c, s, o1lo, o1hi, p)
+        return
+    }
+    i64 cc = -1
+    if asm_ieq(s, lo, mend, "je") or asm_ieq(s, lo, mend, "jz")   { cc = ctx.CC_E }
+    elif asm_ieq(s, lo, mend, "jne") or asm_ieq(s, lo, mend, "jnz") { cc = ctx.CC_NE }
+    elif asm_ieq(s, lo, mend, "jl")  { cc = ctx.CC_L }
+    elif asm_ieq(s, lo, mend, "jle") { cc = ctx.CC_LE }
+    elif asm_ieq(s, lo, mend, "jg")  { cc = ctx.CC_G }
+    elif asm_ieq(s, lo, mend, "jge") { cc = ctx.CC_GE }
+    elif asm_ieq(s, lo, mend, "jb")  { cc = ctx.CC_B }
+    elif asm_ieq(s, lo, mend, "jbe") { cc = ctx.CC_BE }
+    elif asm_ieq(s, lo, mend, "ja")  { cc = ctx.CC_A }
+    elif asm_ieq(s, lo, mend, "jae") { cc = ctx.CC_AE }
+    if cc >= 0 {
+        i64 p = x86_64.x_jcc(c, cc)
+        asm_add_fixup(c, s, o1lo, o1hi, p)
+        return
+    }
+    if asm_ieq(s, lo, mend, ".byte") and asm_is_int(s, o1lo, o1hi) {
+        ctx.e8(c, asm_parse_int(s, o1lo, o1hi))
+        return
+    }
+    if asm_ieq(s, lo, mend, ".quad") and asm_is_int(s, o1lo, o1hi) {
+        ctx.e64(c, asm_parse_int(s, o1lo, o1hi))
+        return
+    }
+    ctx.fail("asm: unknown instruction")
+}
+
+tools_assemble_asm(*ctx.Ctx c, *mem.Arena arena, ascii asm_path) {
+    []u8 raw = fs.read_bytes(arena, asm_path)
+    ascii src = ascii(raw)
+    if i64(src.len) == 0 { ctx.fail("asm: cannot read assembly file") }
+    i64 fix_start = c.g_pool[ASM_FIX_CNT]
+    i64 pos = 0
+    i64 n = i64(src.len)
+    while pos < n {
+        i64 lstart = pos
+        while pos < n and i64(u8(src[pos])) != 10 { pos += 1 }
+        i64 lend = pos
+        if pos < n and i64(u8(src[pos])) == 10 { pos += 1 }
+        asm_emit_line(c, src, lstart, lend)
+    }
+    i64 fix_end = c.g_pool[ASM_FIX_CNT]
+    i64 fi = fix_start
+    while fi < fix_end {
+        i64 fb = ASM_FIX_BASE + fi * 4
+        i64 tgt = asm_find_sym_sec(c, c.g_pool[fb], c.g_pool[fb + 1])
+        if tgt < 0 { ctx.fail("asm: undefined label") }
+        ctx.patch_rel32(c, c.g_pool[fb + 2], tgt)
+        fi += 1
+    }
+}
+
+tools_run_asm(*ctx.Ctx c, *mem.Arena arena, ascii asm_path, ascii out_path) {
+    c.g_pool[ASM_SYM_CNT] = 0
+    c.g_pool[ASM_STR_LEN] = 0
+    c.g_pool[ASM_FIX_CNT] = 0
+    tools_assemble_asm(c, arena, asm_path)
+    i64 entry = asm_find_sym_lit(c, "_start")
+    if entry < 0 { entry = 0 }
+    c.rt_start = entry
+    x86_64.emit_elf64(c, arena, out_path)
+}
+
+// ===== AST-Bound Documentation Generator & Staleness Verifier =====
+
+private doc_skip_nl(*ctx.Ctx c) {
+    while c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_NL { c.pos += 1 }
+}
+
+private doc_skip_braces(*ctx.Ctx c) {
+    i64 depth = 0
+    while c.pos < c.tk_cnt {
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_LBRACE { depth += 1 }
+        elif k == ctx.TK_RBRACE {
+            depth -= 1
+            if depth <= 0 {
+                c.pos += 1
+                return
+            }
+        }
+        c.pos += 1
+    }
+}
+
+private i64 doc_hash_toks(*ctx.Ctx c, i64 t0, i64 t1) {
+    // Dual-lane 32-bit FNV-1a -> 64-bit hash; max intermediate < 2^56 (zero overflow traps)
+    i64 h1 = 2166136261
+    i64 h2 = 16777619
+    i64 i = t0
+    while i < t1 {
+        i64 k = c.tk_kind[i]
+        if k != ctx.TK_NL {
+            h1 = ((h1 ^ (k & 255)) * 16777619) & 0xFFFFFFFF
+            h2 = ((h2 ^ ((k + 73) & 255)) * 16777213) & 0xFFFFFFFF
+            i64 off = c.tk_off[i]
+            i64 len = c.tk_len[i]
+            for j in 0..<len {
+                i64 b = i64(c.src[off + j]) & 255
+                h1 = ((h1 ^ b) * 16777619) & 0xFFFFFFFF
+                h2 = ((h2 ^ (b ^ 165)) * 16777213) & 0xFFFFFFFF
+            }
+            h1 = ((h1 ^ 31) * 16777619) & 0xFFFFFFFF
+            h2 = ((h2 ^ 97) * 16777213) & 0xFFFFFFFF
+        }
+        i += 1
+    }
+    return ((h1 & 0x7FFFFFFF) << 32) | (h2 & 0xFFFFFFFF)
+}
+
+private doc_emit_toks(*ctx.Ctx c, i64 t0, i64 t1) {
+    i64 i = t0
+    i64 prev = -1
+    while i < t1 {
+        i64 k = c.tk_kind[i]
+        if k == ctx.TK_NL {
+            if prev != ctx.TK_NL and prev != -1 { ctx.out_u8(c, 10) }
+        } else {
+            bool need_sp = (prev != -1 and prev != ctx.TK_NL and prev != ctx.TK_LPAREN and
+                            prev != ctx.TK_LBRACKET and prev != ctx.TK_DOT and prev != ctx.TK_STAR and
+                            prev != ctx.TK_QUESTION and prev != ctx.TK_BANG and
+                            k != ctx.TK_RPAREN and k != ctx.TK_RBRACKET and k != ctx.TK_COMMA and
+                            k != ctx.TK_DOT and k != ctx.TK_LPAREN)
+            if need_sp { ctx.out_u8(c, 32) }
+            ctx.out_span(c, c.tk_off[i], c.tk_len[i])
+        }
+        prev = k
+        i += 1
+    }
+}
+
+private bool doc_buf_contains(ascii hay, *ctx.Ctx c, i64 n_off, i64 n_len) {
+    i64 hlen = i64(hay.len)
+    if n_len > hlen { return false }
+    i64 lim = hlen - n_len + 1
+    for p in 0..<lim {
+        bool ok = true
+        for j in 0..<n_len {
+            if i64(u8(hay[p + j])) != i64(c.g_out[n_off + j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+private doc_emit_one(*ctx.Ctx c, ascii kind_s, i64 name_tk, i64 sig_t0, i64 sig_t1) {
+    i64 h = doc_hash_toks(c, sig_t0, sig_t1)
+
+    ctx.out_str(c, "## ")
+    ctx.out_str(c, kind_s)
+    ctx.out_str(c, " `")
+    ctx.out_span(c, c.tk_off[name_tk], c.tk_len[name_tk])
+    ctx.out_str(c, "`\n<!-- ast-bind: ")
+    ctx.out_span(c, c.tk_off[name_tk], c.tk_len[name_tk])
+    ctx.out_u8(c, 32)
+    ctx.out_hex_n(c, h, 16)
+    ctx.out_str(c, " -->\n```lang\n")
+    doc_emit_toks(c, sig_t0, sig_t1)
+    ctx.out_str(c, "\n```\n\n")
+}
+
+private doc_scan_module0(*ctx.Ctx c) {
+    c.g_out_len = 0
+    ctx.out_str(c, "# Module Documentation\n\n")
+    c.pos = 0
+    while c.pos < c.tk_cnt {
+        doc_skip_nl(c)
+        if c.pos >= c.tk_cnt or c.tk_kind[c.pos] == ctx.TK_EOF { break }
+        if c.tk_mod[c.pos] != 0 {
+            c.pos += 1
+            continue
+        }
+        i64 start = c.pos
+        bool is_priv = false
+        if c.tk_kind[c.pos] == ctx.TK_PRIVATE {
+            is_priv = true
+            c.pos += 1
+        }
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_IMPORT {
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_NL and c.tk_kind[c.pos] != ctx.TK_EOF { c.pos += 1 }
+            continue
+        }
+        if k == ctx.TK_STRUCT or k == ctx.TK_UNION or k == ctx.TK_ENUM {
+            i64 name_tk = c.pos + 1
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_LBRACE and c.tk_kind[c.pos] != ctx.TK_EOF { c.pos += 1 }
+            if c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_LBRACE { doc_skip_braces(c) }
+            if !is_priv {
+                if k == ctx.TK_STRUCT     { doc_emit_one(c, "struct", name_tk, start, c.pos) }
+                elif k == ctx.TK_UNION    { doc_emit_one(c, "union", name_tk, start, c.pos) }
+                else                      { doc_emit_one(c, "enum", name_tk, start, c.pos) }
+            }
+            continue
+        }
+        if k == ctx.TK_CONST or k == ctx.TK_TYPE {
+            i64 name_tk = c.pos + 1
+            if k == ctx.TK_CONST {
+                // const T name = ...
+                i64 s = c.pos + 1
+                while s < c.tk_cnt and c.tk_kind[s] != ctx.TK_ASSIGN and c.tk_kind[s] != ctx.TK_NL { s += 1 }
+                if s > c.pos + 1 { name_tk = s - 1 }
+            }
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_NL and c.tk_kind[c.pos] != ctx.TK_EOF { c.pos += 1 }
+            if !is_priv {
+                if k == ctx.TK_CONST { doc_emit_one(c, "const", name_tk, start, c.pos) }
+                else                 { doc_emit_one(c, "type", name_tk, start, c.pos) }
+            }
+            continue
+        }
+        // Function / gpu / extern declaration: scan until '(' or '{' or NL
+        bool is_gpu = (k == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "gpu"))
+        bool is_ext = (k == ctx.TK_EXTERN)
+        i64 lp = c.pos
+        while lp < c.tk_cnt and c.tk_kind[lp] != ctx.TK_LPAREN and c.tk_kind[lp] != ctx.TK_NL and c.tk_kind[lp] != ctx.TK_EOF {
+            lp += 1
+        }
+        if lp < c.tk_cnt and c.tk_kind[lp] == ctx.TK_LPAREN {
+            // Find function name (token before '<...>' or before '(')
+            i64 name_tk = lp - 1
+            if name_tk > start and c.tk_kind[name_tk] == ctx.TK_GT {
+                i64 gd = 0
+                while name_tk > start {
+                    if c.tk_kind[name_tk] == ctx.TK_GT { gd += 1 }
+                    elif c.tk_kind[name_tk] == ctx.TK_LT {
+                        gd -= 1
+                        if gd == 0 {
+                            name_tk -= 1
+                            break
+                        }
+                    }
+                    name_tk -= 1
+                }
+            }
+            // Scan matching ')'
+            i64 rp = lp
+            i64 pd = 0
+            while rp < c.tk_cnt {
+                if c.tk_kind[rp] == ctx.TK_LPAREN { pd += 1 }
+                elif c.tk_kind[rp] == ctx.TK_RPAREN {
+                    pd -= 1
+                    if pd == 0 {
+                        rp += 1
+                        break
+                    }
+                }
+                rp += 1
+            }
+            c.pos = rp
+            doc_skip_nl(c)
+            if c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_LBRACE { doc_skip_braces(c) }
+            if !is_priv and name_tk >= start {
+                if is_gpu    { doc_emit_one(c, "gpu", name_tk, start, rp) }
+                elif is_ext  { doc_emit_one(c, "extern", name_tk, start, rp) }
+                else         { doc_emit_one(c, "fn", name_tk, start, rp) }
+            }
+            continue
+        }
+        c.pos += 1
+    }
+}
+
+tools_run_doc(*ctx.Ctx c, *mem.Arena arena, ascii out_path, ascii check_path) {
+    doc_scan_module0(c)
+    if i64(check_path.len) > 0 {
+        []u8 ex_raw = fs.read_bytes(arena, check_path)
+        ascii existing = ascii(ex_raw)
+        if i64(existing.len) == 0 { ctx.fail("doc check failed: cannot read documentation file") }
+        // Verify every <!-- ast-bind: ... --> marker emitted into c.g_out appears in existing doc
+        i64 p = 0
+        while p + 14 < c.g_out_len {
+            if i64(c.g_out[p]) == 60 and i64(c.g_out[p + 1]) == 33 and i64(c.g_out[p + 2]) == 45 and i64(c.g_out[p + 3]) == 45 and i64(c.g_out[p + 5]) == 97 {
+                i64 e = p + 5
+                while e < c.g_out_len and i64(c.g_out[e]) != 10 { e += 1 }
+                if !doc_buf_contains(existing, c, p, e - p) {
+                    println("doc check failed: stale or missing AST binding")
+                    os.exit(1)
+                }
+                p = e
+            } else {
+                p += 1
+            }
+        }
+        println("doc check OK:", check_path)
+        return
+    }
+    if i64(out_path.len) > 0 {
+        bool ok = fs.write_file(out_path, ascii(c.g_out[0..<c.g_out_len]))
+        if !ok { ctx.fail("doc: failed to write output file") }
+    } else {
+        bool ok = fs.write_file("/dev/stdout", ascii(c.g_out[0..<c.g_out_len]))
+        if !ok { ctx.fail("doc: failed to write stdout") }
+    }
+}
