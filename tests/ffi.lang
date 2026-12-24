@@ -1,0 +1,24 @@
+// Direct Dynamic C ABI FFI without ld or LLVM:
+// Calls libc.so.6 (strlen) and libm.so.6 (sqrt, cos) directly via emitted PT_INTERP/PT_DYNAMIC/GOT.
+import mem
+import os
+
+extern "libc.so.6" u64 strlen(*u8 s)
+extern "libm.so.6" f64 sqrt(f64 x)
+extern "libm.so.6" f64 cos(f64 x)
+
+main() {
+    mem.Arena a = mem.arena_create(4096)
+    *u8 cmsg = os.cstr(&a, "Hello direct ELF64 dynamic FFI!")
+    u64 n = strlen(cmsg)
+    assert(n == 31)
+
+    f64 r = sqrt(81.0)
+    assert(r == 9.0)
+
+    f64 c0 = cos(0.0)
+    assert(c0 == 1.0)
+
+    println("ffi_c_ok | strlen =", n, "| sqrt(81) =", r, "| cos(0) =", c0)
+    mem.arena_destroy(&a)
+}

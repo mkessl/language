@@ -1,0 +1,228 @@
+#!/bin/sh
+# Test suite for lang.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LANG="${1:?Usage: sh tests/run.sh <lang_bin>}"
+
+TMP="$(mktemp -d -t lang_tests_XXXXXX)"
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()  { PASS=$((PASS + 1)); echo "[PASS] $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "[FAIL] $1" >&2; }
+
+check_equiv() {
+    f="$1"; shift
+    b="$(echo "$f" | tr '/.' '__')"
+    "$LANG" build "$ROOT/$f" -o "$TMP/${b}.c" >/dev/null
+    "$LANG" build "$ROOT/$f" --no-checks -o "$TMP/${b}.u" >/dev/null
+    "$TMP/${b}.c" "$@" > "$TMP/${b}.c.out"
+    "$TMP/${b}.u" "$@" > "$TMP/${b}.u.out"
+    if [ "${SKIP_CMP:-0}" = "1" ]; then
+        ok "ran (checked + --no-checks): $f"
+    elif cmp -s "$TMP/${b}.c.out" "$TMP/${b}.u.out"; then
+        ok "exact match: $f"
+    else
+        bad "stdout mismatch: $f"
+    fi
+}
+
+echo "=== 1. Examples & Core Tests ==="
+for f in examples/hello.lang examples/mandelbrot.lang tests/core.lang tests/threads.lang tests/ffi.lang tests/modules/main.lang; do
+    check_equiv "$f"
+done
+check_equiv "examples/wc.lang" "$ROOT/README.md"
+SKIP_CMP=1 check_equiv "examples/sieve.lang"
+SKIP_CMP=1 check_equiv "examples/parallel_sum.lang"
+
+"$LANG" build "$ROOT/tests/asm/main.lang" --asm "$ROOT/tests/asm/math.asm" -o "$TMP/asm_bin" >/dev/null
+"$TMP/asm_bin" >/dev/null
+ok "asm interop: tests/asm/main.lang"
+
+echo "=== 2. Runtime Traps ==="
+expect_trap() {
+    name="$1"; src="$2"
+    p="$TMP/trap_${name}.lang"
+    printf "%s\n" "$src" > "$p"
+    "$LANG" build "$p" -o "$TMP/trap_${name}" >/dev/null 2>&1
+    set +e
+    "$TMP/trap_${name}" >/dev/null 2>"$TMP/trap_${name}.err"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/trap_${name}.err"; then
+        ok "trap '$name' (rc=$rc)"
+    else
+        bad "trap '$name' failed (rc=$rc)"
+    fi
+}
+
+expect_trap "assert_false" 'main() { assert(false) }'
+expect_trap "i64_add_ovf"  'i64 f(i64 a, i64 b) { return a + b }
+main() { println(f(9223372036854775807, 1)) }'
+expect_trap "i64_sub_ovf"  'i64 f(i64 a, i64 b) { return a - b }
+main() { i64 m = -9223372036854775807 - 1
+println(f(m, 1)) }'
+expect_trap "i64_mul_ovf"  'i64 f(i64 a, i64 b) { return a * b }
+main() { println(f(3037000500, 3037000500)) }'
+expect_trap "u64_add_ovf"  'u64 f(u64 a, u64 b) { return a + b }
+main() { u64 m = 18446744073709551615
+println(f(m, u64(1))) }'
+expect_trap "u64_sub_ovf"  'u64 f(u64 a, u64 b) { return a - b }
+main() { println(f(u64(0), u64(1))) }'
+expect_trap "div_by_zero"  'i64 f(i64 a, i64 b) { return a / b }
+main() { println(f(42, 0)) }'
+expect_trap "mod_by_zero"  'i64 f(i64 a, i64 b) { return a % b }
+main() { println(f(42, 0)) }'
+expect_trap "array_oob_hi" 'main() { [4]i64 a = [1, 2, 3, 4]
+i64 i = 4
+println(a[i]) }'
+expect_trap "array_oob_neg" 'main() { [4]i64 a = [1, 2, 3, 4]
+i64 i = -1
+println(a[i]) }'
+expect_trap "slice_bad_rng" 'main() { [4]i64 a = [1, 2, 3, 4]
+i64 lo = 3
+i64 hi = 1
+[]i64 s = a[lo..hi]
+println(s.len) }'
+expect_trap "bce_hoist_oob" 'import mem
+f64 dot([]f64 a, []f64 b) {
+    f64 s = 0.0
+    for i in 0..<i64(a.len) { s += a[i] * b[i] }
+    return s
+}
+main() {
+    mem.Arena ar = mem.arena_create(65536)
+    []f64 a = mem.alloc<f64>(&ar, 10)
+    []f64 b = mem.alloc<f64>(&ar, 4)
+    println(dot(a, b))
+}'
+expect_trap "scev_gauss_ovf" 'i64 big_sum(i64 n) {
+    i64 s = 0
+    for i in 0..<n { s += i }
+    return s
+}
+main() { println(big_sum(5_000_000_000)) }'
+
+echo "=== 3. Compile-Fail Checks ==="
+expect_fail() {
+    name="$1"; src="$2"
+    p="$TMP/fail_${name}.lang"
+    printf "%s\n" "$src" > "$p"
+    set +e
+    "$LANG" build "$p" -o "$TMP/fail_${name}" >/dev/null 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ]; then
+        ok "compile-fail '$name' (rc=$rc)"
+    else
+        bad "compile-fail '$name' not rejected (rc=$rc)"
+    fi
+}
+
+expect_fail "semicolon"     'main() { i64 x = 1; }'
+expect_fail "escape_local"  '*i64 bad() { i64 x = 42
+return &x }
+main() { *i64 p = bad() }'
+expect_fail "escape_slice"  '[]i64 bad() { [3]i64 a = [1, 2, 3]
+return a[0..2] }
+main() { []i64 s = bad() }'
+expect_fail "uninit_var"    'main() { i64 x
+println(x) }'
+expect_fail "bool_not_int"  'main() { i64 x = true }'
+expect_fail "no_impl_conv"  'main() { u64 u = 1
+i64 x = u }'
+expect_fail "if_non_bool"   'main() { if 1 { println(1) } }'
+expect_fail "unknown_ident" 'main() { println(no_such_var) }'
+expect_fail "incomplete_sw" 'enum E { A
+B }
+i64 f(E e) { switch e { E.A { return 1 } } }
+main() { println(f(E.A)) }'
+expect_fail "gpu_host_io"   'gpu bad([]f32 x) { println(1) }
+main() {}'
+
+printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
+printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
+set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
+if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ]; then ok "compile-fail 'private_access' (rc=$rc)"; else bad "compile-fail 'private_access'"; fi
+
+echo "=== 4. GPU, Tools & Cross-Targets ==="
+for bck in spirv msl ptx wgsl; do
+    "$LANG" gpu "$ROOT/examples/gpu.lang" --backend "$bck" -o "$TMP/k.$bck" >/dev/null
+    test -s "$TMP/k.$bck"
+done
+MAGIC="$(od -An -tx4 -N4 "$TMP/k.spirv" | tr -d ' \n')"
+if [ "$MAGIC" = "07230203" ]; then ok "GPU 4/4 backends (SPIR-V, MSL, PTX, WGSL)"; else bad "SPIR-V magic: $MAGIC"; fi
+
+DUP_WGSL="$(grep -oE 'var<[^>]+> [A-Za-z0-9_]+' "$TMP/k.wgsl" | sort | uniq -d)"
+if [ -z "$DUP_WGSL" ]; then ok "WGSL unique module-scope bindings"; else bad "WGSL duplicates: $DUP_WGSL"; fi
+
+printf 'import gpu\ngpu add64([]i64 a, []f64 b, u32 n) {\n    u32 i = gpu.global_id_x()\n    if i < n {\n        a[i] = a[i] + i64(1)\n        b[i] = b[i] + 1.0\n    }\n}\n' > "$TMP/gpu64.lang"
+"$LANG" gpu "$TMP/gpu64.lang" --backend spirv -o "$TMP/gpu64.spv" >/dev/null
+if [ "$(od -An -tx4 -N4 "$TMP/gpu64.spv" | tr -d ' \n')" = "07230203" ]; then ok "SPIR-V 64-bit kernel (i64/f64)"; else bad "SPIR-V 64-bit"; fi
+
+printf "_start:\n    mov rax, 60\n    mov rdi, 42\n    syscall\n" > "$TMP/e42.asm"
+"$LANG" asm "$TMP/e42.asm" -o "$TMP/e42" >/dev/null
+set +e; "$TMP/e42"; ec=$?; set -e
+if [ "$ec" -eq 42 ]; then ok "standalone asm (exit=42)"; else bad "standalone asm exit=$ec"; fi
+
+"$LANG" doc "$ROOT/examples/wc.lang" -o "$TMP/wc.md" >/dev/null
+"$LANG" doc "$ROOT/examples/wc.lang" --check "$TMP/wc.md" >/dev/null
+sed 's/count_file/count_tampered/' "$TMP/wc.md" > "$TMP/wc_bad.md"
+set +e; "$LANG" doc "$ROOT/examples/wc.lang" --check "$TMP/wc_bad.md" >/dev/null 2>&1; rc_t=$?; set -e
+if [ "$rc_t" -ne 0 ]; then ok "doc --check (clean=0, tampered=$rc_t)"; else bad "doc --check missed tamper"; fi
+
+TARGETS="x86_64-linux x86_64-windows x86_64-freestanding arm64-linux arm64-freestanding riscv64-linux riscv64-freestanding wasm64-wasi wasm64-freestanding"
+TCNT=0
+for t in $TARGETS; do
+    "$LANG" build "$ROOT/tests/core.lang" --target "$t" -o "$TMP/core_$t" >/dev/null
+    test -s "$TMP/core_$t"
+    TCNT=$((TCNT + 1))
+done
+ok "built all $TCNT/9 arch-os targets"
+
+for tgt_f in arm64-linux wasm64-wasi x86_64-windows; do
+    set +e; "$LANG" build "$ROOT/tests/ffi.lang" --target "$tgt_f" -o "$TMP/rej" >/dev/null 2>&1; rc_u=$?; set -e
+    if [ "$rc_u" -ne 0 ] && [ "$rc_u" -lt 128 ]; then ok "rejected unsupported FFI on $tgt_f"; else bad "FFI not rejected on $tgt_f"; fi
+done
+
+if command -v qemu-aarch64 >/dev/null 2>&1; then
+    qemu-aarch64 "$TMP/core_arm64-linux" > "$TMP/core_a64.out"
+    if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_a64.out"; then ok "ARM64 QEMU exact match: tests/core.lang"; else bad "ARM64 QEMU mismatch"; fi
+    "$LANG" build "$TMP/trap_div_by_zero.lang" --target arm64-linux -o "$TMP/div0_a64" >/dev/null
+    set +e; qemu-aarch64 "$TMP/div0_a64" >/dev/null 2>"$TMP/div0_a64.err"; rc=$?; set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/div0_a64.err"; then ok "ARM64 QEMU div_by_zero trap"; else bad "ARM64 div0 trap"; fi
+fi
+
+if command -v qemu-riscv64 >/dev/null 2>&1; then
+    qemu-riscv64 "$TMP/core_riscv64-linux" > "$TMP/core_rv64.out"
+    if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_rv64.out"; then ok "RISC-V 64 QEMU exact match: tests/core.lang"; else bad "RV64 QEMU mismatch"; fi
+    "$LANG" build "$TMP/trap_div_by_zero.lang" --target riscv64-linux -o "$TMP/div0_rv64" >/dev/null
+    set +e; qemu-riscv64 "$TMP/div0_rv64" >/dev/null 2>"$TMP/div0_rv64.err"; rc=$?; set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/div0_rv64.err"; then ok "RISC-V 64 QEMU div_by_zero trap"; else bad "RV64 div0 trap"; fi
+fi
+
+if command -v node >/dev/null 2>&1; then
+    node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['t']});WebAssembly.instantiate(fs.readFileSync('$TMP/core_wasm64-wasi'),w.getImportObject()).then(r=>w.start(r.instance));" >/dev/null 2>&1
+    ok "WASM64 live on Node (tests/core.lang)"
+fi
+
+if command -v wine >/dev/null 2>&1; then
+    WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/core_x86_64-windows" >/dev/null 2>&1
+    "$LANG" build "$ROOT/tests/threads.lang" --target x86_64-windows -o "$TMP/threads.exe" >/dev/null
+    WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/threads.exe" >/dev/null 2>&1
+    ok "Windows PE32+ live under Wine (core, threads)"
+    "$LANG" build "$TMP/trap_assert_false.lang" --target x86_64-windows -o "$TMP/win_trap.exe" >/dev/null
+    set +e; WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/win_trap.exe" >/dev/null 2>"$TMP/win_trap.err"; wrc=$?; set -e
+    if [ "$wrc" -ne 0 ] && grep -qi "panic:" "$TMP/win_trap.err"; then ok "Windows PE32+ trap stderr under Wine"; else bad "Windows trap under Wine"; fi
+fi
+
+echo "=== 5. Fuzzer ==="
+"$LANG" build "$ROOT/tests/fuzz.lang" -o "$TMP/fuzz" >/dev/null
+"$TMP/fuzz" "$LANG" "$ROOT/tests" 150 300
+ok "native .lang differential + crash fuzzer"
+
+echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
+[ "$FAIL" -eq 0 ]

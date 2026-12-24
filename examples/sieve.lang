@@ -1,0 +1,35 @@
+import mem
+import time
+
+const i64 LIMIT = 1_000_000
+
+main() {
+    mem.Arena arena = mem.arena_create(2 * 1024 * 1024)
+    []u8 composite = mem.alloc_bytes(&arena, u64(LIMIT + 1))
+
+    u64 t0 = time.now_ns()
+    i64 p = 2
+    while p * p <= LIMIT {
+        if composite[p] == u8(0) {
+            i64 m = p * p
+            while m <= LIMIT {
+                composite[m] = u8(1)
+                m += p
+            }
+        }
+        p += 1
+    }
+
+    i64 count = 0
+    i64 last  = 0
+    for i in 2..LIMIT {
+        if composite[i] == u8(0) {
+            count += 1
+            last = i
+        }
+    }
+    u64 dt_us = (time.now_ns() - t0) / 1000
+
+    println("primes up to", LIMIT, "=", count, "(largest:", last, ",", dt_us, "us)")
+    mem.arena_destroy(&arena)
+}

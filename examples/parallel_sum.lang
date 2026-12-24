@@ -1,0 +1,47 @@
+import mem
+import sync
+import time
+
+const i64 N = 4_000_000
+const i64 THREADS = 4
+
+struct SliceTask {
+    []i64 data
+    *i64  total
+}
+
+worker(*SliceTask task) {
+    i64 partial = 0
+    for i in 0..<i64(task.data.len) {
+        partial += task.data[i]
+    }
+    sync.fetch_add(task.total, partial)
+}
+
+main() {
+    mem.Arena arena = mem.arena_create(40 * 1024 * 1024)
+    []i64 nums = mem.alloc_i64(&arena, u64(N))
+    for i in 0..<N {
+        nums[i] = i + 1
+    }
+
+    i64 total = 0
+    i64 chunk = N / THREADS
+    [4]SliceTask tasks = {}
+    [4]u64 handles = {}
+
+    u64 t0 = time.now_ns()
+    for t in 0..<THREADS {
+        i64 lo = t * chunk
+        i64 hi = lo + chunk
+        tasks[t] = SliceTask { data = nums[lo..<hi], total = &total }
+        handles[t] = sync.spawn(worker, &tasks[t])
+    }
+    for t in 0..<THREADS {
+        sync.join(handles[t])
+    }
+    u64 dt_us = (time.now_ns() - t0) / 1000
+
+    println("sum 1..", N, "=", sync.load(&total), "(", dt_us, "us on", THREADS, "threads )")
+    mem.arena_destroy(&arena)
+}

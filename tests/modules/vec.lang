@@ -1,0 +1,23 @@
+// Helper module to verify multi-file `import` and `private` visibility
+
+const i64 SCALE = 10
+
+struct Vec2 {
+    i64 x
+    i64 y
+}
+
+private i64 internal_mul(i64 a, i64 b) {
+    return a * b
+}
+
+Vec2 add(Vec2 a, Vec2 b) {
+    return Vec2 {
+        x = a.x + b.x
+        y = a.y + b.y
+    }
+}
+
+i64 dot(Vec2 a, Vec2 b) {
+    return internal_mul(a.x, b.x) + internal_mul(a.y, b.y)
+}

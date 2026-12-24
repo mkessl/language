@@ -1,0 +1,643 @@
+// Differential and crash fuzzer written in .lang.
+//
+// Usage:
+//   fuzz <lang_bin> <corpus_dir> [diff_count] [crash_count]
+
+import mem
+import fs
+import os
+
+struct Buf {
+    []u8 data
+    i64  len
+}
+
+struct Rng {
+    u64 state
+}
+
+private u64 rng_next(*Rng r) {
+    u64 x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    return x
+}
+
+private i64 rng_range(*Rng r, i64 lo, i64 hi) {
+    u64 span = u64(hi - lo + 1)
+    return lo + i64(rng_next(r) % span)
+}
+
+private buf_reset(*Buf b) {
+    b.len = 0
+}
+
+private buf_u8(*Buf b, u8 ch) {
+    if b.len < i64(b.data.len) {
+        b.data[b.len] = ch
+        b.len += 1
+    }
+}
+
+private buf_str(*Buf b, ascii s) {
+    i64 n = i64(s.len)
+    for i in 0..<n {
+        buf_u8(b, u8(s[i]))
+    }
+}
+
+private buf_i64(*Buf b, i64 v) {
+    if v == 0 {
+        buf_u8(b, u8(48))
+        return
+    }
+    if v < 0 {
+        buf_u8(b, u8(45))
+        v = -v
+    }
+    [32]u8 tmp = {}
+    i64 cnt = 0
+    while v > 0 {
+        tmp[cnt] = u8(48 + (v % 10))
+        v = v / 10
+        cnt += 1
+    }
+    while cnt > 0 {
+        cnt -= 1
+        buf_u8(b, tmp[cnt])
+    }
+}
+
+private ascii buf_view(*Buf b) {
+    return ascii(b.data[0..<b.len])
+}
+
+private bool str_contains(ascii hay, ascii needle) {
+    i64 hl = i64(hay.len)
+    i64 nl = i64(needle.len)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    for i in 0..<(hl - nl + 1) {
+        bool ok = true
+        for j in 0..<nl {
+            if u8(hay[i + j]) != u8(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    return false
+}
+
+private i64 parse_int_arg(ascii s, i64 fallback) {
+    if s.len == 0 { return fallback }
+    i64 v = 0
+    for i in 0..<i64(s.len) {
+        i64 d = i64(u8(s[i]))
+        if d < 48 or d > 57 { return fallback }
+        v = v * 10 + (d - 48)
+    }
+    return v
+}
+
+// ===== Phase 1: Runtime Trap Verification =====
+
+private check_trap(*mem.Arena scratch, *Buf cmd, ascii compiler, ascii name, ascii src) {
+    ascii src_path = "/tmp/lang_fuzz_trap.lang"
+    ascii bin_path = "/tmp/lang_fuzz_trap_bin"
+    ascii err_path = "/tmp/lang_fuzz_trap.err"
+    assert(fs.write_file(src_path, src))
+
+    buf_reset(cmd)
+    buf_str(cmd, compiler)
+    buf_str(cmd, " build ")
+    buf_str(cmd, src_path)
+    buf_str(cmd, " -o ")
+    buf_str(cmd, bin_path)
+    buf_str(cmd, " >/dev/null 2>&1")
+    i64 brc = os.run(buf_view(cmd))
+    if brc != 0 {
+        println("TRAP BUILD FAILED on:", name, "rc=", brc)
+        os.exit(1)
+    }
+
+    buf_reset(cmd)
+    buf_str(cmd, bin_path)
+    buf_str(cmd, " >/dev/null 2>")
+    buf_str(cmd, err_path)
+    i64 rc = os.run(buf_view(cmd))
+
+    mem.arena_reset(scratch)
+    ascii err = fs.read_file(scratch, err_path)
+    if rc == 0 or rc >= 128 or !str_contains(err, "panic:") {
+        println("TRAP MISMATCH on:", name, "rc=", rc, "err=", err)
+        os.exit(1)
+    }
+}
+
+private run_trap_suite(*mem.Arena scratch, *Buf cmd, ascii compiler) {
+    println("[fuzz] Checking 12 runtime trap cases...")
+    check_trap(scratch, cmd, compiler, "i64_add_ovf", "i64 f(i64 a, i64 b) { return a + b }\nmain() {\n    println(f(9223372036854775807, 1))\n}\n")
+    check_trap(scratch, cmd, compiler, "i64_sub_ovf", "i64 f(i64 a, i64 b) { return a - b }\nmain() {\n    println(f(-9223372036854775807, 2))\n}\n")
+    check_trap(scratch, cmd, compiler, "i64_mul_ovf", "i64 f(i64 a, i64 b) { return a * b }\nmain() {\n    println(f(3037000500, 3037000500))\n}\n")
+    check_trap(scratch, cmd, compiler, "u8_add_ovf",  "u8 f(u8 a, u8 b) { return a + b }\nmain() {\n    println(f(u8(200), u8(100)))\n}\n")
+    check_trap(scratch, cmd, compiler, "u8_sub_ovf",  "u8 f(u8 a, u8 b) { return a - b }\nmain() {\n    println(f(u8(5), u8(10)))\n}\n")
+    check_trap(scratch, cmd, compiler, "u16_mul_ovf", "u16 f(u16 a, u16 b) { return a * b }\nmain() {\n    println(f(u16(300), u16(300)))\n}\n")
+    check_trap(scratch, cmd, compiler, "i64_div0",    "i64 f(i64 a, i64 b) { return a / b }\nmain() {\n    println(f(42, 0))\n}\n")
+    check_trap(scratch, cmd, compiler, "i64_mod0",    "i64 f(i64 a, i64 b) { return a % b }\nmain() {\n    println(f(42, 0))\n}\n")
+    check_trap(scratch, cmd, compiler, "i64_min_div", "i64 f(i64 a, i64 b) { return a / b }\nmain() {\n    i64 m = -9223372036854775807 - 1\n    println(f(m, -1))\n}\n")
+    check_trap(scratch, cmd, compiler, "arr_oob",     "main() {\n    [4]i64 a = [1, 2, 3, 4]\n    i64 idx = 4\n    println(a[idx])\n}\n")
+    check_trap(scratch, cmd, compiler, "slice_oob",   "main() {\n    [4]i64 a = [1, 2, 3, 4]\n    i64 lo = 3\n    i64 hi = 2\n    []i64 s = a[lo..<hi]\n    println(s.len)\n}\n")
+    check_trap(scratch, cmd, compiler, "shift_oob",   "i64 f(i64 a, i64 s) { return a << s }\nmain() {\n    println(f(1, 64))\n}\n")
+    println("[fuzz] All 12 runtime trap cases passed!")
+}
+
+// ===== Phase 2: Randomized Differential Program Generator =====
+
+private gen_var_name(*Buf out, i64 idx) {
+    buf_u8(out, u8(118))
+    buf_i64(out, idx)
+}
+
+private gen_i64_expr(*Rng r, *Buf out, i64 nvars, i64 depth) {
+    if depth >= 3 or (nvars > 0 and rng_range(r, 0, 99) < 35) {
+        if nvars > 0 and rng_range(r, 0, 99) < 70 {
+            gen_var_name(out, rng_range(r, 0, nvars - 1))
+            return
+        }
+        buf_i64(out, rng_range(r, -50, 50))
+        return
+    }
+    i64 kind = rng_range(r, 0, 5)
+    if kind == 0 {
+        buf_str(out, "(")
+        gen_i64_expr(r, out, nvars, depth + 1)
+        i64 op = rng_range(r, 0, 8)
+        if op == 0      { buf_str(out, " + ") }
+        elif op == 1    { buf_str(out, " - ") }
+        elif op == 2    { buf_str(out, " * ") }
+        elif op == 3    { buf_str(out, " +% ") }
+        elif op == 4    { buf_str(out, " -% ") }
+        elif op == 5    { buf_str(out, " *% ") }
+        elif op == 6    { buf_str(out, " & ") }
+        elif op == 7    { buf_str(out, " | ") }
+        else            { buf_str(out, " ^ ") }
+        gen_i64_expr(r, out, nvars, depth + 1)
+        buf_str(out, ")")
+        return
+    }
+    if kind == 1 {
+        buf_str(out, "(")
+        gen_i64_expr(r, out, nvars, depth + 1)
+        if rng_range(r, 0, 1) == 0 { buf_str(out, " / ") }
+        else                       { buf_str(out, " % ") }
+        i64 dk = rng_range(r, 0, 5)
+        if dk == 0   { buf_str(out, "1") }
+        elif dk == 1 { buf_str(out, "2") }
+        elif dk == 2 { buf_str(out, "3") }
+        elif dk == 3 { buf_str(out, "5") }
+        elif dk == 4 { buf_str(out, "-3") }
+        else         { buf_str(out, "7") }
+        buf_str(out, ")")
+        return
+    }
+    if kind == 2 {
+        buf_str(out, "(")
+        gen_i64_expr(r, out, nvars, depth + 1)
+        if rng_range(r, 0, 1) == 0 { buf_str(out, " << ") }
+        else                       { buf_str(out, " >> ") }
+        buf_i64(out, rng_range(r, 0, 12))
+        buf_str(out, ")")
+        return
+    }
+    if kind == 3 {
+        buf_str(out, "(-(")
+        gen_i64_expr(r, out, nvars, depth + 1)
+        buf_str(out, "))")
+        return
+    }
+    if kind == 4 {
+        buf_str(out, "(~(")
+        gen_i64_expr(r, out, nvars, depth + 1)
+        buf_str(out, "))")
+        return
+    }
+    i64 sk = rng_range(r, 0, 5)
+    buf_str(out, "i64(")
+    if sk == 0   { buf_str(out, "i8(") }
+    elif sk == 1 { buf_str(out, "i16(") }
+    elif sk == 2 { buf_str(out, "i32(") }
+    elif sk == 3 { buf_str(out, "u8(") }
+    elif sk == 4 { buf_str(out, "u16(") }
+    else         { buf_str(out, "u32(") }
+    gen_i64_expr(r, out, nvars, depth + 1)
+    buf_str(out, "))")
+}
+
+private gen_bool_expr(*Rng r, *Buf out, i64 nvars, i64 depth) {
+    if depth >= 2 or rng_range(r, 0, 1) == 0 {
+        buf_str(out, "(")
+        gen_i64_expr(r, out, nvars, 2)
+        i64 op = rng_range(r, 0, 5)
+        if op == 0   { buf_str(out, " == ") }
+        elif op == 1 { buf_str(out, " != ") }
+        elif op == 2 { buf_str(out, " < ") }
+        elif op == 3 { buf_str(out, " <= ") }
+        elif op == 4 { buf_str(out, " > ") }
+        else         { buf_str(out, " >= ") }
+        gen_i64_expr(r, out, nvars, 2)
+        buf_str(out, ")")
+        return
+    }
+    buf_str(out, "(")
+    gen_bool_expr(r, out, nvars, depth + 1)
+    if rng_range(r, 0, 1) == 0 { buf_str(out, " and ") }
+    else                       { buf_str(out, " or ") }
+    gen_bool_expr(r, out, nvars, depth + 1)
+    buf_str(out, ")")
+}
+
+private gen_diff_program(*Rng r, *Buf out) {
+    buf_reset(out)
+    buf_str(out, "struct Pair {\n    i64 x\n    i64 y\n}\n\n")
+    buf_str(out, "struct Box<T> {\n    T val\n}\n\n")
+    buf_str(out, "T g_pick<T>(bool cond, T a, T b) {\n    if cond { return a }\n    return b\n}\n\n")
+    buf_str(out, "union Val {\n    Empty\n    Num i64\n    Pt Pair\n}\n\n")
+    buf_str(out, "i64 mix8(i64 p0, i64 p1, i64 p2, i64 p3, i64 p4, i64 p5, i64 p6, i64 p7) {\n")
+    buf_str(out, "    return (p0 +% p1 *% 3) ^ (p2 -% p3) +% (p4 +% p5 +% p6 -% p7)\n}\n\n")
+    buf_str(out, "enum Err {\n    Zero\n}\n\n")
+    buf_str(out, "i64!Err checked_step(i64 x) {\n    if x == 0 { return Err.Zero }\n    return x *% 2 +% 1\n}\n\n")
+    buf_str(out, "main() {\n")
+
+    i64 nvars = rng_range(r, 4, 7)
+    for i in 0..<nvars {
+        buf_str(out, "    i64 ")
+        gen_var_name(out, i)
+        buf_str(out, " = ")
+        buf_i64(out, rng_range(r, -200, 200))
+        buf_str(out, "\n")
+    }
+
+    i64 nstmts = rng_range(r, 6, 12)
+    for s in 0..<nstmts {
+        i64 sk = rng_range(r, 0, 4)
+        i64 dst = rng_range(r, 0, nvars - 1)
+        if sk == 0 {
+            buf_str(out, "    ")
+            gen_var_name(out, dst)
+            buf_str(out, " = ")
+            gen_i64_expr(r, out, nvars, 0)
+            buf_str(out, "\n")
+        } elif sk == 1 {
+            buf_str(out, "    if ")
+            gen_bool_expr(r, out, nvars, 0)
+            buf_str(out, " {\n        ")
+            gen_var_name(out, dst)
+            buf_str(out, " = ")
+            gen_i64_expr(r, out, nvars, 1)
+            buf_str(out, "\n    } else {\n        ")
+            gen_var_name(out, dst)
+            buf_str(out, " = ")
+            gen_i64_expr(r, out, nvars, 1)
+            buf_str(out, "\n    }\n")
+        } elif sk == 2 {
+            i64 lim = rng_range(r, 2, 7)
+            buf_str(out, "    for idx in 0..<")
+            buf_i64(out, lim)
+            buf_str(out, " {\n        ")
+            gen_var_name(out, dst)
+            buf_str(out, " = ")
+            gen_var_name(out, dst)
+            buf_str(out, " +% (idx *% ")
+            buf_i64(out, rng_range(r, -5, 5))
+            buf_str(out, ")\n    }\n")
+        } elif sk == 3 {
+            buf_str(out, "    ")
+            gen_var_name(out, dst)
+            buf_str(out, " = g_pick<i64>(")
+            gen_bool_expr(r, out, nvars, 1)
+            buf_str(out, ", ")
+            gen_i64_expr(r, out, nvars, 2)
+            buf_str(out, ", ")
+            gen_i64_expr(r, out, nvars, 2)
+            buf_str(out, ")\n")
+        } else {
+            buf_str(out, "    ")
+            gen_var_name(out, dst)
+            buf_str(out, " = mix8(")
+            for a in 0..<8 {
+                if a > 0 { buf_str(out, ", ") }
+                gen_var_name(out, rng_range(r, 0, nvars - 1))
+            }
+            buf_str(out, ")\n")
+        }
+    }
+
+    buf_str(out, "    Box<Pair> bp = Box<Pair> { val = Pair { x = v0, y = v1 } }\n")
+    buf_str(out, "    Val uv = Val.Pt(bp.val)\n")
+    buf_str(out, "    i64 ures = 0\n")
+    buf_str(out, "    switch uv {\n")
+    buf_str(out, "        Val.Empty { ures = 1 }\n")
+    buf_str(out, "        Val.Num(n) { ures = n }\n")
+    buf_str(out, "        Val.Pt(p) { ures = p.x +% p.y }\n")
+    buf_str(out, "    }\n")
+    buf_str(out, "    ?i64 opt = none\n")
+    buf_str(out, "    if (v0 & 1) == 0 { opt = v2 }\n")
+    buf_str(out, "    i64 ov = opt ?? 99\n")
+    buf_str(out, "    i64!Err rr = checked_step(v3 & 7)\n")
+    buf_str(out, "    i64 rv = 0\n")
+    buf_str(out, "    switch rr {\n")
+    buf_str(out, "        ok(v) { rv = v }\n")
+    buf_str(out, "        err(e) { rv = 107 }\n")
+    buf_str(out, "    }\n")
+    buf_str(out, "    i64 rv2 = rr ?? 77\n")
+    buf_str(out, "    [4]i64 arr = [v0, v1, v2, v3]\n")
+    buf_str(out, "    []i64 sl = arr[1..<4]\n")
+    buf_str(out, "    println(v0, v1, v2, v3, ures, ov, rv, rv2, sl[0] +% sl[1] +% sl[2])\n")
+    buf_str(out, "}\n")
+}
+
+private run_diff_suite(*mem.Arena scratch, *Rng r, *Buf src, *Buf cmd, ascii compiler, i64 count) {
+    bool has_qa64 = (os.run("command -v qemu-aarch64 >/dev/null 2>&1") == 0)
+    bool has_qrv  = (os.run("command -v qemu-riscv64 >/dev/null 2>&1") == 0)
+    println("[fuzz] Running", count, "differential fuzz programs (x86_64 checked vs --no-checks + cross-arch QEMU)...")
+
+    ascii path  = "/tmp/lang_fuzz_diff.lang"
+    ascii bin_c = "/tmp/lang_fuzz_diff_c"
+    ascii bin_u = "/tmp/lang_fuzz_diff_u"
+    ascii bin_a = "/tmp/lang_fuzz_diff_a64"
+    ascii bin_r = "/tmp/lang_fuzz_diff_rv64"
+    ascii out_c = "/tmp/lang_fuzz_diff_c.out"
+    ascii out_u = "/tmp/lang_fuzz_diff_u.out"
+    ascii out_a = "/tmp/lang_fuzz_diff_a.out"
+    ascii out_r = "/tmp/lang_fuzz_diff_r.out"
+    ascii err_c = "/tmp/lang_fuzz_diff_c.err"
+
+    i64 passed = 0
+    i64 trapped = 0
+    i64 cross_checked = 0
+
+    for i in 0..<count {
+        gen_diff_program(r, src)
+        assert(fs.write_file(path, buf_view(src)))
+
+        buf_reset(cmd)
+        buf_str(cmd, compiler)
+        buf_str(cmd, " build ")
+        buf_str(cmd, path)
+        buf_str(cmd, " -o ")
+        buf_str(cmd, bin_c)
+        buf_str(cmd, " >/dev/null 2>")
+        buf_str(cmd, err_c)
+        i64 brc = os.run(buf_view(cmd))
+        if brc != 0 {
+            mem.arena_reset(scratch)
+            println("GENERATOR COMPILE ERROR at iter", i)
+            println(fs.read_file(scratch, err_c))
+            os.exit(1)
+        }
+
+        buf_reset(cmd)
+        buf_str(cmd, bin_c)
+        buf_str(cmd, " >")
+        buf_str(cmd, out_c)
+        buf_str(cmd, " 2>")
+        buf_str(cmd, err_c)
+        i64 rc_c = os.run(buf_view(cmd))
+
+        mem.arena_reset(scratch)
+        ascii sc = fs.read_file(scratch, out_c)
+        ascii ec = fs.read_file(scratch, err_c)
+
+        if rc_c == 0 {
+            buf_reset(cmd)
+            buf_str(cmd, compiler)
+            buf_str(cmd, " build ")
+            buf_str(cmd, path)
+            buf_str(cmd, " --no-checks -o ")
+            buf_str(cmd, bin_u)
+            buf_str(cmd, " >/dev/null 2>&1 && ")
+            buf_str(cmd, bin_u)
+            buf_str(cmd, " >")
+            buf_str(cmd, out_u)
+            buf_str(cmd, " 2>/dev/null")
+            i64 rc_u = os.run(buf_view(cmd))
+            ascii su = fs.read_file(scratch, out_u)
+            if rc_u != 0 or su != sc {
+                println("NO-CHECKS MISMATCH at iter", i, "rc_u=", rc_u)
+                os.exit(1)
+            }
+
+            if cross_checked < 25 and has_qa64 {
+                buf_reset(cmd)
+                buf_str(cmd, compiler)
+                buf_str(cmd, " build ")
+                buf_str(cmd, path)
+                buf_str(cmd, " --target arm64-linux -o ")
+                buf_str(cmd, bin_a)
+                buf_str(cmd, " >/dev/null 2>&1 && qemu-aarch64 ")
+                buf_str(cmd, bin_a)
+                buf_str(cmd, " >")
+                buf_str(cmd, out_a)
+                buf_str(cmd, " 2>/dev/null")
+                i64 rc_a = os.run(buf_view(cmd))
+                ascii sa = fs.read_file(scratch, out_a)
+                if rc_a != 0 or sa != sc {
+                    println("ARM64 MISMATCH at iter", i, "rc_a=", rc_a)
+                    println("  x86_64:", sc)
+                    println("  arm64: ", sa)
+                    os.exit(1)
+                }
+            }
+            if cross_checked < 25 and has_qrv {
+                buf_reset(cmd)
+                buf_str(cmd, compiler)
+                buf_str(cmd, " build ")
+                buf_str(cmd, path)
+                buf_str(cmd, " --target riscv64-linux -o ")
+                buf_str(cmd, bin_r)
+                buf_str(cmd, " >/dev/null 2>&1 && qemu-riscv64 ")
+                buf_str(cmd, bin_r)
+                buf_str(cmd, " >")
+                buf_str(cmd, out_r)
+                buf_str(cmd, " 2>/dev/null")
+                i64 rc_r = os.run(buf_view(cmd))
+                ascii sr = fs.read_file(scratch, out_r)
+                if rc_r != 0 or sr != sc {
+                    println("RISCV64 MISMATCH at iter", i, "rc_r=", rc_r)
+                    println("  x86_64: ", sc)
+                    println("  riscv64:", sr)
+                    os.exit(1)
+                }
+            }
+            if has_qa64 or has_qrv {
+                if cross_checked < 25 { cross_checked += 1 }
+            }
+            passed += 1
+        } else {
+            if rc_c >= 128 or !str_contains(ec, "panic:") {
+                println("UNEXPECTED FAILURE at iter", i, "rc=", rc_c)
+                println(ec)
+                os.exit(1)
+            }
+            trapped += 1
+        }
+    }
+    assert(passed > 0)
+    println("[fuzz] Differential fuzzing PASSED:", passed, "ran identically,", trapped, "trapped cleanly,", cross_checked, "cross-arch QEMU verified!")
+}
+
+// ===== Phase 3: Compiler Crash Fuzzing =====
+
+private gen_mutated_input(*Rng r, *Buf out, []u8 seed_src, i64 mode) {
+    buf_reset(out)
+    i64 slen = i64(seed_src.len)
+    if mode == 0 and slen > 4 {
+        for i in 0..<slen {
+            buf_u8(out, seed_src[i])
+        }
+        i64 muts = rng_range(r, 1, 10)
+        for m in 0..<muts {
+            if out.len <= 1 { break }
+            i64 op = rng_range(r, 0, 2)
+            i64 pos = rng_range(r, 0, out.len - 1)
+            if op == 0 {
+                out.data[pos] = u8(rng_range(r, 0, 255))
+            } elif op == 1 {
+                out.len = pos
+                break
+            } else {
+                out.data[pos] = u8(rng_range(r, 32, 126))
+            }
+        }
+        return
+    }
+    if mode == 1 {
+        i64 ntoks = rng_range(r, 2, 35)
+        for t in 0..<ntoks {
+            i64 k = rng_range(r, 0, 29)
+            if k == 0      { buf_str(out, "struct ") }
+            elif k == 1    { buf_str(out, "union ") }
+            elif k == 2    { buf_str(out, "enum ") }
+            elif k == 3    { buf_str(out, "if ") }
+            elif k == 4    { buf_str(out, "elif ") }
+            elif k == 5    { buf_str(out, "else ") }
+            elif k == 6    { buf_str(out, "for ") }
+            elif k == 7    { buf_str(out, "in ") }
+            elif k == 8    { buf_str(out, "while ") }
+            elif k == 9    { buf_str(out, "switch ") }
+            elif k == 10   { buf_str(out, "return ") }
+            elif k == 11   { buf_str(out, "import ") }
+            elif k == 12   { buf_str(out, "extern ") }
+            elif k == 13   { buf_str(out, "const ") }
+            elif k == 14   { buf_str(out, "private ") }
+            elif k == 15   { buf_str(out, "i64 ") }
+            elif k == 16   { buf_str(out, "?i64 ") }
+            elif k == 17   { buf_str(out, "i64!i64 ") }
+            elif k == 18   { buf_str(out, "foo ") }
+            elif k == 19   { buf_str(out, "0x123 ") }
+            elif k == 20   { buf_str(out, "\"str\" ") }
+            elif k == 21   { buf_str(out, "{ ") }
+            elif k == 22   { buf_str(out, "} ") }
+            elif k == 23   { buf_str(out, "( ") }
+            elif k == 24   { buf_str(out, ") ") }
+            elif k == 25   { buf_str(out, "[ ") }
+            elif k == 26   { buf_str(out, "] ") }
+            elif k == 27   { buf_str(out, "..< ") }
+            elif k == 28   { buf_str(out, "?? ") }
+            else           { buf_str(out, "\n") }
+        }
+        return
+    }
+    i64 nbytes = rng_range(r, 1, 128)
+    for j in 0..<nbytes {
+        buf_u8(out, u8(rng_range(r, 0, 255)))
+    }
+}
+
+private run_crash_suite(*mem.Arena arena, *mem.Arena scratch, *Rng r, *Buf src, *Buf cmd, ascii compiler, ascii ex_dir, i64 count) {
+    [6][]u8 corpus = {}
+    [6]ascii names = [
+        "/core.lang",
+        "/threads.lang",
+        "/ffi.lang",
+        "/modules/main.lang",
+        "/modules/vec.lang",
+        "/asm/main.lang"
+    ]
+    for i in 0..<6 {
+        buf_reset(cmd)
+        buf_str(cmd, ex_dir)
+        buf_str(cmd, names[i])
+        corpus[i] = fs.read_bytes(arena, buf_view(cmd))
+    }
+
+    println("[fuzz] Running", count, "crash-fuzz inputs...")
+    ascii in_path  = "/tmp/lang_fuzz_crash.lang"
+    ascii out_bin  = "/tmp/lang_fuzz_crash_bin"
+    ascii err_path = "/tmp/lang_fuzz_crash.err"
+
+    for i in 0..<count {
+        i64 mode = rng_range(r, 0, 2)
+        i64 cidx = rng_range(r, 0, 5)
+        gen_mutated_input(r, src, corpus[cidx], mode)
+        assert(fs.write_file(in_path, buf_view(src)))
+
+        buf_reset(cmd)
+        buf_str(cmd, compiler)
+        buf_str(cmd, " build ")
+        buf_str(cmd, in_path)
+        buf_str(cmd, " -o ")
+        buf_str(cmd, out_bin)
+        buf_str(cmd, " >/dev/null 2>")
+        buf_str(cmd, err_path)
+        i64 rc = os.run(buf_view(cmd))
+
+        mem.arena_reset(scratch)
+        ascii err = fs.read_file(scratch, err_path)
+        bool bad = (rc != 0 and rc != 1) or
+                   str_contains(err, "panic:") or
+                   str_contains(err, "PANIC:") or
+                   str_contains(err, "internal IR error")
+        if bad {
+            println("CRASH FOUND on input", i, "rc=", rc)
+            println(err)
+            os.exit(1)
+        }
+    }
+    println("[fuzz] Crash fuzzing PASSED:", count, "inputs, 0 crashes!")
+}
+
+main() {
+    mem.Arena arena   = mem.arena_create(8388608)
+    mem.Arena scratch = mem.arena_create(4194304)
+
+    u64 argc = os.argc()
+    if argc < 3 {
+        println("Usage: fuzz <lang_bin> <corpus_dir> [diff_count] [crash_count]")
+        os.exit(1)
+    }
+
+    ascii compiler  = os.arg(&arena, 1)
+    ascii ex_dir    = os.arg(&arena, 2)
+    i64 diff_count  = 150
+    i64 crash_count = 300
+    if argc >= 4 { diff_count  = parse_int_arg(os.arg(&arena, 3), 150) }
+    if argc >= 5 { crash_count = parse_int_arg(os.arg(&arena, 4), 300) }
+
+    Buf src = Buf { data = mem.alloc_bytes(&arena, 65536), len = 0 }
+    Buf cmd = Buf { data = mem.alloc_bytes(&arena, 4096),  len = 0 }
+    Rng rng = Rng { state = 0x9E3779B97F4A7C15 }
+
+    run_trap_suite(&scratch, &cmd, compiler)
+    run_diff_suite(&scratch, &rng, &src, &cmd, compiler, diff_count)
+    run_crash_suite(&arena, &scratch, &rng, &src, &cmd, compiler, ex_dir, crash_count)
+
+    i64 cl = os.run("rm -f /tmp/lang_fuzz_trap.lang /tmp/lang_fuzz_trap_bin /tmp/lang_fuzz_trap.err /tmp/lang_fuzz_diff.lang /tmp/lang_fuzz_diff_c /tmp/lang_fuzz_diff_u /tmp/lang_fuzz_diff_a64 /tmp/lang_fuzz_diff_rv64 /tmp/lang_fuzz_diff_c.out /tmp/lang_fuzz_diff_u.out /tmp/lang_fuzz_diff_a.out /tmp/lang_fuzz_diff_r.out /tmp/lang_fuzz_diff_c.err /tmp/lang_fuzz_crash.lang /tmp/lang_fuzz_crash_bin /tmp/lang_fuzz_crash.err")
+
+    mem.arena_destroy(&scratch)
+    mem.arena_destroy(&arena)
+}

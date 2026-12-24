@@ -1,0 +1,13 @@
+// Separate .asm module linking via 'extern'.
+// Run: lang run tests/asm/main.lang --asm tests/asm/math.asm
+
+extern i64 asm_fma(i64 a, i64 b, i64 c)
+extern i64 asm_sum_to(i64 n)
+
+main() {
+    i64 r1 = asm_fma(6, 7, 100)
+    i64 r2 = asm_sum_to(10)
+    assert(r1 == 142)
+    assert(r2 == 55)
+    println("asm_interop_ok", r1, r2)
+}

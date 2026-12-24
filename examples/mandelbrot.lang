@@ -1,0 +1,39 @@
+struct Complex {
+    f64 re
+    f64 im
+}
+
+i64 escape_iters(Complex c, i64 max_iter) {
+    f64 zr = 0.0
+    f64 zi = 0.0
+    for i in 0..<max_iter {
+        f64 zr2 = zr * zr
+        f64 zi2 = zi * zi
+        if zr2 + zi2 > 4.0 {
+            return i
+        }
+        zi = 2.0 * zr * zi + c.im
+        zr = zr2 - zi2 + c.re
+    }
+    return max_iter
+}
+
+main() {
+    ascii palette = " .:-=+*#%@"
+    i64 max_iter = 40
+
+    for row in 0..<28 {
+        f64 im = 1.15 - f64(row) * (2.3 / 27.0)
+        for col in 0..<76 {
+            f64 re = -2.0 + f64(col) * (2.6 / 75.0)
+            i64 it = escape_iters(Complex { re = re, im = im }, max_iter)
+            if it == max_iter {
+                print(" ")
+            } else {
+                i64 idx = (it * (i64(palette.len) - 1)) / max_iter
+                print(palette[idx])
+            }
+        }
+        println("")
+    }
+}

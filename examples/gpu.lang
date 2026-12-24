@@ -1,0 +1,24 @@
+// Compile compute kernels with:
+//   lang gpu examples/gpu.lang --backend spirv|msl|ptx|wgsl -o out
+
+import gpu
+
+gpu saxpy([]f32 x, []f32 y, []f32 out, f32 alpha, u32 n) {
+    u32 i = gpu.global_id_x()
+    if i < n {
+        out[i] = alpha * x[i] + y[i]
+    }
+}
+
+gpu matmul_row([]f32 a, []f32 b, []f32 c, u32 n) {
+    u32 row = gpu.global_id_y()
+    u32 col = gpu.global_id_x()
+    if row < n and col < n {
+        f32 acc = 0.0
+        for k in u32(0)..<n {
+            acc += a[row * n + k] * b[k * n + col]
+        }
+        gpu.barrier()
+        c[row * n + col] = acc
+    }
+}

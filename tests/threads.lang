@@ -1,0 +1,36 @@
+// Real multi-threaded concurrency (OS threads + hardware LOCK XADD / LOCK CMPXCHG atomics).
+import sync
+
+worker(*i64 counter) {
+    for _ in 0..<100_000 {
+        sync.fetch_add(counter, 1)
+    }
+}
+
+main() {
+    i64 counter = 0
+    sync.store(&counter, 0)
+    assert(sync.load(&counter) == 0)
+
+    // Test hardware CAS
+    assert(sync.cas(&counter, 0, 42))
+    assert(!sync.cas(&counter, 0, 99))
+    assert(sync.load(&counter) == 42)
+    sync.store(&counter, 0)
+    sync.fence()
+
+    // Spawn 4 concurrent OS threads hammering counter with atomic fetch_add
+    u64 t1 = sync.spawn(worker, &counter)
+    u64 t2 = sync.spawn(worker, &counter)
+    u64 t3 = sync.spawn(worker, &counter)
+    u64 t4 = sync.spawn(worker, &counter)
+
+    sync.join(t1)
+    sync.join(t2)
+    sync.join(t3)
+    sync.join(t4)
+
+    i64 total = sync.load(&counter)
+    println("threads_atomics_ok | 4 x 100000 =", total)
+    assert(total == 400_000)
+}

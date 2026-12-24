@@ -1,0 +1,39 @@
+// Multi-file import, private visibility, mem.Arena, time, and fs I/O test.
+
+import vec
+import mem
+import time
+import fs
+
+main() {
+    vec.Vec2 a = { x = 3, y = 4 }
+    vec.Vec2 b = { x = 10, y = 20 }
+    vec.Vec2 c = vec.add(a, b)
+    assert(c.x == 13 and c.y == 24)
+    assert(vec.dot(a, b) == 110)
+    assert(vec.SCALE == 10)
+
+    u64 t0 = time.now_ns()
+    u64 c0 = time.cycles()
+    mem.Arena arena = mem.arena_create(16 * 1024 * 1024)
+    []i64 nums = mem.alloc_i64(&arena, 100_000)
+    for i in 0..<100_000 { nums[i] = i }
+    i64 total = 0
+    for i in 0..<100_000 { total += nums[i] }
+    assert(total == 4999950000)
+    assert(mem.arena_used(&arena) >= 800_000)
+    assert(time.now_ns() >= t0)
+    assert(time.cycles() >= c0)
+
+    mem.arena_reset(&arena)
+    assert(mem.arena_used(&arena) == 0)
+
+    ascii path = "/tmp/lang_test_io.txt"
+    ascii payload = "lang fs roundtrip\n"
+    assert(fs.write_file(path, payload))
+    ascii got = fs.read_file(&arena, path)
+    assert(got == payload)
+
+    mem.arena_destroy(&arena)
+    println("modules_ok")
+}

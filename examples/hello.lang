@@ -1,0 +1,10 @@
+main() {
+    ascii en = "Hello, world!"
+    utf32 de = "Grüße"
+    utf32 fr = "Bonjour, café"
+    utf32 ja = "こんにちは"
+    println(en)
+    println(de, "(codepoints:", de.len, ")")
+    println(fr, "(codepoints:", fr.len, ")")
+    println(ja, "(codepoints:", ja.len, ")")
+}

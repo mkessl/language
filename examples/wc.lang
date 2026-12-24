@@ -1,0 +1,60 @@
+import mem
+import fs
+import os
+
+enum IoErr {
+    ReadFailed
+}
+
+struct Counts {
+    i64 lines
+    i64 words
+    i64 bytes
+}
+
+private bool is_space(u8 ch) {
+    return ch == u8(32) or ch == u8(9) or ch == u8(10) or ch == u8(13)
+}
+
+Counts!IoErr count_file(*mem.Arena arena, ascii path) {
+    ascii data = fs.read_file(arena, path)
+    if data.len == 0 {
+        return IoErr.ReadFailed
+    }
+    Counts c = { lines = 0, words = 0, bytes = i64(data.len) }
+    bool in_word = false
+    for i in 0..<i64(data.len) {
+        u8 ch = u8(data[i])
+        if ch == u8(10) {
+            c.lines += 1
+        }
+        if is_space(ch) {
+            in_word = false
+        } elif !in_word {
+            in_word = true
+            c.words += 1
+        }
+    }
+    return c
+}
+
+main() {
+    mem.Arena arena = mem.arena_create(16 * 1024 * 1024)
+    ascii path = "README.md"
+    if os.argc() >= 2 {
+        path = os.arg(&arena, 1)
+    }
+
+    switch count_file(&arena, path) {
+        ok(c) {
+            println(c.lines, c.words, c.bytes, path)
+        }
+        err(_) {
+            println("wc: cannot read", path)
+            mem.arena_destroy(&arena)
+            os.exit(1)
+        }
+    }
+
+    mem.arena_destroy(&arena)
+}
