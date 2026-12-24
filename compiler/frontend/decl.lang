@@ -1,0 +1,1212 @@
+// Frontend declarations, type parser, and generic instantiation.
+
+import frontend/ctx
+import frontend/lexer
+import frontend/types
+import ir/ir
+
+// Lowerer scratch offsets inside c.g_pool[70000..81999] (disjoint from opt 0..65535 & ASM 90000+)
+const i64 LP_LOC_BASE  = 70000
+const i64 LP_LOOP_BASE = 78000
+const i64 LP_ARG_BASE  = 79000
+
+const i64 LS_EXPR_TY   = 80000
+const i64 LS_IS_LVAL   = 80001
+const i64 LS_LVAL_LOC  = 80002
+const i64 LS_LVAL_PTR  = 80003
+const i64 LS_SRET_VAL  = 80004
+const i64 LS_GT_PEND   = 80005
+const i64 LS_LOC_CNT   = 80006
+const i64 LS_SCOPE     = 80007
+const i64 LS_LOOP_SP   = 80008
+const i64 LS_RET_TY    = 80009
+const i64 LS_ARG_SP    = 80010
+const i64 LS_CUR_MOD   = 80011
+
+ld_skip_nl(*ctx.Ctx c) {
+    while c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_NL { c.pos += 1 }
+}
+
+i64 ld_peek(*ctx.Ctx c) {
+    if c.pos >= c.tk_cnt { return ctx.TK_EOF }
+    return c.tk_kind[c.pos]
+}
+
+ld_expect(*ctx.Ctx c, i64 kind) {
+    if c.pos >= c.tk_cnt or c.tk_kind[c.pos] != kind {
+        ctx.fail("unexpected token in syntax")
+    }
+    c.pos += 1
+}
+
+// Generic closing '>' with automatic '>>' splitting (handles Box<Box<i64>>)
+ld_expect_gt(*ctx.Ctx c) {
+    if c.g_pool[LS_GT_PEND] > 0 {
+        c.g_pool[LS_GT_PEND] = c.g_pool[LS_GT_PEND] - 1
+        return
+    }
+    if c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_GT {
+        c.pos += 1
+        return
+    }
+    if c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_SHR {
+        c.pos += 1
+        c.g_pool[LS_GT_PEND] = c.g_pool[LS_GT_PEND] + 1
+        return
+    }
+    ctx.fail("expected '>' closing generic arguments")
+}
+
+bool ld_at_gt(*ctx.Ctx c) {
+    if c.g_pool[LS_GT_PEND] > 0 { return true }
+    i64 k = ld_peek(c)
+    return k == ctx.TK_GT or k == ctx.TK_SHR
+}
+
+ld_skip_braces(*ctx.Ctx c) {
+    i64 depth = 0
+    while c.pos < c.tk_cnt {
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_LBRACE { depth += 1 }
+        elif k == ctx.TK_RBRACE {
+            depth -= 1
+            if depth <= 0 {
+                c.pos += 1
+                return
+            }
+        }
+        c.pos += 1
+    }
+}
+
+ld_skip_parens(*ctx.Ctx c) {
+    i64 depth = 0
+    while c.pos < c.tk_cnt {
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_LPAREN { depth += 1 }
+        elif k == ctx.TK_RPAREN {
+            depth -= 1
+            if depth <= 0 {
+                c.pos += 1
+                return
+            }
+        }
+        c.pos += 1
+    }
+}
+
+ld_skip_angles(*ctx.Ctx c) {
+    i64 depth = 0
+    while c.pos < c.tk_cnt {
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_LT {
+            depth += 1
+            c.pos += 1
+        } elif k == ctx.TK_GT {
+            depth -= 1
+            c.pos += 1
+            if depth <= 0 { return }
+        } elif k == ctx.TK_SHR {
+            depth -= 2
+            c.pos += 1
+            if depth <= 0 { return }
+        } else {
+            c.pos += 1
+        }
+    }
+}
+
+// Evaluate simple constant integer expression (for array lengths [N]T and const decls)
+i64 ld_eval_const_int(*ctx.Ctx c) {
+    i64 lhs = ld_eval_const_term(c)
+    while c.pos < c.tk_cnt {
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_PLUS {
+            c.pos += 1
+            lhs = lhs + ld_eval_const_term(c)
+        } elif k == ctx.TK_MINUS {
+            c.pos += 1
+            lhs = lhs - ld_eval_const_term(c)
+        } elif k == ctx.TK_PIPE {
+            c.pos += 1
+            lhs = lhs | ld_eval_const_term(c)
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+private i64 ld_eval_const_term(*ctx.Ctx c) {
+    i64 lhs = ld_eval_const_atom(c)
+    while c.pos < c.tk_cnt {
+        i64 k = c.tk_kind[c.pos]
+        if k == ctx.TK_STAR {
+            c.pos += 1
+            lhs = lhs * ld_eval_const_atom(c)
+        } elif k == ctx.TK_SLASH {
+            c.pos += 1
+            lhs = lhs / ld_eval_const_atom(c)
+        } elif k == ctx.TK_SHL {
+            c.pos += 1
+            lhs = lhs << ld_eval_const_atom(c)
+        } elif k == ctx.TK_SHR {
+            c.pos += 1
+            lhs = lhs >> ld_eval_const_atom(c)
+        } elif k == ctx.TK_AMP {
+            c.pos += 1
+            lhs = lhs & ld_eval_const_atom(c)
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+private i64 ld_eval_const_atom(*ctx.Ctx c) {
+    i64 k = ld_peek(c)
+    if k == ctx.TK_MINUS {
+        c.pos += 1
+        return 0 - ld_eval_const_atom(c)
+    }
+    if k == ctx.TK_INT {
+        i64 v = c.tk_val[c.pos]
+        c.pos += 1
+        return v
+    }
+    if k == ctx.TK_TRUE {
+        c.pos += 1
+        return 1
+    }
+    if k == ctx.TK_FALSE {
+        c.pos += 1
+        return 0
+    }
+    if k == ctx.TK_LPAREN {
+        c.pos += 1
+        i64 v = ld_eval_const_int(c)
+        ld_expect(c, ctx.TK_RPAREN)
+        return v
+    }
+    if k == ctx.TK_IDENT {
+        i64 t = c.pos
+        i64 mod_id = c.cur_mod
+        if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+            i64 m = lexer.find_module(c, c.tk_off[t], c.tk_len[t])
+            if m >= 0 {
+                c.pos += 2
+                t = c.pos
+                mod_id = m
+            }
+        }
+        c.pos += 1
+        i64 ci = types.ty_find_const(c, c.tk_off[t], c.tk_len[t], mod_id)
+        if ci >= 0 { return c.ty_buf[types.TB_CN_BASE + ci * 8 + 5] }
+        ctx.fail("unknown constant in const expression")
+    }
+    ctx.fail("invalid constant expression")
+    return 0
+}
+
+// Parse generic type parameter list <T, U, ...> into TB_TP_BASE. Returns (start in g_pool[80020], count).
+i64 ld_parse_type_params(*ctx.Ctx c) {
+    if ld_peek(c) != ctx.TK_LT {
+        c.g_pool[80020] = 0
+        return 0
+    }
+    c.pos += 1
+    i64 start = c.ty_buf[types.TB_TP_CNT]
+    i64 cnt = 0
+    while c.pos < c.tk_cnt and !ld_at_gt(c) {
+        if c.tk_kind[c.pos] != ctx.TK_IDENT { ctx.fail("expected type parameter name") }
+        i64 b = types.TB_TP_BASE + (start + cnt) * 4
+        c.ty_buf[b]     = c.tk_off[c.pos]
+        c.ty_buf[b + 1] = c.tk_len[c.pos]
+        c.pos += 1
+        cnt += 1
+        if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+    }
+    ld_expect_gt(c)
+    c.ty_buf[types.TB_TP_CNT] = start + cnt
+    c.g_pool[80020] = start
+    return cnt
+}
+
+// Parse concrete type argument list <T1, T2, ...> into TB_TP_BASE. Stores start in c.g_pool[80021], returns count.
+i64 ld_parse_type_args(*ctx.Ctx c) {
+    ld_expect(c, ctx.TK_LT)
+    // Collect parsed type args in g_pool[81000..] before appending to TB_TP_BASE.
+    i64 tmp_sp = c.g_pool[80022]
+    i64 cnt = 0
+    while c.pos < c.tk_cnt and !ld_at_gt(c) {
+        i64 aty = ld_parse_type(c)
+        c.g_pool[81000 + tmp_sp + cnt] = aty
+        cnt += 1
+        if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+    }
+    ld_expect_gt(c)
+    i64 start = c.ty_buf[types.TB_TP_CNT]
+    c.ty_buf[types.TB_TP_CNT] = start + cnt
+    for k in 0..<cnt {
+        c.ty_buf[types.TB_TP_BASE + (start + k) * 4] = c.g_pool[81000 + tmp_sp + k]
+    }
+    c.g_pool[80021] = start
+    return cnt
+}
+
+// Instantiate a generic struct orig_st_id with concrete type args [ta_start .. ta_start + ta_cnt). Returns TypeId.
+i64 ld_inst_struct(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
+    i64 ex = types.ty_find_struct_inst(c, orig_id, ta_start, ta_cnt)
+    if ex >= 0 { return c.ty_buf[types.TB_ST_BASE + ex * 16 + 15] }
+
+    i64 ob = types.TB_ST_BASE + orig_id * 16
+    if c.ty_buf[ob + 9] != ta_cnt { ctx.fail("generic struct type argument count mismatch") }
+
+    i64 nid = c.ty_buf[types.TB_ST_CNT]
+    c.ty_buf[types.TB_ST_CNT] = nid + 1
+    i64 ty_id = types.ty_alloc(c, types.TYK_STRUCT, 0, 1, nid)
+    i64 nb = types.TB_ST_BASE + nid * 16
+    c.ty_buf[nb]      = c.ty_buf[ob]
+    c.ty_buf[nb + 1]  = c.ty_buf[ob + 1]
+    c.ty_buf[nb + 2]  = c.ty_buf[ob + 2]
+    c.ty_buf[nb + 3]  = c.ty_buf[ob + 3]
+    c.ty_buf[nb + 11] = 1
+    c.ty_buf[nb + 12] = orig_id
+    c.ty_buf[nb + 13] = ta_start
+    c.ty_buf[nb + 14] = ta_cnt
+    c.ty_buf[nb + 15] = ty_id
+
+    // Save parser state & push type-param bindings
+    i64 saved_pos = c.pos
+    i64 saved_mod = c.cur_mod
+    i64 saved_gt  = c.g_pool[LS_GT_PEND]
+    i64 saved_env = c.ty_buf[types.TB_ENV_CNT]
+    i64 saved_tsp = c.g_pool[80022]
+    c.g_pool[80022] = saved_tsp + 16
+    c.g_pool[LS_GT_PEND] = 0
+    c.cur_mod = c.ty_buf[ob + 2]
+
+    i64 tps = c.ty_buf[ob + 8]
+    for k in 0..<ta_cnt {
+        i64 pb = types.TB_TP_BASE + (tps + k) * 4
+        i64 arg_ty = c.ty_buf[types.TB_TP_BASE + (ta_start + k) * 4]
+        types.ty_env_push(c, c.ty_buf[pb], c.ty_buf[pb + 1], arg_ty)
+    }
+
+    c.pos = c.ty_buf[ob + 10]
+    ld_parse_struct_body(c, nid)
+
+    c.ty_buf[types.TB_ENV_CNT] = saved_env
+    c.g_pool[80022] = saved_tsp
+    c.g_pool[LS_GT_PEND] = saved_gt
+    c.cur_mod = saved_mod
+    c.pos = saved_pos
+    return ty_id
+}
+
+// Instantiate a generic union orig_un_id with concrete type args. Returns TypeId.
+i64 ld_inst_union(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
+    i64 ex = types.ty_find_union_inst(c, orig_id, ta_start, ta_cnt)
+    if ex >= 0 { return c.ty_buf[types.TB_UN_BASE + ex * 16 + 15] }
+
+    i64 ob = types.TB_UN_BASE + orig_id * 16
+    if c.ty_buf[ob + 9] != ta_cnt { ctx.fail("generic union type argument count mismatch") }
+
+    i64 nid = c.ty_buf[types.TB_UN_CNT]
+    c.ty_buf[types.TB_UN_CNT] = nid + 1
+    i64 ty_id = types.ty_alloc(c, types.TYK_UNION, 8, 8, nid)
+    i64 nb = types.TB_UN_BASE + nid * 16
+    c.ty_buf[nb]      = c.ty_buf[ob]
+    c.ty_buf[nb + 1]  = c.ty_buf[ob + 1]
+    c.ty_buf[nb + 2]  = c.ty_buf[ob + 2]
+    c.ty_buf[nb + 3]  = c.ty_buf[ob + 3]
+    c.ty_buf[nb + 11] = 1
+    c.ty_buf[nb + 12] = orig_id
+    c.ty_buf[nb + 13] = ta_start
+    c.ty_buf[nb + 14] = ta_cnt
+    c.ty_buf[nb + 15] = ty_id
+
+    i64 saved_pos = c.pos
+    i64 saved_mod = c.cur_mod
+    i64 saved_gt  = c.g_pool[LS_GT_PEND]
+    i64 saved_env = c.ty_buf[types.TB_ENV_CNT]
+    i64 saved_tsp = c.g_pool[80022]
+    c.g_pool[80022] = saved_tsp + 16
+    c.g_pool[LS_GT_PEND] = 0
+    c.cur_mod = c.ty_buf[ob + 2]
+
+    i64 tps = c.ty_buf[ob + 8]
+    for k in 0..<ta_cnt {
+        i64 pb = types.TB_TP_BASE + (tps + k) * 4
+        i64 arg_ty = c.ty_buf[types.TB_TP_BASE + (ta_start + k) * 4]
+        types.ty_env_push(c, c.ty_buf[pb], c.ty_buf[pb + 1], arg_ty)
+    }
+
+    c.pos = c.ty_buf[ob + 10]
+    ld_parse_union_body(c, nid)
+
+    c.ty_buf[types.TB_ENV_CNT] = saved_env
+    c.g_pool[80022] = saved_tsp
+    c.g_pool[LS_GT_PEND] = saved_gt
+    c.cur_mod = saved_mod
+    c.pos = saved_pos
+    return ty_id
+}
+
+// Parse any type expression (prefix *, [], [N], ?, !E, base type + optional !E suffix)
+i64 ld_parse_type(*ctx.Ctx c) {
+    i64 base = ld_parse_type_primary(c)
+    if ld_peek(c) == ctx.TK_BANG {
+        c.pos += 1
+        i64 err_ty = ld_parse_type_primary(c)
+        return types.ty_result(c, base, err_ty)
+    }
+    return base
+}
+
+private i64 ld_parse_type_primary(*ctx.Ctx c) {
+    i64 k = ld_peek(c)
+    if k == ctx.TK_STAR {
+        c.pos += 1
+        return types.ty_ptr(c, ld_parse_type_primary(c))
+    }
+    if k == ctx.TK_QUESTION {
+        c.pos += 1
+        return types.ty_opt(c, ld_parse_type_primary(c))
+    }
+    if k == ctx.TK_BANG {
+        c.pos += 1
+        i64 err_ty = ld_parse_type_primary(c)
+        return types.ty_result(c, types.T_VOID, err_ty)
+    }
+    if k == ctx.TK_LBRACKET {
+        c.pos += 1
+        if ld_peek(c) == ctx.TK_RBRACKET {
+            c.pos += 1
+            return types.ty_slice(c, ld_parse_type_primary(c))
+        }
+        i64 cnt = ld_eval_const_int(c)
+        ld_expect(c, ctx.TK_RBRACKET)
+        return types.ty_array(c, ld_parse_type_primary(c), cnt)
+    }
+    if k != ctx.TK_IDENT {
+        ctx.fail("expected type name")
+    }
+
+    i64 tk = c.pos
+    // Built-in mem.Arena
+    if ctx.tok_is_str(c, tk, "mem") and c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT and ctx.tok_is_str(c, c.pos + 2, "Arena") {
+        c.pos += 3
+        return types.T_ARENA
+    }
+
+    // Active generic type parameter?
+    i64 bound = types.ty_env_lookup(c, c.tk_off[tk], c.tk_len[tk])
+    if bound >= 0 {
+        c.pos += 1
+        return bound
+    }
+
+    // Built-in primitive?
+    i64 prim = types.ty_prim_by_name(c, c.tk_off[tk], c.tk_len[tk])
+    if prim >= 0 {
+        c.pos += 1
+        return prim
+    }
+
+    // Optional module prefix: mod.Type
+    i64 target_mod = c.cur_mod
+    if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+        i64 m = lexer.find_module(c, c.tk_off[tk], c.tk_len[tk])
+        if m >= 0 {
+            c.pos += 2
+            tk = c.pos
+            target_mod = m
+        }
+    }
+    i64 noff = c.tk_off[tk]
+    i64 nlen = c.tk_len[tk]
+    c.pos += 1
+
+    // Struct (plain or generic<...>)
+    i64 st = types.ty_find_struct(c, noff, nlen, target_mod)
+    if st >= 0 {
+        i64 sb = types.TB_ST_BASE + st * 16
+        if c.ty_buf[sb + 9] > 0 {
+            i64 saved_tsp = c.g_pool[80022]
+            c.g_pool[80022] = saved_tsp + 16
+            i64 tac = ld_parse_type_args(c)
+            i64 tas = c.g_pool[80021]
+            c.g_pool[80022] = saved_tsp
+            return ld_inst_struct(c, st, tas, tac)
+        }
+        return c.ty_buf[sb + 15]
+    }
+    // Union (plain or generic<...>)
+    i64 un = types.ty_find_union(c, noff, nlen, target_mod)
+    if un >= 0 {
+        i64 ub = types.TB_UN_BASE + un * 16
+        if c.ty_buf[ub + 9] > 0 {
+            i64 saved_tsp = c.g_pool[80022]
+            c.g_pool[80022] = saved_tsp + 16
+            i64 tac = ld_parse_type_args(c)
+            i64 tas = c.g_pool[80021]
+            c.g_pool[80022] = saved_tsp
+            return ld_inst_union(c, un, tas, tac)
+        }
+        return c.ty_buf[ub + 15]
+    }
+    // Enum
+    i64 en = types.ty_find_enum(c, noff, nlen, target_mod)
+    if en >= 0 { return c.ty_buf[types.TB_EN_BASE + en * 8 + 6] }
+    // Distinct
+    i64 dt = types.ty_find_distinct(c, noff, nlen, target_mod)
+    if dt >= 0 { return c.ty_buf[types.TB_DT_BASE + dt * 8 + 5] }
+
+    ctx.fail("unknown type name")
+    return types.T_I64
+}
+
+// Check if token at c.pos starts a type (for variable decls and function return types)
+bool ld_starts_type(*ctx.Ctx c) {
+    i64 k = ld_peek(c)
+    if k == ctx.TK_LBRACKET or k == ctx.TK_QUESTION or k == ctx.TK_BANG { return true }
+    if k == ctx.TK_STAR {
+        // Distinguish '*T name = ...' vs dereference '*p = ...'
+        if c.pos + 1 >= c.tk_cnt { return false }
+        i64 saved = c.pos
+        c.pos += 1
+        bool res = ld_starts_type(c)
+        c.pos = saved
+        return res
+    }
+    if k != ctx.TK_IDENT { return false }
+    i64 tk = c.pos
+    if types.ty_env_lookup(c, c.tk_off[tk], c.tk_len[tk]) >= 0 { return true }
+    if types.ty_prim_by_name(c, c.tk_off[tk], c.tk_len[tk]) >= 0 { return true }
+    if ctx.tok_is_str(c, tk, "mem") and c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT and ctx.tok_is_str(c, c.pos + 2, "Arena") {
+        return true
+    }
+    if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+        i64 m = lexer.find_module(c, c.tk_off[tk], c.tk_len[tk])
+        if m >= 0 {
+            i64 t2 = c.pos + 2
+            if types.ty_find_struct(c, c.tk_off[t2], c.tk_len[t2], m) >= 0 { return true }
+            if types.ty_find_union(c, c.tk_off[t2], c.tk_len[t2], m) >= 0  { return true }
+            if types.ty_find_enum(c, c.tk_off[t2], c.tk_len[t2], m) >= 0   { return true }
+            if types.ty_find_distinct(c, c.tk_off[t2], c.tk_len[t2], m) >= 0 { return true }
+        }
+    }
+    if types.ty_find_struct(c, c.tk_off[tk], c.tk_len[tk], c.cur_mod) >= 0 { return true }
+    if types.ty_find_union(c, c.tk_off[tk], c.tk_len[tk], c.cur_mod) >= 0  { return true }
+    if types.ty_find_enum(c, c.tk_off[tk], c.tk_len[tk], c.cur_mod) >= 0   { return true }
+    if types.ty_find_distinct(c, c.tk_off[tk], c.tk_len[tk], c.cur_mod) >= 0 { return true }
+    return false
+}
+
+// Distinguish 'Type varname = ...' from 'Type(...)' / 'Type { ... }' / 'Type.Variant' / '*p = ...'
+bool ld_is_var_decl(*ctx.Ctx c) {
+    if !ld_starts_type(c) { return false }
+    i64 saved = c.pos
+    i64 saved_gt = c.g_pool[LS_GT_PEND]
+    // Safely skip over a type syntax without mutating anything
+    bool ok = ld_skip_type_syntax(c)
+    bool is_decl = ok and ld_peek(c) == ctx.TK_IDENT
+    if is_decl {
+        // Require '=' after identifier for local variable declarations.
+        if c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_ASSIGN {
+            is_decl = true
+        } else {
+            is_decl = false
+        }
+    }
+    c.pos = saved
+    c.g_pool[LS_GT_PEND] = saved_gt
+    return is_decl
+}
+
+private bool ld_skip_type_syntax(*ctx.Ctx c) {
+    if !ld_skip_type_prim(c) { return false }
+    if ld_peek(c) == ctx.TK_BANG {
+        c.pos += 1
+        return ld_skip_type_prim(c)
+    }
+    return true
+}
+
+private bool ld_skip_type_prim(*ctx.Ctx c) {
+    i64 k = ld_peek(c)
+    if k == ctx.TK_STAR or k == ctx.TK_QUESTION or k == ctx.TK_BANG {
+        c.pos += 1
+        return ld_skip_type_prim(c)
+    }
+    if k == ctx.TK_LBRACKET {
+        c.pos += 1
+        while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_RBRACKET { c.pos += 1 }
+        if ld_peek(c) != ctx.TK_RBRACKET { return false }
+        c.pos += 1
+        return ld_skip_type_prim(c)
+    }
+    if k != ctx.TK_IDENT { return false }
+    c.pos += 1
+    if ld_peek(c) == ctx.TK_DOT and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_IDENT {
+        // Only treat 'a.b' as module.Type if 'a' is a module name or 'mem'
+        if ctx.tok_is_str(c, c.pos - 1, "mem") or lexer.find_module(c, c.tk_off[c.pos - 1], c.tk_len[c.pos - 1]) >= 0 {
+            c.pos += 2
+        }
+    }
+    if ld_peek(c) == ctx.TK_LT {
+        ld_skip_angles(c)
+    }
+    return true
+}
+
+ld_parse_struct_body(*ctx.Ctx c, i64 st_id) {
+    ld_expect(c, ctx.TK_LBRACE)
+    i64 fstart = c.ty_buf[types.TB_FL_CNT]
+    i64 fcnt = 0
+    // Collect into temp first in case a field type triggers nested generic struct instantiation
+    i64 tmp_base = 82000 + c.g_pool[80023]
+    c.g_pool[80023] = c.g_pool[80023] + 256
+    while c.pos < c.tk_cnt {
+        ld_skip_nl(c)
+        if ld_peek(c) == ctx.TK_RBRACE { break }
+        i64 fty = ld_parse_type(c)
+        if ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected struct field name") }
+        i64 nt = c.pos
+        c.pos += 1
+        c.g_pool[tmp_base + fcnt * 4]     = c.tk_off[nt]
+        c.g_pool[tmp_base + fcnt * 4 + 1] = c.tk_len[nt]
+        c.g_pool[tmp_base + fcnt * 4 + 2] = fty
+        fcnt += 1
+        if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+    }
+    ld_expect(c, ctx.TK_RBRACE)
+    fstart = c.ty_buf[types.TB_FL_CNT]
+    c.ty_buf[types.TB_FL_CNT] = fstart + fcnt
+    for i in 0..<fcnt {
+        i64 fb = types.TB_FL_BASE + (fstart + i) * 4
+        c.ty_buf[fb]     = c.g_pool[tmp_base + i * 4]
+        c.ty_buf[fb + 1] = c.g_pool[tmp_base + i * 4 + 1]
+        c.ty_buf[fb + 2] = c.g_pool[tmp_base + i * 4 + 2]
+        c.ty_buf[fb + 3] = 0
+    }
+    c.g_pool[80023] = c.g_pool[80023] - 256
+    i64 sb = types.TB_ST_BASE + st_id * 16
+    c.ty_buf[sb + 4] = fstart
+    c.ty_buf[sb + 5] = fcnt
+    types.ty_finish_struct_layout(c, st_id)
+}
+
+ld_parse_union_body(*ctx.Ctx c, i64 un_id) {
+    ld_expect(c, ctx.TK_LBRACE)
+    i64 tmp_base = 82000 + c.g_pool[80023]
+    c.g_pool[80023] = c.g_pool[80023] + 256
+    i64 vcnt = 0
+    while c.pos < c.tk_cnt {
+        ld_skip_nl(c)
+        if ld_peek(c) == ctx.TK_RBRACE { break }
+        if ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected union variant name") }
+        i64 nt = c.pos
+        c.pos += 1
+        i64 pty = types.T_VOID
+        if ld_peek(c) != ctx.TK_NL and ld_peek(c) != ctx.TK_RBRACE and ld_peek(c) != ctx.TK_COMMA {
+            pty = ld_parse_type(c)
+        }
+        c.g_pool[tmp_base + vcnt * 4]     = c.tk_off[nt]
+        c.g_pool[tmp_base + vcnt * 4 + 1] = c.tk_len[nt]
+        c.g_pool[tmp_base + vcnt * 4 + 2] = pty
+        c.g_pool[tmp_base + vcnt * 4 + 3] = vcnt
+        vcnt += 1
+        if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+    }
+    ld_expect(c, ctx.TK_RBRACE)
+    i64 vstart = c.ty_buf[types.TB_UV_CNT]
+    c.ty_buf[types.TB_UV_CNT] = vstart + vcnt
+    for i in 0..<vcnt {
+        i64 vb = types.TB_UV_BASE + (vstart + i) * 4
+        c.ty_buf[vb]     = c.g_pool[tmp_base + i * 4]
+        c.ty_buf[vb + 1] = c.g_pool[tmp_base + i * 4 + 1]
+        c.ty_buf[vb + 2] = c.g_pool[tmp_base + i * 4 + 2]
+        c.ty_buf[vb + 3] = i
+    }
+    c.g_pool[80023] = c.g_pool[80023] - 256
+    i64 ub = types.TB_UN_BASE + un_id * 16
+    c.ty_buf[ub + 4] = vstart
+    c.ty_buf[ub + 5] = vcnt
+    types.ty_finish_union_layout(c, un_id)
+}
+
+private ld_parse_fn_params(*ctx.Ctx c, i64 fid) {
+    ld_expect(c, ctx.TK_LPAREN)
+    i64 tmp_base = 82000 + c.g_pool[80023]
+    c.g_pool[80023] = c.g_pool[80023] + 128
+    i64 pcnt = 0
+    while c.pos < c.tk_cnt and ld_peek(c) != ctx.TK_RPAREN {
+        i64 pty = ld_parse_type(c)
+        if ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected parameter name") }
+        i64 nt = c.pos
+        c.pos += 1
+        c.g_pool[tmp_base + pcnt * 4]     = c.tk_off[nt]
+        c.g_pool[tmp_base + pcnt * 4 + 1] = c.tk_len[nt]
+        c.g_pool[tmp_base + pcnt * 4 + 2] = pty
+        pcnt += 1
+        if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+    }
+    ld_expect(c, ctx.TK_RPAREN)
+    i64 pstart = c.ir_buf[ir.IB_PM_CNT]
+    c.ir_buf[ir.IB_PM_CNT] = pstart + pcnt
+    for i in 0..<pcnt {
+        i64 pb = ir.IB_PM_BASE + (pstart + i) * 4
+        c.ir_buf[pb]     = c.g_pool[tmp_base + i * 4]
+        c.ir_buf[pb + 1] = c.g_pool[tmp_base + i * 4 + 1]
+        c.ir_buf[pb + 2] = c.g_pool[tmp_base + i * 4 + 2]
+        c.ir_buf[pb + 3] = 0
+    }
+    c.g_pool[80023] = c.g_pool[80023] - 128
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    c.ir_buf[fb + 5] = pstart
+    c.ir_buf[fb + 6] = pcnt
+}
+
+// Instantiate a generic function orig_fid with concrete type args [ta_start .. ta_start + ta_cnt). Returns new fid.
+i64 ld_inst_fn(*ctx.Ctx c, i64 orig_fid, i64 ta_start, i64 ta_cnt) {
+    i64 ex = ir.ir_find_fn_inst(c, orig_fid, ta_start, ta_cnt)
+    if ex >= 0 { return ex }
+
+    i64 ob = ir.IB_FN_BASE + orig_fid * 16
+    if c.ir_buf[ob + 14] != ta_cnt { ctx.fail("generic function type argument count mismatch") }
+
+    i64 nfid = c.ir_buf[ir.IB_FN_CNT]
+    c.ir_buf[ir.IB_FN_CNT] = nfid + 1
+    i64 nb = ir.IB_FN_BASE + nfid * 16
+    c.ir_buf[nb]      = c.ir_buf[ob]
+    c.ir_buf[nb + 1]  = c.ir_buf[ob + 1]
+    c.ir_buf[nb + 2]  = c.ir_buf[ob + 2]
+    c.ir_buf[nb + 3]  = c.ir_buf[ob + 3]
+    c.ir_buf[nb + 11] = 8 // is_inst (not yet lowered)
+    c.ir_buf[nb + 13] = ta_start
+    c.ir_buf[nb + 14] = ta_cnt
+    c.ir_buf[nb + 15] = orig_fid
+
+    i64 saved_pos = c.pos
+    i64 saved_mod = c.cur_mod
+    i64 saved_gt  = c.g_pool[LS_GT_PEND]
+    i64 saved_env = c.ty_buf[types.TB_ENV_CNT]
+    i64 saved_tsp = c.g_pool[80022]
+    c.g_pool[80022] = saved_tsp + 16
+    c.g_pool[LS_GT_PEND] = 0
+    c.cur_mod = c.ir_buf[ob + 2]
+
+    i64 tps = c.ir_buf[ob + 13]
+    for k in 0..<ta_cnt {
+        i64 pb = types.TB_TP_BASE + (tps + k) * 4
+        i64 arg_ty = c.ty_buf[types.TB_TP_BASE + (ta_start + k) * 4]
+        types.ty_env_push(c, c.ty_buf[pb], c.ty_buf[pb + 1], arg_ty)
+    }
+
+    // Re-parse return type & parameter list at orig_fid's signature tok_pos
+    c.pos = c.ir_buf[ob + 12]
+    i64 ret_ty = types.T_VOID
+    // Check if void fn (ident '<' ... '(') or typed fn (RetType ident '<' ... '(')
+    i64 name_tk = ld_find_fn_name_tok(c)
+    if c.pos < name_tk {
+        ret_ty = ld_parse_type(c)
+    }
+    c.ir_buf[nb + 4] = ret_ty
+    c.pos = name_tk + 1
+    if ld_peek(c) == ctx.TK_LT { ld_skip_angles(c) }
+    ld_parse_fn_params(c, nfid)
+    ld_skip_nl(c)
+    c.ir_buf[nb + 12] = c.pos // body '{' token pos
+
+    c.ty_buf[types.TB_ENV_CNT] = saved_env
+    c.g_pool[80022] = saved_tsp
+    c.g_pool[LS_GT_PEND] = saved_gt
+    c.cur_mod = saved_mod
+    c.pos = saved_pos
+    return nfid
+}
+
+// Find the token index of a function's name starting at c.pos (before optional '<...>' and '(')
+i64 ld_find_fn_name_tok(*ctx.Ctx c) {
+    i64 lp = c.pos
+    while lp < c.tk_cnt and c.tk_kind[lp] != ctx.TK_LPAREN and c.tk_kind[lp] != ctx.TK_NL and c.tk_kind[lp] != ctx.TK_EOF {
+        lp += 1
+    }
+    if lp >= c.tk_cnt or c.tk_kind[lp] != ctx.TK_LPAREN { return -1 }
+    i64 nt = lp - 1
+    if nt > c.pos and (c.tk_kind[nt] == ctx.TK_GT or c.tk_kind[nt] == ctx.TK_SHR) {
+        i64 depth = 0
+        while nt >= c.pos {
+            i64 k = c.tk_kind[nt]
+            if k == ctx.TK_GT { depth += 1 }
+            elif k == ctx.TK_SHR { depth += 2 }
+            elif k == ctx.TK_LT {
+                depth -= 1
+                if depth <= 0 {
+                    nt -= 1
+                    break
+                }
+            }
+            nt -= 1
+        }
+    }
+    return nt
+}
+
+// Unify a parameter type pattern at c.pos against concrete arg_ty, writing bindings into c.g_pool[bind_base..].
+private ld_unify_param(*ctx.Ctx c, i64 tps, i64 tpc, i64 arg_ty, i64 bind_base) {
+    i64 k = ld_peek(c)
+    if k == ctx.TK_STAR {
+        c.pos += 1
+        if types.ty_kind(c, arg_ty) == types.TYK_PTR {
+            ld_unify_param(c, tps, tpc, types.ty_elem(c, arg_ty), bind_base)
+        } else {
+            ld_skip_type_prim(c)
+        }
+        return
+    }
+    if k == ctx.TK_QUESTION {
+        c.pos += 1
+        if types.ty_kind(c, arg_ty) == types.TYK_OPT {
+            ld_unify_param(c, tps, tpc, types.ty_elem(c, arg_ty), bind_base)
+        } else {
+            ld_skip_type_prim(c)
+        }
+        return
+    }
+    if k == ctx.TK_LBRACKET {
+        c.pos += 1
+        if ld_peek(c) == ctx.TK_RBRACKET {
+            c.pos += 1
+            if types.ty_kind(c, arg_ty) == types.TYK_SLICE {
+                ld_unify_param(c, tps, tpc, types.ty_elem(c, arg_ty), bind_base)
+            } else {
+                ld_skip_type_prim(c)
+            }
+            return
+        }
+        while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_RBRACKET { c.pos += 1 }
+        if ld_peek(c) == ctx.TK_RBRACKET { c.pos += 1 }
+        if types.ty_kind(c, arg_ty) == types.TYK_ARRAY {
+            ld_unify_param(c, tps, tpc, types.ty_elem(c, arg_ty), bind_base)
+        } else {
+            ld_skip_type_prim(c)
+        }
+        return
+    }
+    if k != ctx.TK_IDENT { return }
+    i64 tk = c.pos
+    // Direct match with one of the generic type params T_i?
+    for i in 0..<tpc {
+        i64 pb = types.TB_TP_BASE + (tps + i) * 4
+        if ctx.span_eq(c, c.ty_buf[pb], c.ty_buf[pb + 1], c.tk_off[tk], c.tk_len[tk]) {
+            c.pos += 1
+            if c.g_pool[bind_base + i] < 0 {
+                c.g_pool[bind_base + i] = arg_ty
+            }
+            return
+        }
+    }
+    c.pos += 1
+    if ld_peek(c) == ctx.TK_DOT { c.pos += 2 }
+    // Generic struct/union pattern e.g. Array<T> vs instantiated Array<i32>
+    if ld_peek(c) == ctx.TK_LT {
+        c.pos += 1
+        i64 ak = types.ty_kind(c, arg_ty)
+        i64 inst_tas = -1
+        i64 inst_tac = 0
+        if ak == types.TYK_STRUCT {
+            i64 sb = types.TB_ST_BASE + types.ty_elem(c, arg_ty) * 16
+            if c.ty_buf[sb + 11] != 0 {
+                inst_tas = c.ty_buf[sb + 13]
+                inst_tac = c.ty_buf[sb + 14]
+            }
+        } elif ak == types.TYK_UNION {
+            i64 ub = types.TB_UN_BASE + types.ty_elem(c, arg_ty) * 16
+            if c.ty_buf[ub + 11] != 0 {
+                inst_tas = c.ty_buf[ub + 13]
+                inst_tac = c.ty_buf[ub + 14]
+            }
+        }
+        i64 ai = 0
+        while c.pos < c.tk_cnt and !ld_at_gt(c) {
+            if inst_tas >= 0 and ai < inst_tac {
+                i64 sub_ty = c.ty_buf[types.TB_TP_BASE + (inst_tas + ai) * 4]
+                ld_unify_param(c, tps, tpc, sub_ty, bind_base)
+            } else {
+                ld_skip_type_syntax(c)
+            }
+            ai += 1
+            if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+        }
+        ld_expect_gt(c)
+    }
+}
+
+// Infer type arguments for generic function orig_fid from evaluated call arguments at LP_ARG_BASE + arg_base.
+i64 ld_infer_fn_call(*ctx.Ctx c, i64 orig_fid, i64 arg_base, i64 arg_cnt) {
+    i64 ob = ir.IB_FN_BASE + orig_fid * 16
+    i64 tps = c.ir_buf[ob + 13]
+    i64 tpc = c.ir_buf[ob + 14]
+    i64 bind_base = 84000
+    for i in 0..<tpc { c.g_pool[bind_base + i] = -1 }
+
+    i64 saved_pos = c.pos
+    i64 saved_gt  = c.g_pool[LS_GT_PEND]
+    c.g_pool[LS_GT_PEND] = 0
+    c.pos = c.ir_buf[ob + 12]
+    i64 nt = ld_find_fn_name_tok(c)
+    c.pos = nt + 1
+    if ld_peek(c) == ctx.TK_LT { ld_skip_angles(c) }
+    ld_expect(c, ctx.TK_LPAREN)
+    i64 pi = 0
+    while c.pos < c.tk_cnt and ld_peek(c) != ctx.TK_RPAREN {
+        if pi < arg_cnt {
+            i64 aty = c.g_pool[LP_ARG_BASE + (arg_base + pi) * 2 + 1]
+            ld_unify_param(c, tps, tpc, aty, bind_base)
+        } else {
+            ld_skip_type_syntax(c)
+        }
+        // Skip param name
+        if ld_peek(c) == ctx.TK_IDENT { c.pos += 1 }
+        if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+        pi += 1
+    }
+    c.pos = saved_pos
+    c.g_pool[LS_GT_PEND] = saved_gt
+
+    i64 ta_start = c.ty_buf[types.TB_TP_CNT]
+    c.ty_buf[types.TB_TP_CNT] = ta_start + tpc
+    for i in 0..<tpc {
+        i64 bt = c.g_pool[bind_base + i]
+        if bt < 0 { ctx.fail("cannot infer generic type argument") }
+        c.ty_buf[types.TB_TP_BASE + (ta_start + i) * 4] = bt
+    }
+    return ld_inst_fn(c, orig_fid, ta_start, tpc)
+}
+
+// ===== Pass 1: Scan & Register All Top-Level Declarations Across All Modules =====
+
+ld_pass1_decls(*ctx.Ctx c) {
+    types.ty_init(c)
+    ir.ir_init(c)
+    for i in 0..<32 { c.g_pool[80000 + i] = 0 }
+
+    // Sub-pass 1A: Register all type names (struct, enum, union, distinct) + enum variants + consts
+    c.pos = 0
+    while c.pos < c.tk_cnt {
+        ld_skip_nl(c)
+        if c.pos >= c.tk_cnt or ld_peek(c) == ctx.TK_EOF { break }
+        c.cur_mod = c.tk_mod[c.pos]
+        i64 is_priv = 0
+        if ld_peek(c) == ctx.TK_PRIVATE {
+            is_priv = 1
+            c.pos += 1
+        }
+        i64 k = ld_peek(c)
+        if k == ctx.TK_IMPORT {
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_NL { c.pos += 1 }
+            continue
+        }
+        if k == ctx.TK_STRUCT {
+            c.pos += 1
+            i64 nt = c.pos
+            c.pos += 1
+            i64 tpc = ld_parse_type_params(c)
+            i64 tps = c.g_pool[80020]
+            ld_skip_nl(c)
+            i64 body_pos = c.pos
+            ld_skip_braces(c)
+            i64 id = c.ty_buf[types.TB_ST_CNT]
+            c.ty_buf[types.TB_ST_CNT] = id + 1
+            i64 ty_id = 0
+            if tpc == 0 { ty_id = types.ty_alloc(c, types.TYK_STRUCT, 0, 1, id) }
+            i64 sb = types.TB_ST_BASE + id * 16
+            c.ty_buf[sb]      = c.tk_off[nt]
+            c.ty_buf[sb + 1]  = c.tk_len[nt]
+            c.ty_buf[sb + 2]  = c.cur_mod
+            c.ty_buf[sb + 3]  = is_priv
+            c.ty_buf[sb + 8]  = tps
+            c.ty_buf[sb + 9]  = tpc
+            c.ty_buf[sb + 10] = body_pos
+            c.ty_buf[sb + 11] = 0
+            c.ty_buf[sb + 15] = ty_id
+            continue
+        }
+        if k == ctx.TK_UNION {
+            c.pos += 1
+            i64 nt = c.pos
+            c.pos += 1
+            i64 tpc = ld_parse_type_params(c)
+            i64 tps = c.g_pool[80020]
+            ld_skip_nl(c)
+            i64 body_pos = c.pos
+            ld_skip_braces(c)
+            i64 id = c.ty_buf[types.TB_UN_CNT]
+            c.ty_buf[types.TB_UN_CNT] = id + 1
+            i64 ty_id = 0
+            if tpc == 0 { ty_id = types.ty_alloc(c, types.TYK_UNION, 8, 8, id) }
+            i64 ub = types.TB_UN_BASE + id * 16
+            c.ty_buf[ub]      = c.tk_off[nt]
+            c.ty_buf[ub + 1]  = c.tk_len[nt]
+            c.ty_buf[ub + 2]  = c.cur_mod
+            c.ty_buf[ub + 3]  = is_priv
+            c.ty_buf[ub + 8]  = tps
+            c.ty_buf[ub + 9]  = tpc
+            c.ty_buf[ub + 10] = body_pos
+            c.ty_buf[ub + 11] = 0
+            c.ty_buf[ub + 15] = ty_id
+            continue
+        }
+        if k == ctx.TK_ENUM {
+            c.pos += 1
+            i64 nt = c.pos
+            c.pos += 1
+            ld_skip_nl(c)
+            ld_expect(c, ctx.TK_LBRACE)
+            i64 id = c.ty_buf[types.TB_EN_CNT]
+            c.ty_buf[types.TB_EN_CNT] = id + 1
+            i64 ty_id = types.ty_alloc(c, types.TYK_ENUM, 8, 8, id)
+            i64 vs = c.ty_buf[types.TB_EV_CNT]
+            i64 vc = 0
+            i64 next_val = 0
+            while c.pos < c.tk_cnt {
+                ld_skip_nl(c)
+                if ld_peek(c) == ctx.TK_RBRACE { break }
+                i64 vt = c.pos
+                c.pos += 1
+                if ld_peek(c) == ctx.TK_ASSIGN {
+                    c.pos += 1
+                    next_val = ld_eval_const_int(c)
+                }
+                i64 vb = types.TB_EV_BASE + (vs + vc) * 4
+                c.ty_buf[vb]     = c.tk_off[vt]
+                c.ty_buf[vb + 1] = c.tk_len[vt]
+                c.ty_buf[vb + 2] = next_val
+                next_val += 1
+                vc += 1
+                if ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+            }
+            ld_expect(c, ctx.TK_RBRACE)
+            c.ty_buf[types.TB_EV_CNT] = vs + vc
+            i64 eb = types.TB_EN_BASE + id * 8
+            c.ty_buf[eb]     = c.tk_off[nt]
+            c.ty_buf[eb + 1] = c.tk_len[nt]
+            c.ty_buf[eb + 2] = c.cur_mod
+            c.ty_buf[eb + 3] = is_priv
+            c.ty_buf[eb + 4] = vs
+            c.ty_buf[eb + 5] = vc
+            c.ty_buf[eb + 6] = ty_id
+            continue
+        }
+        if k == ctx.TK_TYPE {
+            c.pos += 1
+            i64 nt = c.pos
+            c.pos += 1
+            ld_expect(c, ctx.TK_ASSIGN)
+            i64 tpos = c.pos
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_NL { c.pos += 1 }
+            i64 id = c.ty_buf[types.TB_DT_CNT]
+            c.ty_buf[types.TB_DT_CNT] = id + 1
+            i64 ty_id = types.ty_alloc(c, types.TYK_DISTINCT, 8, 8, 0)
+            i64 db = types.TB_DT_BASE + id * 8
+            c.ty_buf[db]     = c.tk_off[nt]
+            c.ty_buf[db + 1] = c.tk_len[nt]
+            c.ty_buf[db + 2] = c.cur_mod
+            c.ty_buf[db + 3] = is_priv
+            c.ty_buf[db + 4] = tpos // resolved in Sub-pass 1B
+            c.ty_buf[db + 5] = ty_id
+            continue
+        }
+        if k == ctx.TK_CONST {
+            c.pos += 1
+            i64 tpos = c.pos
+            // Skip type to find name before '='
+            i64 eqp = c.pos
+            while eqp < c.tk_cnt and c.tk_kind[eqp] != ctx.TK_ASSIGN and c.tk_kind[eqp] != ctx.TK_NL { eqp += 1 }
+            i64 nt = eqp - 1
+            c.pos = eqp + 1
+            i64 cval = ld_eval_const_int(c)
+            i64 id = c.ty_buf[types.TB_CN_CNT]
+            c.ty_buf[types.TB_CN_CNT] = id + 1
+            i64 cb = types.TB_CN_BASE + id * 8
+            c.ty_buf[cb]     = c.tk_off[nt]
+            c.ty_buf[cb + 1] = c.tk_len[nt]
+            c.ty_buf[cb + 2] = c.cur_mod
+            c.ty_buf[cb + 3] = is_priv
+            c.ty_buf[cb + 4] = types.T_I64
+            c.ty_buf[cb + 5] = cval
+            c.ty_buf[cb + 6] = tpos
+            continue
+        }
+        // Skip function / extern / gpu header + body in sub-pass 1A
+        while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_LPAREN and c.tk_kind[c.pos] != ctx.TK_NL { c.pos += 1 }
+        if ld_peek(c) == ctx.TK_LPAREN {
+            ld_skip_parens(c)
+            ld_skip_nl(c)
+            if ld_peek(c) == ctx.TK_LBRACE { ld_skip_braces(c) }
+        } else {
+            c.pos += 1
+        }
+    }
+
+    // Sub-pass 1B: Resolve distinct types, const types, non-generic struct & union layouts
+    i64 dt_cnt = c.ty_buf[types.TB_DT_CNT]
+    for i in 0..<dt_cnt {
+        i64 db = types.TB_DT_BASE + i * 8
+        c.cur_mod = c.ty_buf[db + 2]
+        c.pos = c.ty_buf[db + 4]
+        i64 uty = ld_parse_type(c)
+        c.ty_buf[db + 4] = uty
+        i64 tid = c.ty_buf[db + 5]
+        i64 tb = types.TB_TY_BASE + tid * 8
+        c.ty_buf[tb + 1] = types.ty_size(c, uty)
+        c.ty_buf[tb + 2] = types.ty_align(c, uty)
+        c.ty_buf[tb + 3] = uty
+    }
+    i64 cn_cnt = c.ty_buf[types.TB_CN_CNT]
+    for i in 0..<cn_cnt {
+        i64 cb = types.TB_CN_BASE + i * 8
+        c.cur_mod = c.ty_buf[cb + 2]
+        c.pos = c.ty_buf[cb + 6]
+        c.ty_buf[cb + 4] = ld_parse_type(c)
+    }
+    i64 st_cnt = c.ty_buf[types.TB_ST_CNT]
+    for i in 0..<st_cnt {
+        i64 sb = types.TB_ST_BASE + i * 16
+        if c.ty_buf[sb + 9] == 0 and c.ty_buf[sb + 11] == 0 {
+            c.cur_mod = c.ty_buf[sb + 2]
+            c.pos = c.ty_buf[sb + 10]
+            ld_parse_struct_body(c, i)
+        }
+    }
+    i64 un_cnt = c.ty_buf[types.TB_UN_CNT]
+    for i in 0..<un_cnt {
+        i64 ub = types.TB_UN_BASE + i * 16
+        if c.ty_buf[ub + 9] == 0 and c.ty_buf[ub + 11] == 0 {
+            c.cur_mod = c.ty_buf[ub + 2]
+            c.pos = c.ty_buf[ub + 10]
+            ld_parse_union_body(c, i)
+        }
+    }
+
+    // Sub-pass 1C: Register all functions, externs, and gpu kernels
+    c.pos = 0
+    while c.pos < c.tk_cnt {
+        ld_skip_nl(c)
+        if c.pos >= c.tk_cnt or ld_peek(c) == ctx.TK_EOF { break }
+        c.cur_mod = c.tk_mod[c.pos]
+        i64 is_priv = 0
+        if ld_peek(c) == ctx.TK_PRIVATE {
+            is_priv = 1
+            c.pos += 1
+        }
+        i64 k = ld_peek(c)
+        if k == ctx.TK_IMPORT or k == ctx.TK_CONST or k == ctx.TK_TYPE {
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_NL { c.pos += 1 }
+            continue
+        }
+        if k == ctx.TK_STRUCT or k == ctx.TK_UNION or k == ctx.TK_ENUM {
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_LBRACE { c.pos += 1 }
+            ld_skip_braces(c)
+            continue
+        }
+
+        i64 flags = 0
+        i64 lib_idx = -1
+        if k == ctx.TK_EXTERN {
+            flags = 1
+            c.pos += 1
+            if ld_peek(c) == ctx.TK_STR {
+                // extern "libc.so.6" ...
+                i64 so = c.tk_off[c.pos] + 1
+                i64 sl = c.tk_len[c.pos] - 2
+                lib_idx = ir.ir_add_ext_lib(c, so, sl)
+                c.pos += 1
+            } else {
+                flags = flags | 32 // separate .asm extern
+            }
+        } elif k == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "gpu") {
+            flags = 2
+            c.pos += 1
+            while c.pos < c.tk_cnt and c.tk_kind[c.pos] != ctx.TK_LBRACE { c.pos += 1 }
+            i64 gstart = c.pos
+            ld_skip_braces(c)
+            i64 gend = c.pos
+            for gt in gstart..<gend {
+                if c.tk_kind[gt] == ctx.TK_IDENT {
+                    if ctx.tok_is_str(c, gt, "println") or ctx.tok_is_str(c, gt, "print") {
+                        ctx.fail("gpu kernel cannot call host I/O")
+                    }
+                    if gt + 1 < gend and c.tk_kind[gt + 1] == ctx.TK_DOT {
+                        if ctx.tok_is_str(c, gt, "fs") or ctx.tok_is_str(c, gt, "os") or ctx.tok_is_str(c, gt, "mem") or ctx.tok_is_str(c, gt, "sync") {
+                            ctx.fail("gpu kernel cannot access host module")
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        i64 sig_pos = c.pos
+        i64 nt = ld_find_fn_name_tok(c)
+        if nt < 0 { ctx.fail("malformed top-level declaration") }
+
+        // Check for generic type params after function name
+        i64 tps = 0
+        i64 tpc = 0
+        i64 saved_after_nt = nt + 1
+        if saved_after_nt < c.tk_cnt and c.tk_kind[saved_after_nt] == ctx.TK_LT {
+            c.pos = saved_after_nt
+            tpc = ld_parse_type_params(c)
+            tps = c.g_pool[80020]
+            flags = flags | 4 // generic template
+        }
+
+        i64 fid = c.ir_buf[ir.IB_FN_CNT]
+        c.ir_buf[ir.IB_FN_CNT] = fid + 1
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        c.ir_buf[fb]      = c.tk_off[nt]
+        c.ir_buf[fb + 1]  = c.tk_len[nt]
+        c.ir_buf[fb + 2]  = c.cur_mod
+        c.ir_buf[fb + 3]  = is_priv
+        c.ir_buf[fb + 11] = flags
+        c.ir_buf[fb + 13] = tps
+        c.ir_buf[fb + 14] = tpc
+        c.ir_buf[fb + 15] = 0
+
+        if tpc > 0 {
+            // Defer full signature parsing until monomorphization
+            c.ir_buf[fb + 12] = sig_pos
+            ld_skip_parens(c)
+            ld_skip_nl(c)
+            if ld_peek(c) == ctx.TK_LBRACE { ld_skip_braces(c) }
+            continue
+        }
+
+        // Non-generic function / extern: parse return type & param list now
+        c.pos = sig_pos
+        i64 ret_ty = types.T_VOID
+        if c.pos < nt {
+            ret_ty = ld_parse_type(c)
+        }
+        c.ir_buf[fb + 4] = ret_ty
+        c.pos = nt + 1
+        ld_parse_fn_params(c, fid)
+        if (flags & 1) != 0 {
+            if (flags & 32) == 0 {
+                i64 esid = ir.ir_add_ext_sym(c, c.tk_off[nt], c.tk_len[nt], lib_idx, fid)
+                c.ir_buf[fb + 15] = esid
+            }
+            continue
+        }
+        ld_skip_nl(c)
+        c.ir_buf[fb + 12] = c.pos
+        if c.cur_mod == 0 and ctx.span_eq_str(c, c.tk_off[nt], c.tk_len[nt], "main") {
+            c.ir_buf[ir.IB_MAIN_FN] = fid
+        }
+        ld_skip_braces(c)
+    }
+}

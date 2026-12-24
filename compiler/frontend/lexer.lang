@@ -1,0 +1,403 @@
+// Lexer and recursive module loader.
+
+import frontend/ctx
+import mem
+import fs
+
+private bool is_ident_start(i64 ch) {
+    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+}
+
+private bool is_ident_char(i64 ch) {
+    return is_ident_start(ch) or (ch >= 48 and ch <= 57)
+}
+
+private bool is_builtin_mod(*ctx.Ctx c, i64 off, i64 len) {
+    if ctx.span_eq_str(c, off, len, "mem")  { return true }
+    if ctx.span_eq_str(c, off, len, "fs")   { return true }
+    if ctx.span_eq_str(c, off, len, "os")   { return true }
+    if ctx.span_eq_str(c, off, len, "time") { return true }
+    if ctx.span_eq_str(c, off, len, "sync") { return true }
+    if ctx.span_eq_str(c, off, len, "gpu")  { return true }
+    return false
+}
+
+i64 find_module(*ctx.Ctx c, i64 off, i64 len) {
+    for i in 0..<c.mod_cnt {
+        i64 mlen = c.mod_nlen[i]
+        if mlen == len {
+            i64 moff = c.mod_noff[i]
+            bool eq = true
+            for j in 0..<len {
+                if c.mod_names[moff + j] != c.src[off + j] {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return i }
+        }
+    }
+    return -1
+}
+
+private add_tok(*ctx.Ctx c, i64 kind, i64 off, i64 len, i64 val, i64 mod_id) {
+    i64 idx = c.tk_cnt
+    c.tk_kind[idx] = kind
+    c.tk_off[idx]  = off
+    c.tk_len[idx]  = len
+    c.tk_val[idx]  = val
+    c.tk_mod[idx]  = mod_id
+    c.tk_cnt = idx + 1
+}
+
+private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
+    i64 i = start_off
+    while i < end_off {
+        i64 ch = i64(c.src[i])
+        if ch == 32 or ch == 9 or ch == 13 {
+            i += 1
+            continue
+        }
+        if ch == 10 {
+            add_tok(c, ctx.TK_NL, i, 1, 0, mod_id)
+            i += 1
+            continue
+        }
+        if ch == 47 and i + 1 < end_off and i64(c.src[i + 1]) == 47 {
+            while i < end_off and i64(c.src[i]) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if ch == 34 {
+            i64 so = i
+            i += 1
+            while i < end_off and i64(c.src[i]) != 34 {
+                if i64(c.src[i]) == 92 { i += 1 }
+                i += 1
+            }
+            if i < end_off { i += 1 }
+            add_tok(c, ctx.TK_STR, so, i - so, 0, mod_id)
+            continue
+        }
+        if ch >= 48 and ch <= 57 {
+            i64 so = i
+            i64 val = 0
+            if ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 120 or i64(c.src[i + 1]) == 88) {
+                i += 2
+                while i < end_off {
+                    i64 d = i64(c.src[i])
+                    if d == 95 {
+                        i += 1
+                    } elif d >= 48 and d <= 57 {
+                        val = (val << 4) | (d - 48)
+                        i += 1
+                    } elif d >= 65 and d <= 70 {
+                        val = (val << 4) | (d - 55)
+                        i += 1
+                    } elif d >= 97 and d <= 102 {
+                        val = (val << 4) | (d - 87)
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            } elif ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 98 or i64(c.src[i + 1]) == 66) {
+                i += 2
+                while i < end_off {
+                    i64 d = i64(c.src[i])
+                    if d == 95 {
+                        i += 1
+                    } elif d == 48 or d == 49 {
+                        val = (val << 1) | (d - 48)
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                bool is_flt = false
+                u64 uval = u64(0)
+                i64 d_cnt = 0
+                while i < end_off {
+                    i64 d = i64(c.src[i])
+                    if d == 95 {
+                        i += 1
+                    } elif d >= 48 and d <= 57 {
+                        if d_cnt < 19 {
+                            uval = uval * u64(10) + u64(d - 48)
+                        } elif d_cnt == 19 {
+                            i64 uv = i64(uval)
+                            if uv >= 0 and (uv < 1844674407370955161 or (uv == 1844674407370955161 and d <= 53)) {
+                                uval = uval * u64(10) + u64(d - 48)
+                            }
+                        }
+                        if d_cnt > 0 or d != 48 { d_cnt += 1 }
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                val = i64(uval)
+                if i + 1 < end_off and i64(c.src[i]) == 46 and i64(c.src[i + 1]) >= 48 and i64(c.src[i + 1]) <= 57 {
+                    is_flt = true
+                    i += 1
+                    while i < end_off {
+                        i64 d = i64(c.src[i])
+                        if d == 95 or (d >= 48 and d <= 57) {
+                            i += 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if is_flt {
+                    i64 fbits = ctx.parse_f64_bits(c, so, i - so)
+                    add_tok(c, ctx.TK_FLOAT, so, i - so, fbits, mod_id)
+                    continue
+                }
+            }
+            add_tok(c, ctx.TK_INT, so, i - so, val, mod_id)
+            continue
+        }
+        if is_ident_start(ch) {
+            i64 so = i
+            while i < end_off and is_ident_char(i64(c.src[i])) {
+                i += 1
+            }
+            i64 ln = i - so
+            i64 kind = ctx.TK_IDENT
+            if ctx.span_eq_str(c, so, ln, "import")         { kind = ctx.TK_IMPORT }
+            elif ctx.span_eq_str(c, so, ln, "const")        { kind = ctx.TK_CONST }
+            elif ctx.span_eq_str(c, so, ln, "struct")       { kind = ctx.TK_STRUCT }
+            elif ctx.span_eq_str(c, so, ln, "enum")         { kind = ctx.TK_ENUM }
+            elif ctx.span_eq_str(c, so, ln, "private")      { kind = ctx.TK_PRIVATE }
+            elif ctx.span_eq_str(c, so, ln, "if")           { kind = ctx.TK_IF }
+            elif ctx.span_eq_str(c, so, ln, "elif")         { kind = ctx.TK_ELIF }
+            elif ctx.span_eq_str(c, so, ln, "else")         { kind = ctx.TK_ELSE }
+            elif ctx.span_eq_str(c, so, ln, "while")        { kind = ctx.TK_WHILE }
+            elif ctx.span_eq_str(c, so, ln, "for")          { kind = ctx.TK_FOR }
+            elif ctx.span_eq_str(c, so, ln, "in")           { kind = ctx.TK_IN }
+            elif ctx.span_eq_str(c, so, ln, "break")        { kind = ctx.TK_BREAK }
+            elif ctx.span_eq_str(c, so, ln, "continue")     { kind = ctx.TK_CONTINUE }
+            elif ctx.span_eq_str(c, so, ln, "return")       { kind = ctx.TK_RETURN }
+            elif ctx.span_eq_str(c, so, ln, "and")          { kind = ctx.TK_AND }
+            elif ctx.span_eq_str(c, so, ln, "or")           { kind = ctx.TK_OR }
+            elif ctx.span_eq_str(c, so, ln, "true")         { kind = ctx.TK_TRUE }
+            elif ctx.span_eq_str(c, so, ln, "false")        { kind = ctx.TK_FALSE }
+            elif ctx.span_eq_str(c, so, ln, "extern")       { kind = ctx.TK_EXTERN }
+            elif ctx.span_eq_str(c, so, ln, "type")         { kind = ctx.TK_TYPE }
+            elif ctx.span_eq_str(c, so, ln, "union")        { kind = ctx.TK_UNION }
+            elif ctx.span_eq_str(c, so, ln, "switch")       { kind = ctx.TK_SWITCH }
+            elif ctx.span_eq_str(c, so, ln, "none")         { kind = ctx.TK_NONE }
+            add_tok(c, kind, so, ln, 0, mod_id)
+            continue
+        }
+
+        i64 ch1 = 0
+        if i + 1 < end_off { ch1 = i64(c.src[i + 1]) }
+        if ch == 46 and ch1 == 46 and i + 2 < end_off and i64(c.src[i + 2]) == 60 {
+            add_tok(c, ctx.TK_DOTDOT_LT, i, 3, 0, mod_id)
+            i += 3
+            continue
+        }
+        if ch == 46 and ch1 == 46 {
+            add_tok(c, ctx.TK_DOTDOT, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 43 and ch1 == 37 {
+            add_tok(c, ctx.TK_PLUS_WRAP, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 45 and ch1 == 37 {
+            add_tok(c, ctx.TK_MINUS_WRAP, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 42 and ch1 == 37 {
+            add_tok(c, ctx.TK_STAR_WRAP, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 42 and ch1 == 61 {
+            add_tok(c, ctx.TK_STAR_EQ, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 47 and ch1 == 61 {
+            add_tok(c, ctx.TK_SLASH_EQ, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 63 and ch1 == 63 {
+            add_tok(c, ctx.TK_QQ, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 43 and ch1 == 61 {
+            add_tok(c, ctx.TK_PLUS_EQ, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 45 and ch1 == 61 {
+            add_tok(c, ctx.TK_MINUS_EQ, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 61 and ch1 == 61 {
+            add_tok(c, ctx.TK_EQ, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 33 and ch1 == 61 {
+            add_tok(c, ctx.TK_NE, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 60 and ch1 == 61 {
+            add_tok(c, ctx.TK_LE, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 62 and ch1 == 61 {
+            add_tok(c, ctx.TK_GE, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 60 and ch1 == 60 {
+            add_tok(c, ctx.TK_SHL, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+        if ch == 62 and ch1 == 62 {
+            add_tok(c, ctx.TK_SHR, i, 2, 0, mod_id)
+            i += 2
+            continue
+        }
+
+        i64 k = ctx.TK_EOF
+        if ch == 43    { k = ctx.TK_PLUS }
+        elif ch == 45  { k = ctx.TK_MINUS }
+        elif ch == 42  { k = ctx.TK_STAR }
+        elif ch == 47  { k = ctx.TK_SLASH }
+        elif ch == 37  { k = ctx.TK_PERCENT }
+        elif ch == 38  { k = ctx.TK_AMP }
+        elif ch == 124 { k = ctx.TK_PIPE }
+        elif ch == 94  { k = ctx.TK_CARET }
+        elif ch == 126 { k = ctx.TK_TILDE }
+        elif ch == 33  { k = ctx.TK_BANG }
+        elif ch == 61  { k = ctx.TK_ASSIGN }
+        elif ch == 60  { k = ctx.TK_LT }
+        elif ch == 62  { k = ctx.TK_GT }
+        elif ch == 46  { k = ctx.TK_DOT }
+        elif ch == 44  { k = ctx.TK_COMMA }
+        elif ch == 40  { k = ctx.TK_LPAREN }
+        elif ch == 41  { k = ctx.TK_RPAREN }
+        elif ch == 123 { k = ctx.TK_LBRACE }
+        elif ch == 125 { k = ctx.TK_RBRACE }
+        elif ch == 91  { k = ctx.TK_LBRACKET }
+        elif ch == 93  { k = ctx.TK_RBRACKET }
+        elif ch == 63  { k = ctx.TK_QUESTION }
+        else { ctx.fail("unexpected character in source") }
+        add_tok(c, k, i, 1, 0, mod_id)
+        i += 1
+    }
+    add_tok(c, ctx.TK_NL, end_off, 0, 0, mod_id)
+}
+
+private load_module_file(*ctx.Ctx c, *mem.Arena arena, ascii path, i64 mod_id) {
+    []u8 raw = fs.read_bytes(arena, path)
+    i64 rlen = i64(raw.len)
+    if rlen == 0 { ctx.fail("empty or unreadable input module") }
+
+    i64 soff = c.src_len
+    for i in 0..<rlen {
+        c.src[soff + i] = raw[i]
+    }
+    c.src[soff + rlen] = u8(10)
+    c.src_len = soff + rlen + 1
+
+    i64 tk_start = c.tk_cnt
+    lex_range(c, soff, soff + rlen, mod_id)
+    i64 tk_end = c.tk_cnt
+
+    i64 k = tk_start
+    while k + 1 < tk_end {
+        if c.tk_kind[k] == ctx.TK_IMPORT and c.tk_kind[k + 1] == ctx.TK_IDENT {
+            // Collect optional slash-separated path: seg0 ('/' seg1)*
+            i64 p = 0
+            for j in 0..<c.dir_len {
+                c.path_buf[p] = c.dir_buf[j]
+                p += 1
+            }
+            if c.dir_len > 0 {
+                c.path_buf[p] = u8(47)
+                p += 1
+            }
+            i64 ck = k + 1
+            i64 seg_off = c.tk_off[ck]
+            i64 seg_len = c.tk_len[ck]
+            while true {
+                seg_off = c.tk_off[ck]
+                seg_len = c.tk_len[ck]
+                for j in 0..<seg_len {
+                    c.path_buf[p] = c.src[seg_off + j]
+                    p += 1
+                }
+                if ck + 2 < tk_end and c.tk_kind[ck + 1] == ctx.TK_SLASH and c.tk_kind[ck + 2] == ctx.TK_IDENT {
+                    c.path_buf[p] = u8(47)
+                    p += 1
+                    ck += 2
+                } else {
+                    break
+                }
+            }
+            bool is_bi = (ck == k + 1) and is_builtin_mod(c, seg_off, seg_len)
+            if !is_bi {
+                i64 ex = find_module(c, seg_off, seg_len)
+                if ex < 0 {
+                    i64 cid = c.mod_cnt
+                    c.mod_cnt = cid + 1
+                    i64 mn_off = cid * 64
+                    for j in 0..<seg_len {
+                        c.mod_names[mn_off + j] = c.src[seg_off + j]
+                    }
+                    c.mod_noff[cid] = mn_off
+                    c.mod_nlen[cid] = seg_len
+
+                    c.path_buf[p]     = u8(46)
+                    c.path_buf[p + 1] = u8(108)
+                    c.path_buf[p + 2] = u8(97)
+                    c.path_buf[p + 3] = u8(110)
+                    c.path_buf[p + 4] = u8(103)
+                    p += 5
+                    []u8 cp_mem = mem.alloc_bytes(arena, u64(p))
+                    for j in 0..<p { cp_mem[j] = c.path_buf[j] }
+                    ascii child_path = ascii(cp_mem[0..<p])
+                    load_module_file(c, arena, child_path, cid)
+                }
+            }
+            k = ck + 1
+            continue
+        }
+        k += 1
+    }
+}
+
+load_graph(*ctx.Ctx c, *mem.Arena arena, ascii entry_path) {
+    i64 ilen = i64(entry_path.len)
+    i64 last_slash = -1
+    for i in 0..<ilen {
+        if i64(u8(entry_path[i])) == 47 { last_slash = i }
+    }
+    if last_slash >= 0 {
+        for i in 0..<last_slash {
+            c.dir_buf[i] = u8(entry_path[i])
+        }
+        c.dir_len = last_slash
+    }
+    c.mod_cnt = 1
+    load_module_file(c, arena, entry_path, 0)
+}

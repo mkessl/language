@@ -1,0 +1,1178 @@
+// SSA IR definitions, basic passes (mem2reg, const-fold, TCO, SCEV, DCE), and IR dumper.
+
+import frontend/ctx
+import frontend/types
+import fs
+
+// Layout inside c.ir_buf (1048576 i64s):
+//   [0..31]          IR counters & state
+//   [1024..66559]    Functions (4096 x 16):
+//                      [0:noff, 1:nlen, 2:mod, 3:priv, 4:ret_ty, 5:pstart, 6:pcnt,
+//                       7:istart, 8:icnt, 9:vcnt, 10:lcnt, 11:flags, 12:tok,
+//                       13:tp_s, 14:tp_c, 15:aux]
+//                      flags: bit0=extern, bit1=gpu, bit2=gen_tmpl, bit3=gen_inst, bit4=lowered, bit5=asm_ext
+//                      for gen_inst: aux = orig_fn_id, tp_s/tp_c = ta_start/ta_cnt
+//                      for non-extern lowered: aux = slot_cnt
+//                      for dyn extern: aux = ext_sym_id
+//   [66560..99327]   Params (8192 x 4): [noff, nlen, ty_id, 0]
+//   [99328..164863]  Call Arg Pool (65536 i64s: SSA val ids)
+//   [164864..165887] Dynamic Extern Libs (256 x 4): [str_off, str_len, dynstr_off, 0]
+//   [165888..174079] Dynamic Extern Syms (1024 x 8): [noff, nlen, lib_idx, fn_id, dynstr_off, got_off, stub_off, 0]
+//   [196608..1048575] Instructions (106496 x 8): [op, dst, ty, a, b, c_arg, aux1, aux2]
+
+const i64 IB_FN_CNT    = 0
+const i64 IB_INST_CNT  = 1
+const i64 IB_ARG_CNT   = 2
+const i64 IB_PM_CNT    = 3
+const i64 IB_MAIN_FN   = 4
+const i64 IB_ELIB_CNT  = 5
+const i64 IB_ESYM_CNT  = 6
+const i64 IB_CUR_FN    = 7
+const i64 IB_CUR_VCNT  = 8
+const i64 IB_CUR_LCNT  = 9
+const i64 IB_CUR_SCNT  = 10
+
+const i64 IB_FN_BASE   = 1024
+const i64 IB_PM_BASE   = 66560
+const i64 IB_ARG_BASE  = 99328
+const i64 IB_ELIB_BASE = 164864
+const i64 IB_ESYM_BASE = 165888
+const i64 IB_IN_BASE   = 196608
+
+// IR Opcodes
+const i64 OP_NOP        = 0
+const i64 OP_CONST_I    = 1
+const i64 OP_CONST_F    = 2
+const i64 OP_CONST_STR  = 3
+const i64 OP_ALLOCA     = 4
+const i64 OP_LOAD       = 5
+const i64 OP_STORE      = 6
+const i64 OP_MEMCPY     = 7
+const i64 OP_MEMZERO    = 8
+const i64 OP_PTR_ADD    = 9
+const i64 OP_PTR_OFF    = 10
+const i64 OP_PARAM      = 11
+const i64 OP_SRET_PTR   = 12
+const i64 OP_ADD        = 13
+const i64 OP_SUB        = 14
+const i64 OP_MUL        = 15
+const i64 OP_DIV        = 16
+const i64 OP_MOD        = 17
+const i64 OP_AND        = 18
+const i64 OP_OR         = 19
+const i64 OP_XOR        = 20
+const i64 OP_SHL        = 21
+const i64 OP_SHR        = 22
+const i64 OP_NEG        = 23
+const i64 OP_NOT        = 24
+const i64 OP_BITNOT     = 25
+const i64 OP_CMP        = 26
+const i64 OP_CAST       = 27
+const i64 OP_LABEL      = 28
+const i64 OP_JMP        = 29
+const i64 OP_BR         = 30
+const i64 OP_RET        = 31
+const i64 OP_TRAP       = 32
+const i64 OP_CALL       = 33
+const i64 OP_CALL_EXT   = 34
+const i64 OP_STR_EQ     = 35
+const i64 OP_PRINT      = 36
+const i64 OP_BUILTIN    = 37
+const i64 OP_BOUNDS     = 38
+const i64 OP_SLOT_LOAD  = 39
+const i64 OP_SLOT_STORE = 40
+const i64 OP_SPAWN      = 41
+
+// Comparison kinds
+const i64 CMP_EQ = 0
+const i64 CMP_NE = 1
+const i64 CMP_LT = 2
+const i64 CMP_LE = 3
+const i64 CMP_GT = 4
+const i64 CMP_GE = 5
+
+// Trap kinds
+const i64 TRAP_ASSERT   = 0
+const i64 TRAP_BOUNDS   = 1
+const i64 TRAP_OVERFLOW = 2
+const i64 TRAP_DIV0     = 3
+
+// Builtin op IDs (in OP_BUILTIN aux1)
+const i64 BI_ARENA_CREATE  = 1
+const i64 BI_ARENA_RESET   = 2
+const i64 BI_ARENA_DESTROY = 3
+const i64 BI_ARENA_USED    = 4
+const i64 BI_ARENA_ALLOC   = 5
+const i64 BI_FS_READ_FILE  = 6
+const i64 BI_FS_WRITE_FILE = 7
+const i64 BI_FS_WRITE_EXEC = 8
+const i64 BI_OS_ARGC       = 9
+const i64 BI_OS_ARG        = 10
+const i64 BI_OS_EXIT       = 11
+const i64 BI_OS_CSTR       = 12
+const i64 BI_OS_RUN        = 13
+const i64 BI_TIME_NOW_NS   = 14
+const i64 BI_TIME_CYCLES   = 15
+const i64 BI_SYNC_LOAD     = 16
+const i64 BI_SYNC_STORE    = 17
+const i64 BI_SYNC_FADD     = 18
+const i64 BI_SYNC_CAS      = 19
+const i64 BI_SYNC_FENCE    = 20
+const i64 BI_SYNC_JOIN     = 21
+
+ir_init(*ctx.Ctx c) {
+    for i in 0..<32 { c.ir_buf[i] = 0 }
+    c.ir_buf[IB_MAIN_FN] = -1
+    c.ir_buf[IB_CUR_FN]  = -1
+}
+
+i64 ir_new_val(*ctx.Ctx c) {
+    i64 v = c.ir_buf[IB_CUR_VCNT]
+    c.ir_buf[IB_CUR_VCNT] = v + 1
+    return v
+}
+
+i64 ir_new_lbl(*ctx.Ctx c) {
+    i64 l = c.ir_buf[IB_CUR_LCNT]
+    c.ir_buf[IB_CUR_LCNT] = l + 1
+    return l
+}
+
+i64 ir_new_slot(*ctx.Ctx c) {
+    i64 s = c.ir_buf[IB_CUR_SCNT]
+    c.ir_buf[IB_CUR_SCNT] = s + 1
+    return s
+}
+
+i64 ir_emit(*ctx.Ctx c, i64 op, i64 dst, i64 ty, i64 a, i64 b) {
+    i64 idx = c.ir_buf[IB_INST_CNT]
+    c.ir_buf[IB_INST_CNT] = idx + 1
+    i64 base = IB_IN_BASE + idx * 8
+    c.ir_buf[base]     = op
+    c.ir_buf[base + 1] = dst
+    c.ir_buf[base + 2] = ty
+    c.ir_buf[base + 3] = a
+    c.ir_buf[base + 4] = b
+    c.ir_buf[base + 5] = -1
+    c.ir_buf[base + 6] = 0
+    c.ir_buf[base + 7] = 0
+    return idx
+}
+
+ir_set_c_aux(*ctx.Ctx c, i64 idx, i64 c_arg, i64 aux1, i64 aux2) {
+    i64 base = IB_IN_BASE + idx * 8
+    c.ir_buf[base + 5] = c_arg
+    c.ir_buf[base + 6] = aux1
+    c.ir_buf[base + 7] = aux2
+}
+
+i64 ir_const_i(*ctx.Ctx c, i64 ty, i64 val) {
+    i64 dst = ir_new_val(c)
+    i64 idx = ir_emit(c, OP_CONST_I, dst, ty, -1, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = val
+    return dst
+}
+
+i64 ir_const_f(*ctx.Ctx c, i64 ty, i64 f64_bits) {
+    i64 dst = ir_new_val(c)
+    i64 idx = ir_emit(c, OP_CONST_F, dst, ty, -1, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = f64_bits
+    return dst
+}
+
+i64 ir_alloca(*ctx.Ctx c, i64 elem_ty) {
+    i64 dst = ir_new_val(c)
+    i64 sz = types.ty_size(c, elem_ty)
+    i64 al = types.ty_align(c, elem_ty)
+    if sz < 8 { sz = 8 }
+    if al < 8 { al = 8 }
+    i64 idx = ir_emit(c, OP_ALLOCA, dst, elem_ty, -1, -1)
+    ir_set_c_aux(c, idx, -1, sz, al)
+    return dst
+}
+
+i64 ir_load(*ctx.Ctx c, i64 val_ty, i64 ptr_val, i64 byte_off) {
+    i64 dst = ir_new_val(c)
+    i64 idx = ir_emit(c, OP_LOAD, dst, val_ty, ptr_val, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = byte_off
+    return dst
+}
+
+ir_store(*ctx.Ctx c, i64 val_ty, i64 ptr_val, i64 val, i64 byte_off) {
+    i64 idx = ir_emit(c, OP_STORE, -1, val_ty, ptr_val, val)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = byte_off
+}
+
+ir_memcpy(*ctx.Ctx c, i64 dst_ptr, i64 src_ptr, i64 sz) {
+    if sz <= 0 { return }
+    i64 idx = ir_emit(c, OP_MEMCPY, -1, types.T_VOID, dst_ptr, src_ptr)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = sz
+}
+
+ir_memzero(*ctx.Ctx c, i64 dst_ptr, i64 sz) {
+    if sz <= 0 { return }
+    i64 idx = ir_emit(c, OP_MEMZERO, -1, types.T_VOID, dst_ptr, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = sz
+}
+
+i64 ir_ptr_off(*ctx.Ctx c, i64 ptr_ty, i64 base_ptr, i64 off) {
+    if off == 0 { return base_ptr }
+    i64 dst = ir_new_val(c)
+    i64 idx = ir_emit(c, OP_PTR_OFF, dst, ptr_ty, base_ptr, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = off
+    return dst
+}
+
+i64 ir_ptr_add(*ctx.Ctx c, i64 ptr_ty, i64 base_ptr, i64 idx_val, i64 stride) {
+    i64 dst = ir_new_val(c)
+    i64 idx = ir_emit(c, OP_PTR_ADD, dst, ptr_ty, base_ptr, idx_val)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = stride
+    return dst
+}
+
+ir_label(*ctx.Ctx c, i64 lbl) {
+    i64 idx = ir_emit(c, OP_LABEL, -1, types.T_VOID, -1, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = lbl
+}
+
+ir_jmp(*ctx.Ctx c, i64 lbl) {
+    i64 idx = ir_emit(c, OP_JMP, -1, types.T_VOID, -1, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = lbl
+}
+
+ir_br(*ctx.Ctx c, i64 cond, i64 t_lbl, i64 f_lbl) {
+    i64 idx = ir_emit(c, OP_BR, -1, types.T_VOID, cond, -1)
+    ir_set_c_aux(c, idx, -1, t_lbl, f_lbl)
+}
+
+ir_trap(*ctx.Ctx c, i64 kind) {
+    i64 idx = ir_emit(c, OP_TRAP, -1, types.T_VOID, -1, -1)
+    c.ir_buf[IB_IN_BASE + idx * 8 + 6] = kind
+}
+
+i64 ir_add_ext_lib(*ctx.Ctx c, i64 off, i64 len) {
+    i64 n = c.ir_buf[IB_ELIB_CNT]
+    for i in 0..<n {
+        i64 b = IB_ELIB_BASE + i * 4
+        if ctx.span_eq(c, c.ir_buf[b], c.ir_buf[b + 1], off, len) { return i }
+    }
+    c.ir_buf[IB_ELIB_CNT] = n + 1
+    i64 b = IB_ELIB_BASE + n * 4
+    c.ir_buf[b]     = off
+    c.ir_buf[b + 1] = len
+    c.ir_buf[b + 2] = 0
+    return n
+}
+
+i64 ir_add_ext_sym(*ctx.Ctx c, i64 noff, i64 nlen, i64 lib_idx, i64 fn_id) {
+    i64 n = c.ir_buf[IB_ESYM_CNT]
+    c.ir_buf[IB_ESYM_CNT] = n + 1
+    i64 b = IB_ESYM_BASE + n * 8
+    c.ir_buf[b]     = noff
+    c.ir_buf[b + 1] = nlen
+    c.ir_buf[b + 2] = lib_idx
+    c.ir_buf[b + 3] = fn_id
+    c.ir_buf[b + 4] = 0
+    c.ir_buf[b + 5] = 0
+    c.ir_buf[b + 6] = 0
+    return n
+}
+
+i64 ir_find_fn(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 n = c.ir_buf[IB_FN_CNT]
+    for i in 0..<n {
+        i64 fb = IB_FN_BASE + i * 16
+        if (c.ir_buf[fb + 11] & 8) != 0 { continue } // skip monomorphized instances
+        if c.ir_buf[fb + 2] == target_mod and ctx.span_eq(c, c.ir_buf[fb], c.ir_buf[fb + 1], noff, nlen) {
+            if c.ir_buf[fb + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail("private function accessed from another module")
+            }
+            return i
+        }
+    }
+    return -1
+}
+
+i64 ir_find_fn_inst(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
+    i64 n = c.ir_buf[IB_FN_CNT]
+    for i in 0..<n {
+        i64 fb = IB_FN_BASE + i * 16
+        if (c.ir_buf[fb + 11] & 8) != 0 and c.ir_buf[fb + 15] == orig_id and c.ir_buf[fb + 14] == ta_cnt {
+            bool eq = true
+            i64 s2 = c.ir_buf[fb + 13]
+            for k in 0..<ta_cnt {
+                if c.ty_buf[types.TB_TP_BASE + (s2 + k) * 4] != c.ty_buf[types.TB_TP_BASE + (ta_start + k) * 4] {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return i }
+        }
+    }
+    return -1
+}
+
+// ===== SSA Optimizer Passes =====
+// Uses c.g_pool[0..65535] as per-function optimization scratch (disjoint from ASM at 90000+).
+//   [0..16383]     val_slot[v] / is_const[v] / val_uses[v]
+//   [16384..32767] const_val[v] / alias[v]
+//   [32768..49151] val_def_idx[v]
+//   [49152..65535] slot_ty[s] / scratch
+
+private ir_opt_promote_allocas(*ctx.Ctx c, i64 fid) {
+    i64 fb = IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    if ic <= 0 or vc >= 16000 { return }
+
+    // g_pool[0 + v]: 0=not alloca, 1=promotable alloca, -1=escaped alloca
+    // g_pool[16384 + v]: elem_ty of alloca
+    for v in 0..<vc {
+        c.g_pool[v] = 0
+        c.g_pool[16384 + v] = 0
+    }
+
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == OP_ALLOCA {
+            i64 dst = c.ir_buf[b + 1]
+            i64 ty = c.ir_buf[b + 2]
+            if !types.ty_is_agg(c, ty) and ty != types.T_VOID {
+                c.g_pool[dst] = 1
+                c.g_pool[16384 + dst] = ty
+            }
+        }
+    }
+
+    // Disqualify any alloca whose pointer escapes or is accessed with non-zero offset / mismatched type
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        i64 ty = c.ir_buf[b + 2]
+        i64 a  = c.ir_buf[b + 3]
+        i64 bv = c.ir_buf[b + 4]
+        i64 cv = c.ir_buf[b + 5]
+        if op == OP_LOAD {
+            if a >= 0 and a < vc and c.g_pool[a] == 1 {
+                if c.ir_buf[b + 6] != 0 or ty != c.g_pool[16384 + a] { c.g_pool[a] = -1 }
+            }
+        } elif op == OP_STORE {
+            if a >= 0 and a < vc and c.g_pool[a] == 1 {
+                if c.ir_buf[b + 6] != 0 or ty != c.g_pool[16384 + a] { c.g_pool[a] = -1 }
+            }
+            if bv >= 0 and bv < vc and c.g_pool[bv] == 1 { c.g_pool[bv] = -1 }
+        } elif op == OP_CALL or op == OP_CALL_EXT {
+            if a >= 0 and a < vc and c.g_pool[a] == 1 { c.g_pool[a] = -1 }
+            i64 as0 = bv
+            i64 ac0 = cv
+            for j in 0..<ac0 {
+                i64 av = c.ir_buf[IB_ARG_BASE + as0 + j]
+                if av >= 0 and av < vc and c.g_pool[av] == 1 { c.g_pool[av] = -1 }
+            }
+        } else {
+            if a >= 0 and a < vc and c.g_pool[a] == 1 { c.g_pool[a] = -1 }
+            if bv >= 0 and bv < vc and c.g_pool[bv] == 1 { c.g_pool[bv] = -1 }
+            if cv >= 0 and cv < vc and c.g_pool[cv] == 1 { c.g_pool[cv] = -1 }
+        }
+    }
+
+    // Assign slot IDs to surviving promotable allocas
+    i64 scnt = c.ir_buf[fb + 15]
+    if (c.ir_buf[fb + 11] & 8) != 0 { scnt = 0 }
+    for v in 0..<vc {
+        if c.g_pool[v] == 1 {
+            c.g_pool[32768 + v] = scnt
+            scnt += 1
+        } else {
+            c.g_pool[32768 + v] = -1
+        }
+    }
+    if scnt == 0 { return }
+    // Store promoted slot count in c.ir_buf[fb + 15] (orig_fn_id is no longer needed).
+    c.ir_buf[fb + 15] = scnt
+
+    // Rewrite ALLOCA -> NOP, LOAD -> SLOT_LOAD, STORE -> SLOT_STORE
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == OP_ALLOCA {
+            i64 dst = c.ir_buf[b + 1]
+            if c.g_pool[32768 + dst] >= 0 {
+                c.ir_buf[b] = OP_NOP
+            }
+        } elif op == OP_LOAD {
+            i64 a = c.ir_buf[b + 3]
+            if a >= 0 and a < vc and c.g_pool[32768 + a] >= 0 {
+                c.ir_buf[b]     = OP_SLOT_LOAD
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 6] = c.g_pool[32768 + a]
+            }
+        } elif op == OP_STORE {
+            i64 a = c.ir_buf[b + 3]
+            if a >= 0 and a < vc and c.g_pool[32768 + a] >= 0 {
+                c.ir_buf[b]     = OP_SLOT_STORE
+                c.ir_buf[b + 3] = c.ir_buf[b + 4]
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = c.g_pool[32768 + a]
+            }
+        }
+    }
+}
+
+private i64 ir_resolve_alias(*ctx.Ctx c, i64 v, i64 vc) {
+    if v < 0 or v >= vc { return v }
+    i64 guard = 0
+    while v >= 0 and v < vc and c.g_pool[32768 + v] >= 0 and guard < 16 {
+        v = c.g_pool[32768 + v]
+        guard += 1
+    }
+    return v
+}
+
+private ir_opt_const_fold(*ctx.Ctx c, i64 fid) {
+    i64 fb = IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    if ic <= 0 or vc >= 16000 { return }
+
+    // g_pool[0 + v]: 1 if const int
+    // g_pool[16384 + v]: const int value
+    // g_pool[32768 + v]: copy-prop alias (-1 if none)
+    for v in 0..<vc {
+        c.g_pool[v] = 0
+        c.g_pool[16384 + v] = 0
+        c.g_pool[32768 + v] = -1
+    }
+
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == OP_NOP { continue }
+
+        // Rewrite operands through aliases
+        if op != OP_CALL and op != OP_CALL_EXT {
+            if c.ir_buf[b + 3] >= 0 { c.ir_buf[b + 3] = ir_resolve_alias(c, c.ir_buf[b + 3], vc) }
+            if c.ir_buf[b + 4] >= 0 { c.ir_buf[b + 4] = ir_resolve_alias(c, c.ir_buf[b + 4], vc) }
+            if c.ir_buf[b + 5] >= 0 { c.ir_buf[b + 5] = ir_resolve_alias(c, c.ir_buf[b + 5], vc) }
+        } else {
+            if op == OP_CALL and c.ir_buf[b + 3] >= 0 { c.ir_buf[b + 3] = ir_resolve_alias(c, c.ir_buf[b + 3], vc) }
+            i64 as0 = c.ir_buf[b + 4]
+            i64 ac0 = c.ir_buf[b + 5]
+            for j in 0..<ac0 {
+                c.ir_buf[IB_ARG_BASE + as0 + j] = ir_resolve_alias(c, c.ir_buf[IB_ARG_BASE + as0 + j], vc)
+            }
+        }
+
+        i64 dst = c.ir_buf[b + 1]
+        i64 ty  = c.ir_buf[b + 2]
+        i64 a   = c.ir_buf[b + 3]
+        i64 bv  = c.ir_buf[b + 4]
+
+        if op == OP_CONST_I {
+            if dst >= 0 and dst < vc {
+                c.g_pool[dst] = 1
+                c.g_pool[16384 + dst] = c.ir_buf[b + 6]
+            }
+        } elif op == OP_CAST {
+            i64 src_ty = c.ir_buf[b + 6]
+            if src_ty == ty and dst >= 0 and a >= 0 {
+                c.g_pool[32768 + dst] = a
+                c.ir_buf[b] = OP_NOP
+            }
+        } elif op == OP_NOT and a >= 0 and a < vc and c.g_pool[a] == 1 {
+            i64 res = 0
+            if c.g_pool[16384 + a] == 0 { res = 1 }
+            c.ir_buf[b] = OP_CONST_I
+            c.ir_buf[b + 3] = -1
+            c.ir_buf[b + 6] = res
+            c.g_pool[dst] = 1
+            c.g_pool[16384 + dst] = res
+        } elif op == OP_NEG and types.ty_is_int(c, ty) and a >= 0 and a < vc and c.g_pool[a] == 1 {
+            i64 av = c.g_pool[16384 + a]
+            if av > -9000000000000000000 and av < 9000000000000000000 {
+                i64 res = 0 - av
+                c.ir_buf[b] = OP_CONST_I
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 6] = res
+                c.g_pool[dst] = 1
+                c.g_pool[16384 + dst] = res
+            }
+        } elif (op == OP_ADD or op == OP_SUB or op == OP_AND or op == OP_OR or op == OP_XOR) and types.ty_is_int(c, ty) and a >= 0 and bv >= 0 and c.g_pool[a] == 1 and c.g_pool[bv] == 1 {
+            i64 av = c.g_pool[16384 + a]
+            i64 bval = c.g_pool[16384 + bv]
+            if av > -1000000000000 and av < 1000000000000 and bval > -1000000000000 and bval < 1000000000000 {
+                i64 res = 0
+                if op == OP_ADD   { res = av + bval }
+                elif op == OP_SUB { res = av - bval }
+                elif op == OP_AND { res = av & bval }
+                elif op == OP_OR  { res = av | bval }
+                else              { res = av ^ bval }
+                c.ir_buf[b] = OP_CONST_I
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = res
+                c.g_pool[dst] = 1
+                c.g_pool[16384 + dst] = res
+            }
+        } elif op == OP_BR and a >= 0 and a < vc and c.g_pool[a] == 1 {
+            i64 tgt = c.ir_buf[b + 7]
+            if c.g_pool[16384 + a] != 0 { tgt = c.ir_buf[b + 6] }
+            c.ir_buf[b] = OP_JMP
+            c.ir_buf[b + 3] = -1
+            c.ir_buf[b + 6] = tgt
+            c.ir_buf[b + 7] = 0
+        }
+    }
+}
+
+// Tail-Call Optimization: converts direct tail self-recursion into a slot-based loop
+private ir_opt_tco(*ctx.Ctx c, i64 fid) {
+    i64 fb = IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 pcnt = c.ir_buf[fb + 6]
+    i64 ret_ty = c.ir_buf[fb + 4]
+    if ic <= 2 or pcnt <= 0 or pcnt > 6 { return }
+    if types.ty_is_agg(c, ret_ty) { return }
+    i64 ps = c.ir_buf[fb + 5]
+    for p in 0..<pcnt {
+        if types.ty_is_agg(c, c.ir_buf[IB_PM_BASE + (ps + p) * 4 + 2]) { return }
+    }
+
+    // Check if there is at least one tail self-call (OP_CALL fid followed by OP_RET call.dst)
+    bool has_tail = false
+    for k in 0..<(ic - 1) {
+        i64 b0 = IB_IN_BASE + (is + k) * 8
+        i64 b1 = IB_IN_BASE + (is + k + 1) * 8
+        if c.ir_buf[b0] == OP_CALL and c.ir_buf[b0 + 6] == fid and c.ir_buf[b1] == OP_RET {
+            if ret_ty == types.T_VOID or c.ir_buf[b1 + 3] == c.ir_buf[b0 + 1] {
+                has_tail = true
+                break
+            }
+        }
+    }
+    if !has_tail { return }
+
+    // Check if every parameter p was promoted to a direct OP_PARAM -> OP_SLOT_STORE slot
+    // Store param_slot[p] in c.g_pool[50000 + p]
+    for p in 0..<pcnt { c.g_pool[50000 + p] = -1 }
+    i64 pro_end = 0
+    while pro_end < ic {
+        i64 b0 = IB_IN_BASE + (is + pro_end) * 8
+        i64 op0 = c.ir_buf[b0]
+        if op0 == OP_NOP {
+            pro_end += 1
+            continue
+        }
+        if op0 == OP_PARAM {
+            i64 p = c.ir_buf[b0 + 6]
+            i64 pv = c.ir_buf[b0 + 1]
+            // Look ahead past any NOPs for OP_SLOT_STORE of pv
+            i64 nxt = pro_end + 1
+            while nxt < ic and c.ir_buf[IB_IN_BASE + (is + nxt) * 8] == OP_NOP { nxt += 1 }
+            if nxt < ic and c.ir_buf[IB_IN_BASE + (is + nxt) * 8] == OP_SLOT_STORE and c.ir_buf[IB_IN_BASE + (is + nxt) * 8 + 3] == pv {
+                c.g_pool[50000 + p] = c.ir_buf[IB_IN_BASE + (is + nxt) * 8 + 6]
+                pro_end = nxt + 1
+                continue
+            }
+        }
+        break
+    }
+    bool all_promoted = true
+    for p in 0..<pcnt {
+        if c.g_pool[50000 + p] < 0 { all_promoted = false }
+    }
+
+    i64 tco_lbl = c.ir_buf[fb + 10]
+    c.ir_buf[fb + 10] = tco_lbl + 1
+    i64 new_is = c.ir_buf[IB_INST_CNT]
+    i64 vc = c.ir_buf[fb + 9]
+
+    if all_promoted {
+        // Reuse each parameter's promoted slot directly without loop copies.
+        for m in 0..<pro_end {
+            i64 mb = IB_IN_BASE + (is + m) * 8
+            i64 ni = ir_emit(c, c.ir_buf[mb], c.ir_buf[mb + 1], c.ir_buf[mb + 2], c.ir_buf[mb + 3], c.ir_buf[mb + 4])
+            ir_set_c_aux(c, ni, c.ir_buf[mb + 5], c.ir_buf[mb + 6], c.ir_buf[mb + 7])
+        }
+        i64 lidx = ir_emit(c, OP_LABEL, -1, types.T_VOID, -1, -1)
+        c.ir_buf[IB_IN_BASE + lidx * 8 + 6] = tco_lbl
+
+        i64 k = pro_end
+        while k < ic {
+            i64 b0 = IB_IN_BASE + (is + k) * 8
+            i64 op = c.ir_buf[b0]
+            if k + 1 < ic and op == OP_CALL and c.ir_buf[b0 + 6] == fid {
+                i64 b1 = IB_IN_BASE + (is + k + 1) * 8
+                if c.ir_buf[b1] == OP_RET and (ret_ty == types.T_VOID or c.ir_buf[b1 + 3] == c.ir_buf[b0 + 1]) {
+                    i64 as0 = c.ir_buf[b0 + 4]
+                    for p in 0..<pcnt {
+                        i64 pty = c.ir_buf[IB_PM_BASE + (ps + p) * 4 + 2]
+                        i64 av = c.ir_buf[IB_ARG_BASE + as0 + p]
+                        i64 si = ir_emit(c, OP_SLOT_STORE, -1, pty, av, -1)
+                        c.ir_buf[IB_IN_BASE + si * 8 + 6] = c.g_pool[50000 + p]
+                    }
+                    i64 ji = ir_emit(c, OP_JMP, -1, types.T_VOID, -1, -1)
+                    c.ir_buf[IB_IN_BASE + ji * 8 + 6] = tco_lbl
+                    k += 2
+                    continue
+                }
+            }
+            i64 ni = ir_emit(c, op, c.ir_buf[b0 + 1], c.ir_buf[b0 + 2], c.ir_buf[b0 + 3], c.ir_buf[b0 + 4])
+            ir_set_c_aux(c, ni, c.ir_buf[b0 + 5], c.ir_buf[b0 + 6], c.ir_buf[b0 + 7])
+            k += 1
+        }
+        c.ir_buf[fb + 7] = new_is
+        c.ir_buf[fb + 8] = c.ir_buf[IB_INST_CNT] - new_is
+        c.ir_buf[fb + 9] = vc
+        return
+    }
+
+    // Fallback when a param took its address: allocate fresh slots
+    i64 base_slot = c.ir_buf[fb + 15]
+    c.ir_buf[fb + 15] = base_slot + pcnt
+
+    for p in 0..<pcnt {
+        i64 pty = c.ir_buf[IB_PM_BASE + (ps + p) * 4 + 2]
+        i64 pv = vc
+        vc += 1
+        i64 idx1 = ir_emit(c, OP_PARAM, pv, pty, -1, -1)
+        c.ir_buf[IB_IN_BASE + idx1 * 8 + 6] = p
+        i64 idx2 = ir_emit(c, OP_SLOT_STORE, -1, pty, pv, -1)
+        c.ir_buf[IB_IN_BASE + idx2 * 8 + 6] = base_slot + p
+    }
+    i64 lidx = ir_emit(c, OP_LABEL, -1, types.T_VOID, -1, -1)
+    c.ir_buf[IB_IN_BASE + lidx * 8 + 6] = tco_lbl
+
+    i64 k = 0
+    while k < ic {
+        i64 b0 = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b0]
+        if op == OP_PARAM {
+            i64 p = c.ir_buf[b0 + 6]
+            i64 ni = ir_emit(c, OP_SLOT_LOAD, c.ir_buf[b0 + 1], c.ir_buf[b0 + 2], -1, -1)
+            c.ir_buf[IB_IN_BASE + ni * 8 + 6] = base_slot + p
+            k += 1
+            continue
+        }
+        if k + 1 < ic and op == OP_CALL and c.ir_buf[b0 + 6] == fid {
+            i64 b1 = IB_IN_BASE + (is + k + 1) * 8
+            if c.ir_buf[b1] == OP_RET and (ret_ty == types.T_VOID or c.ir_buf[b1 + 3] == c.ir_buf[b0 + 1]) {
+                i64 as0 = c.ir_buf[b0 + 4]
+                for p in 0..<pcnt {
+                    i64 pty = c.ir_buf[IB_PM_BASE + (ps + p) * 4 + 2]
+                    i64 av = c.ir_buf[IB_ARG_BASE + as0 + p]
+                    i64 si = ir_emit(c, OP_SLOT_STORE, -1, pty, av, -1)
+                    c.ir_buf[IB_IN_BASE + si * 8 + 6] = base_slot + p
+                }
+                i64 ji = ir_emit(c, OP_JMP, -1, types.T_VOID, -1, -1)
+                c.ir_buf[IB_IN_BASE + ji * 8 + 6] = tco_lbl
+                k += 2
+                continue
+            }
+        }
+        i64 ni = ir_emit(c, op, c.ir_buf[b0 + 1], c.ir_buf[b0 + 2], c.ir_buf[b0 + 3], c.ir_buf[b0 + 4])
+        ir_set_c_aux(c, ni, c.ir_buf[b0 + 5], c.ir_buf[b0 + 6], c.ir_buf[b0 + 7])
+        k += 1
+    }
+    c.ir_buf[fb + 7] = new_is
+    c.ir_buf[fb + 8] = c.ir_buf[IB_INST_CNT] - new_is
+    c.ir_buf[fb + 9] = vc
+}
+
+private scev_emit_half_mul(*ctx.Ctx c, i64 fb, i64 v_a, i64 v_b, i64 tmp_sl) {
+    // Computes (v_a * v_b) / 2 without intermediate overflow when one of v_a, v_b is even
+    i64 v_one = ir_const_i(c, types.T_I64, 1)
+    i64 v_zero = ir_const_i(c, types.T_I64, 0)
+    i64 v_bit = ir_new_val(c)
+    ir_emit(c, OP_AND, v_bit, types.T_I64, v_a, v_one)
+    i64 v_even = ir_new_val(c)
+    i64 i_ev = ir_emit(c, OP_CMP, v_even, types.T_I64, v_bit, v_zero)
+    c.ir_buf[IB_IN_BASE + i_ev * 8 + 6] = CMP_EQ
+
+    i64 l_ev = ir_new_lbl(c)
+    i64 l_od = ir_new_lbl(c)
+    i64 l_jn = ir_new_lbl(c)
+    ir_br(c, v_even, l_ev, l_od)
+
+    ir_label(c, l_ev)
+    i64 v_h1 = ir_new_val(c)
+    ir_emit(c, OP_SHR, v_h1, types.T_I64, v_a, v_one)
+    i64 v_t1 = ir_new_val(c)
+    ir_emit(c, OP_MUL, v_t1, types.T_I64, v_h1, v_b)
+    i64 i_s1 = ir_emit(c, OP_SLOT_STORE, -1, types.T_I64, v_t1, -1)
+    c.ir_buf[IB_IN_BASE + i_s1 * 8 + 6] = tmp_sl
+    ir_jmp(c, l_jn)
+
+    ir_label(c, l_od)
+    i64 v_h2 = ir_new_val(c)
+    ir_emit(c, OP_SHR, v_h2, types.T_I64, v_b, v_one)
+    i64 v_t2 = ir_new_val(c)
+    ir_emit(c, OP_MUL, v_t2, types.T_I64, v_a, v_h2)
+    i64 i_s2 = ir_emit(c, OP_SLOT_STORE, -1, types.T_I64, v_t2, -1)
+    c.ir_buf[IB_IN_BASE + i_s2 * 8 + 6] = tmp_sl
+
+    ir_label(c, l_jn)
+    i64 unused_fb = fb
+    if unused_fb < 0 { return }
+}
+
+private scev_emit_form_a(*ctx.Ctx c, i64 fb, i64 iv_sl, i64 acc_sl, i64 lim_val) {
+    // Params from c.g_pool[60000..60002]: cmp_op, t_lbl, exit_lbl
+    i64 cmp_op   = c.g_pool[60000]
+    i64 t_lbl    = c.g_pool[60001]
+    i64 exit_lbl = c.g_pool[60002]
+    ir_label(c, t_lbl)
+
+    i64 v_iv = ir_new_val(c)
+    i64 i1 = ir_emit(c, OP_SLOT_LOAD, v_iv, types.T_I64, -1, -1)
+    c.ir_buf[IB_IN_BASE + i1 * 8 + 6] = iv_sl
+
+    i64 v_cnt = ir_new_val(c)
+    ir_emit(c, OP_SUB, v_cnt, types.T_I64, lim_val, v_iv)
+    if cmp_op == CMP_LE {
+        i64 v_c1 = ir_const_i(c, types.T_I64, 1)
+        i64 v_cnt2 = ir_new_val(c)
+        ir_emit(c, OP_ADD, v_cnt2, types.T_I64, v_cnt, v_c1)
+        v_cnt = v_cnt2
+    }
+
+    i64 v_one = ir_const_i(c, types.T_I64, 1)
+    i64 v_cm1 = ir_new_val(c)
+    ir_emit(c, OP_SUB, v_cm1, types.T_I64, v_cnt, v_one)
+
+    i64 tmp_sl = c.ir_buf[fb + 15]
+    c.ir_buf[fb + 15] = tmp_sl + 1
+    scev_emit_half_mul(c, fb, v_cnt, v_cm1, tmp_sl)
+
+    i64 v_tri = ir_new_val(c)
+    i64 i_ltri = ir_emit(c, OP_SLOT_LOAD, v_tri, types.T_I64, -1, -1)
+    c.ir_buf[IB_IN_BASE + i_ltri * 8 + 6] = tmp_sl
+    i64 v_base = ir_new_val(c)
+    ir_emit(c, OP_MUL, v_base, types.T_I64, v_cnt, v_iv)
+    i64 v_delta = ir_new_val(c)
+    ir_emit(c, OP_ADD, v_delta, types.T_I64, v_base, v_tri)
+    i64 v_acc = ir_new_val(c)
+    i64 i_la = ir_emit(c, OP_SLOT_LOAD, v_acc, types.T_I64, -1, -1)
+    c.ir_buf[IB_IN_BASE + i_la * 8 + 6] = acc_sl
+    i64 v_nacc = ir_new_val(c)
+    ir_emit(c, OP_ADD, v_nacc, types.T_I64, v_acc, v_delta)
+    i64 i_sa = ir_emit(c, OP_SLOT_STORE, -1, types.T_I64, v_nacc, -1)
+    c.ir_buf[IB_IN_BASE + i_sa * 8 + 6] = acc_sl
+    i64 v_niv = ir_new_val(c)
+    ir_emit(c, OP_ADD, v_niv, types.T_I64, v_iv, v_cnt)
+    i64 i_siv = ir_emit(c, OP_SLOT_STORE, -1, types.T_I64, v_niv, -1)
+    c.ir_buf[IB_IN_BASE + i_siv * 8 + 6] = iv_sl
+    ir_jmp(c, exit_lbl)
+}
+
+private scev_emit_form_b(*ctx.Ctx c, i64 fb, i64 iv_sl, i64 acc_sl, i64 h_lbl) {
+    i64 v_n = ir_new_val(c)
+    i64 i_ln = ir_emit(c, OP_SLOT_LOAD, v_n, types.T_I64, -1, -1)
+    c.ir_buf[IB_IN_BASE + i_ln * 8 + 6] = iv_sl
+    i64 v_one = ir_const_i(c, types.T_I64, 1)
+    i64 v_zero = ir_const_i(c, types.T_I64, 0)
+    i64 v_np1 = ir_new_val(c)
+    ir_emit(c, OP_ADD, v_np1, types.T_I64, v_n, v_one)
+
+    i64 tmp_sl = c.ir_buf[fb + 15]
+    c.ir_buf[fb + 15] = tmp_sl + 1
+    scev_emit_half_mul(c, fb, v_n, v_np1, tmp_sl)
+
+    i64 v_tri = ir_new_val(c)
+    i64 i_ltri = ir_emit(c, OP_SLOT_LOAD, v_tri, types.T_I64, -1, -1)
+    c.ir_buf[IB_IN_BASE + i_ltri * 8 + 6] = tmp_sl
+    i64 v_acc = ir_new_val(c)
+    i64 i_la = ir_emit(c, OP_SLOT_LOAD, v_acc, types.T_I64, -1, -1)
+    c.ir_buf[IB_IN_BASE + i_la * 8 + 6] = acc_sl
+    i64 v_nacc = ir_new_val(c)
+    ir_emit(c, OP_ADD, v_nacc, types.T_I64, v_acc, v_tri)
+    i64 i_sa = ir_emit(c, OP_SLOT_STORE, -1, types.T_I64, v_nacc, -1)
+    c.ir_buf[IB_IN_BASE + i_sa * 8 + 6] = acc_sl
+    i64 i_siv = ir_emit(c, OP_SLOT_STORE, -1, types.T_I64, v_zero, -1)
+    c.ir_buf[IB_IN_BASE + i_siv * 8 + 6] = iv_sl
+    ir_jmp(c, h_lbl)
+}
+
+private ir_copy_range(*ctx.Ctx c, i64 is, i64 lo, i64 hi) {
+    i64 m = lo
+    while m < hi {
+        i64 mb = IB_IN_BASE + (is + m) * 8
+        i64 ni = ir_emit(c, c.ir_buf[mb], c.ir_buf[mb + 1], c.ir_buf[mb + 2], c.ir_buf[mb + 3], c.ir_buf[mb + 4])
+        ir_set_c_aux(c, ni, c.ir_buf[mb + 5], c.ir_buf[mb + 6], c.ir_buf[mb + 7])
+        m += 1
+    }
+}
+
+private i64 scev_is_iv_step(*ctx.Ctx c, i64 is, i64 h, i64 def_k, i64 sl) {
+    i64 db = IB_IN_BASE + (is + def_k) * 8
+    i64 op = c.ir_buf[db]
+    if op != OP_ADD and op != OP_SUB { return 0 }
+    i64 dak = c.g_pool[32768 + c.ir_buf[db + 3]]
+    i64 dbk = c.g_pool[32768 + c.ir_buf[db + 4]]
+    if dak <= h or dbk < 0 { return 0 }
+    if c.ir_buf[IB_IN_BASE + (is + dak) * 8] != OP_SLOT_LOAD { return 0 }
+    if c.ir_buf[IB_IN_BASE + (is + dak) * 8 + 6] != sl { return 0 }
+    if c.ir_buf[IB_IN_BASE + (is + dbk) * 8] != OP_CONST_I { return 0 }
+    if c.ir_buf[IB_IN_BASE + (is + dbk) * 8 + 6] != 1 { return 0 }
+    if op == OP_ADD { return 1 }
+    return -1
+}
+
+private bool scev_is_acc_add(*ctx.Ctx c, i64 is, i64 h, i64 def_k, i64 acc_sl, i64 iv_sl) {
+    i64 adb = IB_IN_BASE + (is + def_k) * 8
+    if c.ir_buf[adb] != OP_ADD { return false }
+    i64 aak = c.g_pool[32768 + c.ir_buf[adb + 3]]
+    i64 abk = c.g_pool[32768 + c.ir_buf[adb + 4]]
+    if aak <= h or abk <= h { return false }
+    i64 aab = IB_IN_BASE + (is + aak) * 8
+    i64 abb = IB_IN_BASE + (is + abk) * 8
+    if c.ir_buf[aab] != OP_SLOT_LOAD or c.ir_buf[abb] != OP_SLOT_LOAD { return false }
+    return (c.ir_buf[aab + 6] == acc_sl and c.ir_buf[abb + 6] == iv_sl) or (c.ir_buf[aab + 6] == iv_sl and c.ir_buf[abb + 6] == acc_sl)
+}
+
+// SCEV Closed-Form Gauss Series Reduction (Form A counting loops + Form B TCO countdown loops)
+private ir_opt_scev(*ctx.Ctx c, i64 fid) {
+    i64 fb = IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    if ic < 10 or vc >= 15000 { return }
+
+    for v in 0..<vc { c.g_pool[32768 + v] = -1 }
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 d = c.ir_buf[b + 1]
+        if c.ir_buf[b] != OP_NOP and d >= 0 and d < vc { c.g_pool[32768 + d] = k }
+    }
+
+    i64 h = 0
+    while h < ic {
+        i64 hb = IB_IN_BASE + (is + h) * 8
+        if c.ir_buf[hb] != OP_LABEL {
+            h += 1
+            continue
+        }
+        i64 h_lbl = c.ir_buf[hb + 6]
+        i64 back = -1
+        i64 j = h + 1
+        while j < ic {
+            i64 jb = IB_IN_BASE + (is + j) * 8
+            if c.ir_buf[jb] == OP_JMP and c.ir_buf[jb + 6] == h_lbl {
+                back = j
+                break
+            }
+            j += 1
+        }
+        if back < 0 or back - h > 28 {
+            h += 1
+            continue
+        }
+
+        bool clean = true
+        i64 br_idx = -1
+        i64 st_cnt = 0
+        i64 st0 = -1
+        i64 st1 = -1
+        i64 k = h + 1
+        while k < back {
+            i64 op = c.ir_buf[IB_IN_BASE + (is + k) * 8]
+            if op == OP_CALL or op == OP_CALL_EXT or op == OP_STORE or op == OP_MEMCPY or op == OP_MEMZERO or op == OP_PRINT or op == OP_TRAP or op == OP_BUILTIN or op == OP_BOUNDS or op == OP_SPAWN {
+                clean = false
+                break
+            }
+            if op == OP_BR {
+                if br_idx >= 0 {
+                    clean = false
+                    break
+                }
+                br_idx = k
+            }
+            if op == OP_SLOT_STORE {
+                if st_cnt == 0 { st0 = k }
+                elif st_cnt == 1 { st1 = k }
+                st_cnt += 1
+            }
+            k += 1
+        }
+        if !clean or br_idx < 0 or st_cnt != 2 {
+            h += 1
+            continue
+        }
+
+        i64 brb = IB_IN_BASE + (is + br_idx) * 8
+        i64 cond_v = c.ir_buf[brb + 3]
+        if cond_v < 0 or cond_v >= vc {
+            h += 1
+            continue
+        }
+        i64 cmp_k = c.g_pool[32768 + cond_v]
+        if cmp_k <= h or cmp_k >= br_idx {
+            h += 1
+            continue
+        }
+        i64 cmpb = IB_IN_BASE + (is + cmp_k) * 8
+        if c.ir_buf[cmpb] != OP_CMP or c.ir_buf[cmpb + 2] != types.T_I64 {
+            h += 1
+            continue
+        }
+        i64 cmp_op = c.ir_buf[cmpb + 6]
+        i64 cmp_a = c.ir_buf[cmpb + 3]
+        i64 cmp_b = c.ir_buf[cmpb + 4]
+
+        i64 s0b = IB_IN_BASE + (is + st0) * 8
+        i64 s1b = IB_IN_BASE + (is + st1) * 8
+        if c.ir_buf[s0b + 2] != types.T_I64 or c.ir_buf[s1b + 2] != types.T_I64 {
+            h += 1
+            continue
+        }
+        i64 sl0 = c.ir_buf[s0b + 6]
+        i64 sl1 = c.ir_buf[s1b + 6]
+        i64 d0 = c.g_pool[32768 + c.ir_buf[s0b + 3]]
+        i64 d1 = c.g_pool[32768 + c.ir_buf[s1b + 3]]
+        if sl0 == sl1 or d0 <= br_idx or d1 <= br_idx {
+            h += 1
+            continue
+        }
+
+        i64 iv_sl = -1
+        i64 acc_sl = -1
+        i64 acc_d = -1
+        i64 iv_step = scev_is_iv_step(c, is, h, d0, sl0)
+        if iv_step != 0 {
+            iv_sl = sl0
+            acc_sl = sl1
+            acc_d = d1
+        } else {
+            iv_step = scev_is_iv_step(c, is, h, d1, sl1)
+            if iv_step != 0 {
+                iv_sl = sl1
+                acc_sl = sl0
+                acc_d = d0
+            }
+        }
+        if iv_step == 0 or !scev_is_acc_add(c, is, h, acc_d, acc_sl, iv_sl) {
+            h += 1
+            continue
+        }
+
+        i64 cak = c.g_pool[32768 + cmp_a]
+        if cak <= h or c.ir_buf[IB_IN_BASE + (is + cak) * 8] != OP_SLOT_LOAD or c.ir_buf[IB_IN_BASE + (is + cak) * 8 + 6] != iv_sl {
+            h += 1
+            continue
+        }
+
+        i64 form = 0
+        i64 cbk = c.g_pool[32768 + cmp_b]
+        if iv_step == 1 and (cmp_op == CMP_LT or cmp_op == CMP_LE) {
+            if cbk >= 0 and cbk < h { form = 1 }
+            elif cbk > h and cbk < br_idx and c.ir_buf[IB_IN_BASE + (is + cbk) * 8] == OP_SLOT_LOAD {
+                i64 lsl = c.ir_buf[IB_IN_BASE + (is + cbk) * 8 + 6]
+                if lsl != iv_sl and lsl != acc_sl { form = 1 }
+            }
+        } elif iv_step == -1 and cmp_op == CMP_EQ {
+            if cbk >= 0 and c.ir_buf[IB_IN_BASE + (is + cbk) * 8] == OP_CONST_I and c.ir_buf[IB_IN_BASE + (is + cbk) * 8 + 6] == 0 {
+                form = 2
+            }
+        }
+        if form == 0 {
+            h += 1
+            continue
+        }
+
+        i64 new_is = c.ir_buf[IB_INST_CNT]
+        c.ir_buf[IB_CUR_VCNT] = vc
+        c.ir_buf[IB_CUR_LCNT] = c.ir_buf[fb + 10]
+        ir_copy_range(c, is, 0, br_idx + 1)
+
+        if form == 1 {
+            c.g_pool[60000] = cmp_op
+            c.g_pool[60001] = c.ir_buf[brb + 6]
+            c.g_pool[60002] = c.ir_buf[brb + 7]
+            scev_emit_form_a(c, fb, iv_sl, acc_sl, cmp_b)
+        } else {
+            i64 f_lbl = c.ir_buf[brb + 7]
+            i64 f_pos = -1
+            i64 fm = br_idx + 1
+            while fm < back {
+                i64 mb = IB_IN_BASE + (is + fm) * 8
+                if c.ir_buf[mb] == OP_LABEL and c.ir_buf[mb + 6] == f_lbl {
+                    f_pos = fm
+                    break
+                }
+                fm += 1
+            }
+            if f_pos < 0 {
+                c.ir_buf[IB_INST_CNT] = new_is
+                h += 1
+                continue
+            }
+            ir_copy_range(c, is, br_idx + 1, f_pos + 1)
+            scev_emit_form_b(c, fb, iv_sl, acc_sl, h_lbl)
+        }
+
+        ir_copy_range(c, is, back + 1, ic)
+        c.ir_buf[fb + 7] = new_is
+        c.ir_buf[fb + 8] = c.ir_buf[IB_INST_CNT] - new_is
+        c.ir_buf[fb + 9] = c.ir_buf[IB_CUR_VCNT]
+        c.ir_buf[fb + 10] = c.ir_buf[IB_CUR_LCNT]
+        return
+    }
+}
+
+private ir_opt_dce(*ctx.Ctx c, i64 fid) {
+    i64 fb = IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    if ic <= 0 or vc >= 16000 { return }
+
+    for v in 0..<vc { c.g_pool[v] = 0 }
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == OP_NOP { continue }
+        if op == OP_CALL or op == OP_CALL_EXT {
+            if op == OP_CALL and c.ir_buf[b + 3] >= 0 { c.g_pool[c.ir_buf[b + 3]] += 1 }
+            i64 as0 = c.ir_buf[b + 4]
+            i64 ac0 = c.ir_buf[b + 5]
+            for j in 0..<ac0 {
+                i64 av = c.ir_buf[IB_ARG_BASE + as0 + j]
+                if av >= 0 and av < vc { c.g_pool[av] += 1 }
+            }
+        } else {
+            if c.ir_buf[b + 3] >= 0 and c.ir_buf[b + 3] < vc { c.g_pool[c.ir_buf[b + 3]] += 1 }
+            if c.ir_buf[b + 4] >= 0 and c.ir_buf[b + 4] < vc { c.g_pool[c.ir_buf[b + 4]] += 1 }
+            if c.ir_buf[b + 5] >= 0 and c.ir_buf[b + 5] < vc { c.g_pool[c.ir_buf[b + 5]] += 1 }
+        }
+    }
+
+    for k in 0..<ic {
+        i64 b = IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        bool pure = (op == OP_CONST_I or op == OP_CONST_F or op == OP_PTR_OFF or op == OP_PTR_ADD or op == OP_AND or op == OP_OR or op == OP_XOR or op == OP_SHL or op == OP_SHR or op == OP_NOT or op == OP_BITNOT or op == OP_CMP or op == OP_CAST or op == OP_SLOT_LOAD)
+        if pure and dst >= 0 and dst < vc and c.g_pool[dst] == 0 {
+            c.ir_buf[b] = OP_NOP
+        }
+    }
+}
+
+ir_optimize_all(*ctx.Ctx c) {
+    i64 n = c.ir_buf[IB_FN_CNT]
+    for fid in 0..<n {
+        i64 fb = IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 { continue }
+        if (fl & 16) == 0 { continue }
+        ir_opt_promote_allocas(c, fid)
+        ir_opt_tco(c, fid)
+        ir_opt_const_fold(c, fid)
+        ir_opt_scev(c, fid)
+        ir_opt_const_fold(c, fid)
+        ir_opt_dce(c, fid)
+    }
+}
+
+// ===== Textual SSA IR Dumper (--ir) =====
+
+private ir_op_name(*ctx.Ctx c, i64 op) {
+    if op == OP_CONST_I     { ctx.out_str(c, "const_i") }
+    if op == OP_CONST_F     { ctx.out_str(c, "const_f") }
+    if op == OP_CONST_STR   { ctx.out_str(c, "const_str") }
+    if op == OP_ALLOCA      { ctx.out_str(c, "alloca") }
+    if op == OP_LOAD        { ctx.out_str(c, "load") }
+    if op == OP_STORE       { ctx.out_str(c, "store") }
+    if op == OP_MEMCPY      { ctx.out_str(c, "memcpy") }
+    if op == OP_MEMZERO     { ctx.out_str(c, "memzero") }
+    if op == OP_PTR_ADD     { ctx.out_str(c, "ptr_add") }
+    if op == OP_PTR_OFF     { ctx.out_str(c, "ptr_off") }
+    if op == OP_PARAM       { ctx.out_str(c, "param") }
+    if op == OP_SRET_PTR    { ctx.out_str(c, "sret_ptr") }
+    if op == OP_ADD         { ctx.out_str(c, "add") }
+    if op == OP_SUB         { ctx.out_str(c, "sub") }
+    if op == OP_MUL         { ctx.out_str(c, "mul") }
+    if op == OP_DIV         { ctx.out_str(c, "div") }
+    if op == OP_MOD         { ctx.out_str(c, "mod") }
+    if op == OP_AND         { ctx.out_str(c, "and") }
+    if op == OP_OR          { ctx.out_str(c, "or") }
+    if op == OP_XOR         { ctx.out_str(c, "xor") }
+    if op == OP_SHL         { ctx.out_str(c, "shl") }
+    if op == OP_SHR         { ctx.out_str(c, "shr") }
+    if op == OP_NEG         { ctx.out_str(c, "neg") }
+    if op == OP_NOT         { ctx.out_str(c, "not") }
+    if op == OP_BITNOT      { ctx.out_str(c, "bitnot") }
+    if op == OP_CMP         { ctx.out_str(c, "cmp") }
+    if op == OP_CAST        { ctx.out_str(c, "cast") }
+    if op == OP_LABEL       { ctx.out_str(c, "label") }
+    if op == OP_JMP         { ctx.out_str(c, "jmp") }
+    if op == OP_BR          { ctx.out_str(c, "br") }
+    if op == OP_RET         { ctx.out_str(c, "ret") }
+    if op == OP_TRAP        { ctx.out_str(c, "trap") }
+    if op == OP_CALL        { ctx.out_str(c, "call") }
+    if op == OP_CALL_EXT    { ctx.out_str(c, "call_ext") }
+    if op == OP_STR_EQ      { ctx.out_str(c, "str_eq") }
+    if op == OP_PRINT       { ctx.out_str(c, "print") }
+    if op == OP_BUILTIN     { ctx.out_str(c, "builtin") }
+    if op == OP_BOUNDS      { ctx.out_str(c, "bounds") }
+    if op == OP_SLOT_LOAD   { ctx.out_str(c, "slot_load") }
+    if op == OP_SLOT_STORE  { ctx.out_str(c, "slot_store") }
+    if op == OP_SPAWN       { ctx.out_str(c, "spawn") }
+}
+
+ir_dump_all(*ctx.Ctx c) {
+    c.g_out_len = 0
+    i64 n = c.ir_buf[IB_FN_CNT]
+    for fid in 0..<n {
+        i64 fb = IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 16) == 0 { continue }
+        ctx.out_str(c, "fn ")
+        ctx.out_span(c, c.ir_buf[fb], c.ir_buf[fb + 1])
+        ctx.out_str(c, "() {\n")
+        i64 is = c.ir_buf[fb + 7]
+        i64 ic = c.ir_buf[fb + 8]
+        for k in 0..<ic {
+            i64 b = IB_IN_BASE + (is + k) * 8
+            i64 op = c.ir_buf[b]
+            if op == OP_NOP { continue }
+            if op == OP_LABEL {
+                ctx.out_str(c, "L")
+                ctx.out_i64(c, c.ir_buf[b + 6])
+                ctx.out_str(c, ":\n")
+                continue
+            }
+            ctx.out_str(c, "  ")
+            if c.ir_buf[b + 1] >= 0 {
+                ctx.out_str(c, "v")
+                ctx.out_i64(c, c.ir_buf[b + 1])
+                ctx.out_str(c, " = ")
+            }
+            ir_op_name(c, op)
+            if c.ir_buf[b + 3] >= 0 {
+                ctx.out_str(c, " v")
+                ctx.out_i64(c, c.ir_buf[b + 3])
+            }
+            if op != OP_CALL and op != OP_CALL_EXT and c.ir_buf[b + 4] >= 0 {
+                ctx.out_str(c, ", v")
+                ctx.out_i64(c, c.ir_buf[b + 4])
+            }
+            if op == OP_CONST_I or op == OP_SLOT_LOAD or op == OP_SLOT_STORE or op == OP_JMP or op == OP_TRAP {
+                ctx.out_str(c, " #")
+                ctx.out_i64(c, c.ir_buf[b + 6])
+            } elif op == OP_BR {
+                ctx.out_str(c, " ? L")
+                ctx.out_i64(c, c.ir_buf[b + 6])
+                ctx.out_str(c, " : L")
+                ctx.out_i64(c, c.ir_buf[b + 7])
+            }
+            ctx.out_u8(c, 10)
+        }
+        ctx.out_str(c, "}\n\n")
+    }
+    bool ok = fs.write_file("/dev/stdout", ascii(c.g_out[0..<c.g_out_len]))
+    if !ok { return }
+}

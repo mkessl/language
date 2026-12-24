@@ -1,0 +1,490 @@
+// Shared compiler context, constants, and byte-buffer helpers.
+
+import os
+
+// Token kinds
+const i64 TK_EOF       = 0
+const i64 TK_NL        = 1
+const i64 TK_IDENT     = 2
+const i64 TK_INT       = 3
+const i64 TK_STR       = 4
+const i64 TK_FLOAT     = 5
+const i64 TK_IMPORT    = 10
+const i64 TK_CONST     = 11
+const i64 TK_STRUCT    = 12
+const i64 TK_ENUM      = 13
+const i64 TK_PRIVATE   = 14
+const i64 TK_IF        = 15
+const i64 TK_ELIF      = 16
+const i64 TK_ELSE      = 17
+const i64 TK_WHILE     = 18
+const i64 TK_FOR       = 19
+const i64 TK_IN        = 20
+const i64 TK_BREAK     = 21
+const i64 TK_CONTINUE  = 22
+const i64 TK_RETURN    = 23
+const i64 TK_AND       = 24
+const i64 TK_OR        = 25
+const i64 TK_TRUE      = 26
+const i64 TK_FALSE     = 27
+const i64 TK_EXTERN    = 28
+const i64 TK_TYPE      = 29
+const i64 TK_UNION     = 60
+const i64 TK_SWITCH    = 61
+const i64 TK_NONE      = 62
+const i64 TK_PLUS      = 30
+const i64 TK_MINUS     = 31
+const i64 TK_STAR      = 32
+const i64 TK_SLASH     = 33
+const i64 TK_PERCENT   = 34
+const i64 TK_AMP       = 35
+const i64 TK_PIPE      = 36
+const i64 TK_CARET     = 37
+const i64 TK_TILDE     = 38
+const i64 TK_SHL       = 39
+const i64 TK_SHR       = 40
+const i64 TK_BANG      = 41
+const i64 TK_EQ        = 42
+const i64 TK_NE        = 43
+const i64 TK_LT        = 44
+const i64 TK_LE        = 45
+const i64 TK_GT        = 46
+const i64 TK_GE        = 47
+const i64 TK_ASSIGN    = 48
+const i64 TK_PLUS_EQ   = 49
+const i64 TK_MINUS_EQ  = 50
+const i64 TK_DOT       = 51
+const i64 TK_DOTDOT_LT = 52
+const i64 TK_COMMA     = 53
+const i64 TK_LPAREN    = 54
+const i64 TK_RPAREN    = 55
+const i64 TK_LBRACE    = 56
+const i64 TK_RBRACE    = 57
+const i64 TK_LBRACKET  = 58
+const i64 TK_RBRACKET  = 59
+const i64 TK_PLUS_WRAP  = 63
+const i64 TK_MINUS_WRAP = 64
+const i64 TK_STAR_WRAP  = 65
+const i64 TK_STAR_EQ    = 66
+const i64 TK_SLASH_EQ   = 67
+const i64 TK_DOTDOT     = 68
+const i64 TK_QUESTION   = 69
+const i64 TK_QQ         = 70
+
+// Target architectures & OSes
+const i64 ARCH_X86_64       = 0
+const i64 ARCH_ARM64        = 1
+const i64 ARCH_RISCV64      = 2
+const i64 ARCH_WASM64       = 3
+const i64 OS_LINUX          = 0
+const i64 OS_WINDOWS        = 1
+const i64 OS_WASI           = 2
+const i64 OS_FREESTANDING   = 3
+
+// Type tags (0..11 built-in; 100+id = struct; 200+id = *struct)
+const i64 TY_VOID      = 0
+const i64 TY_I64       = 1
+const i64 TY_U64       = 2
+const i64 TY_U8        = 3
+const i64 TY_BOOL      = 4
+const i64 TY_ASCII     = 5
+const i64 TY_SLICE_U8  = 6
+const i64 TY_SLICE_I64 = 7
+const i64 TY_ARENA     = 8
+const i64 TY_PTR_ARENA = 9
+const i64 TY_PTR_I64   = 10
+const i64 TY_PTR_U8    = 11
+
+// x86-64 registers
+const i64 RAX = 0
+const i64 RCX = 1
+const i64 RDX = 2
+const i64 RBX = 3
+const i64 RSP = 4
+const i64 RBP = 5
+const i64 RSI = 6
+const i64 RDI = 7
+const i64 R8  = 8
+const i64 R9  = 9
+const i64 R10 = 10
+const i64 R11 = 11
+const i64 R12 = 12
+const i64 R13 = 13
+const i64 R14 = 14
+const i64 R15 = 15
+
+// x86-64 condition codes
+const i64 CC_B  = 2
+const i64 CC_AE = 3
+const i64 CC_E  = 4
+const i64 CC_NE = 5
+const i64 CC_BE = 6
+const i64 CC_A  = 7
+const i64 CC_L  = 12
+const i64 CC_GE = 13
+const i64 CC_LE = 14
+const i64 CC_G  = 15
+
+struct Ctx {
+    // Unified multi-file source pool and module directory
+    []u8  src
+    i64   src_len
+    []u8  dir_buf
+    i64   dir_len
+    []u8  path_buf
+    []u8  mod_names
+    []i64 mod_noff
+    []i64 mod_nlen
+    i64   mod_cnt
+    i64   cur_mod
+
+    // Token stream across all loaded modules
+    []i64 tk_kind
+    []i64 tk_off
+    []i64 tk_len
+    []i64 tk_val
+    []i64 tk_mod
+    i64   tk_cnt
+    i64   pos
+
+    // Machine code and read-only data buffers
+    []u8  code
+    i64   code_len
+    []u8  rodata
+    i64   ro_len
+
+    // Module-scoped constants & enums
+    []i64 cn_off
+    []i64 cn_len
+    []i64 cn_mod
+    []i64 cn_val
+    []i64 cn_priv
+    i64   cn_cnt
+
+    // Module-scoped structs and fields
+    []i64 st_off
+    []i64 st_len
+    []i64 st_mod
+    []i64 st_size
+    []i64 st_fstart
+    []i64 st_fcount
+    []i64 st_priv
+    i64   st_cnt
+    []i64 fl_off
+    []i64 fl_len
+    []i64 fl_ty
+    []i64 fl_byte_off
+    i64   fl_cnt
+
+    // Module-scoped functions and parameter types
+    []i64 fn_off
+    []i64 fn_len
+    []i64 fn_mod
+    []i64 fn_ret
+    []i64 fn_pstart
+    []i64 fn_pcount
+    []i64 fn_code_off
+    []i64 fn_tok_pos
+    []i64 fn_priv
+    i64   fn_cnt
+    i64   main_fn_id
+    []i64 pm_ty
+    i64   pm_cnt
+
+    // Current function frame & locals
+    []i64 lc_off
+    []i64 lc_len
+    []i64 lc_ty
+    []i64 lc_rbp
+    i64   lc_cnt
+    i64   frame_sz
+    i64   cur_ret_ty
+    i64   sret_rbp
+
+    // Relocation fixup tables
+    []i64 cf_patch
+    []i64 cf_fn
+    i64   cf_cnt
+    []i64 rf_patch
+    []i64 rf_ro
+    i64   rf_cnt
+    []i64 bf_patch
+    []i64 bf_off
+    i64   bf_cnt
+
+    // Control-flow patch stacks
+    []i64 brk_patch
+    i64   brk_cnt
+    []i64 cnt_target
+    i64   loop_depth
+    []i64 if_ep
+    i64   if_cnt
+
+    // Runtime helper entry offsets
+    i64 rt_start
+    i64 rt_write
+    i64 rt_panic
+    i64 rt_print_u64
+    i64 rt_print_i64
+    i64 rt_print_bool
+    i64 rt_print_f64
+    i64 rt_str_eq
+    i64 rt_arena_create
+    i64 rt_arena_destroy
+    i64 rt_arena_alloc
+    i64 rt_fs_read_file
+    i64 rt_fs_write_file
+    i64 rt_fs_write_exec
+    i64 rt_os_argc
+    i64 rt_os_arg
+    i64 rt_os_exit
+    i64 rt_os_run
+    i64 rt_time_now_ns
+    i64 ro_nl
+    i64 ro_space
+
+    // Extended compiler state: flags, target, GPU/IR/tools scratch pools
+    i64   no_checks
+    i64   target_arch
+    i64   target_os
+    i64   show_time
+    i64   dump_ir
+    []i64 g_pool
+    []u8  g_out
+    i64   g_out_len
+    []u8  g_sec
+    []i64 ir_buf
+    i64   ir_len
+    []i64 ty_buf
+    i64   ty_cnt
+}
+
+fail(ascii msg) {
+    println("lang error:", msg)
+    os.exit(1)
+}
+
+bool span_eq(*Ctx c, i64 off1, i64 len1, i64 off2, i64 len2) {
+    if len1 != len2 { return false }
+    for i in 0..<len1 {
+        if c.src[off1 + i] != c.src[off2 + i] { return false }
+    }
+    return true
+}
+
+bool span_eq_str(*Ctx c, i64 off, i64 len, ascii lit) {
+    if len != i64(lit.len) { return false }
+    for i in 0..<len {
+        if c.src[off + i] != u8(lit[i]) { return false }
+    }
+    return true
+}
+
+bool tok_is_str(*Ctx c, i64 tidx, ascii lit) {
+    return span_eq_str(c, c.tk_off[tidx], c.tk_len[tidx], lit)
+}
+
+e8(*Ctx c, i64 b) {
+    c.code[c.code_len] = u8(b & 255)
+    c.code_len += 1
+}
+
+e32(*Ctx c, i64 v) {
+    e8(c, v & 255)
+    e8(c, (v >> 8) & 255)
+    e8(c, (v >> 16) & 255)
+    e8(c, (v >> 24) & 255)
+}
+
+e64(*Ctx c, i64 v) {
+    e32(c, v & 0xFFFFFFFF)
+    e32(c, (v >> 32) & 0xFFFFFFFF)
+}
+
+patch32(*Ctx c, i64 off, i64 v) {
+    c.code[off]     = u8(v & 255)
+    c.code[off + 1] = u8((v >> 8) & 255)
+    c.code[off + 2] = u8((v >> 16) & 255)
+    c.code[off + 3] = u8((v >> 24) & 255)
+}
+
+patch_rel32(*Ctx c, i64 patch_off, i64 target) {
+    i64 rel = target - (patch_off + 4)
+    patch32(c, patch_off, rel)
+}
+
+i64 ro_add_str(*Ctx c, ascii s) {
+    i64 off = c.ro_len
+    i64 n = i64(s.len)
+    for i in 0..<n {
+        c.rodata[c.ro_len] = u8(s[i])
+        c.ro_len += 1
+    }
+    return off
+}
+
+i64 ro_add_cstr(*Ctx c, ascii s) {
+    i64 off = ro_add_str(c, s)
+    c.rodata[c.ro_len] = u8(0)
+    c.ro_len += 1
+    return off
+}
+
+out_u8(*Ctx c, i64 b) {
+    c.g_out[c.g_out_len] = u8(b & 255)
+    c.g_out_len += 1
+}
+
+out_u32(*Ctx c, i64 v) {
+    out_u8(c, v & 255)
+    out_u8(c, (v >> 8) & 255)
+    out_u8(c, (v >> 16) & 255)
+    out_u8(c, (v >> 24) & 255)
+}
+
+out_str(*Ctx c, ascii s) {
+    i64 n = i64(s.len)
+    for i in 0..<n {
+        c.g_out[c.g_out_len] = u8(s[i])
+        c.g_out_len += 1
+    }
+}
+
+out_span(*Ctx c, i64 off, i64 len) {
+    for i in 0..<len {
+        c.g_out[c.g_out_len] = c.src[off + i]
+        c.g_out_len += 1
+    }
+}
+
+out_i64(*Ctx c, i64 v) {
+    if v == 0 {
+        out_u8(c, 48)
+        return
+    }
+    if v < 0 {
+        out_u8(c, 45)
+        v = 0 - v
+    }
+    i64 start = c.g_out_len
+    while v > 0 {
+        out_u8(c, 48 + (v % 10))
+        v = v / 10
+    }
+    i64 lo = start
+    i64 hi = c.g_out_len - 1
+    while lo < hi {
+        i64 tmp = i64(c.g_out[lo])
+        c.g_out[lo] = c.g_out[hi]
+        c.g_out[hi] = u8(tmp)
+        lo += 1
+        hi -= 1
+    }
+}
+
+out_hex_n(*Ctx c, i64 v, i64 digits) {
+    i64 shift = (digits - 1) * 4
+    while shift >= 0 {
+        i64 nib = (v >> shift) & 15
+        if nib < 10 { out_u8(c, 48 + nib) }
+        else        { out_u8(c, 87 + nib) }
+        shift -= 4
+    }
+}
+
+// Pure-integer decimal float -> IEEE-754 f64 bit encoder (zero float ops needed in lang0)
+// Handles normal decimal literals like 0.0, 1.5, 2.25, 3.14159, 0.5, 81.0 cleanly.
+i64 parse_f64_bits(*Ctx c, i64 off, i64 len) {
+    i64 i = off
+    i64 end = off + len
+    i64 int_p = 0
+    i64 frac_p = 0
+    i64 frac_div = 1
+    bool in_frac = false
+    while i < end {
+        i64 ch = i64(c.src[i])
+        if ch == 95 {
+            i += 1
+        } elif ch == 46 {
+            in_frac = true
+            i += 1
+        } elif ch >= 48 and ch <= 57 {
+            i64 d = ch - 48
+            if !in_frac {
+                int_p = int_p * 10 + d
+            } else {
+                if frac_div < 1000000000000000 {
+                    frac_p = frac_p * 10 + d
+                    frac_div = frac_div * 10
+                }
+            }
+            i += 1
+        } else {
+            break
+        }
+    }
+    if int_p == 0 and frac_p == 0 { return 0 }
+    // Convert (int_p + frac_p / frac_div) into 53-bit significand + exponent
+    i64 exp = 0
+    i64 mant = 0
+    if int_p > 0 {
+        i64 msb = 0
+        i64 t = int_p
+        while t > 1 {
+            t = t >> 1
+            msb += 1
+        }
+        exp = msb
+        i64 rem_bits = 52 - msb
+        mant = int_p << rem_bits
+        i64 fp = frac_p
+        i64 b = rem_bits - 1
+        while b >= 0 {
+            fp = fp * 2
+            if fp >= frac_div {
+                mant = mant | (1 << b)
+                fp = fp - frac_div
+            }
+            b -= 1
+        }
+        // Round to nearest
+        if fp * 2 >= frac_div { mant += 1 }
+    } else {
+        i64 fp = frac_p
+        exp = -1
+        while fp * 2 < frac_div {
+            fp = fp * 2
+            exp -= 1
+        }
+        fp = fp * 2 - frac_div
+        mant = 1 << 52
+        i64 b = 51
+        while b >= 0 {
+            fp = fp * 2
+            if fp >= frac_div {
+                mant = mant | (1 << b)
+                fp = fp - frac_div
+            }
+            b -= 1
+        }
+        if fp * 2 >= frac_div { mant += 1 }
+    }
+    if mant >= (1 << 53) {
+        mant = mant >> 1
+        exp += 1
+    }
+    i64 biased = exp + 1023
+    return (biased << 52) | (mant & 0xFFFFFFFFFFFFF)
+}
+
+i64 f64_to_f32_bits(i64 f64_bits) {
+    if f64_bits == 0 { return 0 }
+    i64 sign = (f64_bits >> 63) & 1
+    i64 exp64 = (f64_bits >> 52) & 2047
+    i64 mant64 = f64_bits & 0xFFFFFFFFFFFFF
+    i64 exp32 = exp64 - 1023 + 127
+    if exp32 <= 0 { return sign << 31 }
+    if exp32 >= 255 { return (sign << 31) | (255 << 23) }
+    i64 mant32 = mant64 >> 29
+    return (sign << 31) | (exp32 << 23) | mant32
+}

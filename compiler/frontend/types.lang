@@ -1,0 +1,486 @@
+// Interned type table and struct/union layout computation.
+
+import frontend/ctx
+
+// Layout bases inside c.ty_buf (131072 i64s):
+//   [0..15]          counters
+//   [1024..33791]    Type Table (4096 x 8): [kind, size, align, elem_or_def, extra1, extra2, noff, nlen]
+//   [33792..41983]   Struct Defs (512 x 16): [noff, nlen, mod, priv, fstart, fcnt, sz, al, tp_s, tp_c, tok, is_inst, orig, ta_s, ta_c, ty_id]
+//   [41984..58367]   Struct Fields (4096 x 4): [noff, nlen, ty_id, byte_off]
+//   [58368..62463]   Enum Defs (512 x 8): [noff, nlen, mod, priv, vstart, vcnt, ty_id, 0]
+//   [62464..70655]   Enum Variants (2048 x 4): [noff, nlen, val, 0]
+//   [70656..78847]   Union Defs (512 x 16): [noff, nlen, mod, priv, vstart, vcnt, sz, al, tp_s, tp_c, tok, is_inst, orig, ta_s, ta_c, ty_id]
+//   [78848..87039]   Union Variants (2048 x 4): [noff, nlen, payload_ty, tag]
+//   [87040..91135]   Distinct Defs (512 x 8): [noff, nlen, mod, priv, under_ty, ty_id, 0, 0]
+//   [91136..107519]  Type Param / Arg Pool (4096 x 4): [off_or_ty, len, 0, 0]
+//   [107520..115711] Active Type Param Env (512 x 4): [noff, nlen, bound_ty, 0]
+//   [115712..131071] Constants (1920 x 8): [noff, nlen, mod, priv, ty_id, val, tok, 0]
+
+const i64 TB_TY_CNT   = 0
+const i64 TB_ST_CNT   = 1
+const i64 TB_FL_CNT   = 2
+const i64 TB_EN_CNT   = 3
+const i64 TB_EV_CNT   = 4
+const i64 TB_UN_CNT   = 5
+const i64 TB_UV_CNT   = 6
+const i64 TB_DT_CNT   = 7
+const i64 TB_TP_CNT   = 8
+const i64 TB_ENV_CNT  = 10
+const i64 TB_CN_CNT   = 11
+
+const i64 TB_TY_BASE  = 1024
+const i64 TB_ST_BASE  = 33792
+const i64 TB_FL_BASE  = 41984
+const i64 TB_EN_BASE  = 58368
+const i64 TB_EV_BASE  = 62464
+const i64 TB_UN_BASE  = 70656
+const i64 TB_UV_BASE  = 78848
+const i64 TB_DT_BASE  = 87040
+const i64 TB_TP_BASE  = 91136
+const i64 TB_ENV_BASE = 107520
+const i64 TB_CN_BASE  = 115712
+
+// Fixed primitive TypeIds (0..15)
+const i64 T_VOID     = 0
+const i64 T_I8       = 1
+const i64 T_I16      = 2
+const i64 T_I32      = 3
+const i64 T_I64      = 4
+const i64 T_U8       = 5
+const i64 T_U16      = 6
+const i64 T_U32      = 7
+const i64 T_U64      = 8
+const i64 T_F32      = 9
+const i64 T_F64      = 10
+const i64 T_BOOL     = 11
+const i64 T_ASCII    = 12
+const i64 T_UTF32    = 13
+const i64 T_ARENA    = 14
+const i64 T_NONE     = 15
+
+// Type kinds
+const i64 TYK_VOID     = 0
+const i64 TYK_INT      = 1
+const i64 TYK_UINT     = 2
+const i64 TYK_FLOAT    = 3
+const i64 TYK_BOOL     = 4
+const i64 TYK_ASCII    = 5
+const i64 TYK_UTF32    = 6
+const i64 TYK_ARENA    = 7
+const i64 TYK_PTR      = 8
+const i64 TYK_SLICE    = 9
+const i64 TYK_ARRAY    = 10
+const i64 TYK_STRUCT   = 11
+const i64 TYK_ENUM     = 12
+const i64 TYK_UNION    = 13
+const i64 TYK_DISTINCT = 14
+const i64 TYK_OPT      = 15
+const i64 TYK_RESULT   = 16
+const i64 TYK_NONE_T   = 17
+
+i64 ty_align_up(i64 n, i64 al) {
+    if al <= 1 { return n }
+    return (n + al - 1) & (0 - al)
+}
+
+private ty_set(*ctx.Ctx c, i64 id, i64 kind, i64 sz, i64 al, i64 elem) {
+    i64 b = TB_TY_BASE + id * 8
+    c.ty_buf[b]     = kind
+    c.ty_buf[b + 1] = sz
+    c.ty_buf[b + 2] = al
+    c.ty_buf[b + 3] = elem
+    c.ty_buf[b + 4] = 0
+    c.ty_buf[b + 5] = 0
+    c.ty_buf[b + 6] = 0
+    c.ty_buf[b + 7] = 0
+}
+
+ty_init(*ctx.Ctx c) {
+    for i in 0..<16 { c.ty_buf[i] = 0 }
+    ty_set(c, T_VOID,  TYK_VOID,   0,  1, 0)
+    ty_set(c, T_I8,    TYK_INT,    1,  1, 0)
+    ty_set(c, T_I16,   TYK_INT,    2,  2, 0)
+    ty_set(c, T_I32,   TYK_INT,    4,  4, 0)
+    ty_set(c, T_I64,   TYK_INT,    8,  8, 0)
+    ty_set(c, T_U8,    TYK_UINT,   1,  1, 0)
+    ty_set(c, T_U16,   TYK_UINT,   2,  2, 0)
+    ty_set(c, T_U32,   TYK_UINT,   4,  4, 0)
+    ty_set(c, T_U64,   TYK_UINT,   8,  8, 0)
+    ty_set(c, T_F32,   TYK_FLOAT,  4,  4, 0)
+    ty_set(c, T_F64,   TYK_FLOAT,  8,  8, 0)
+    ty_set(c, T_BOOL,  TYK_BOOL,   1,  1, 0)
+    ty_set(c, T_ASCII, TYK_ASCII,  16, 8, T_U8)
+    ty_set(c, T_UTF32, TYK_UTF32,  16, 8, T_U32)
+    ty_set(c, T_ARENA, TYK_ARENA,  24, 8, 0)
+    ty_set(c, T_NONE,  TYK_NONE_T, 8,  8, 0)
+    c.ty_buf[TB_TY_CNT] = 16
+}
+
+i64 ty_kind(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8] }
+i64 ty_size(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8 + 1] }
+i64 ty_align(*ctx.Ctx c, i64 id) { return c.ty_buf[TB_TY_BASE + id * 8 + 2] }
+i64 ty_elem(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8 + 3] }
+i64 ty_ext1(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8 + 4] }
+i64 ty_ext2(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8 + 5] }
+
+bool ty_is_int(*ctx.Ctx c, i64 id) {
+    i64 k = ty_kind(c, id)
+    return k == TYK_INT or k == TYK_UINT
+}
+
+bool ty_is_signed(*ctx.Ctx c, i64 id) {
+    return ty_kind(c, id) == TYK_INT
+}
+
+bool ty_is_float(*ctx.Ctx c, i64 id) {
+    return ty_kind(c, id) == TYK_FLOAT
+}
+
+bool ty_is_num(*ctx.Ctx c, i64 id) {
+    i64 k = ty_kind(c, id)
+    return k == TYK_INT or k == TYK_UINT or k == TYK_FLOAT
+}
+
+bool ty_is_slice_like(*ctx.Ctx c, i64 id) {
+    i64 k = ty_kind(c, id)
+    return k == TYK_SLICE or k == TYK_ASCII or k == TYK_UTF32
+}
+
+bool ty_is_agg(*ctx.Ctx c, i64 id) {
+    i64 k = ty_kind(c, id)
+    if k == TYK_STRUCT or k == TYK_UNION or k == TYK_ARRAY or k == TYK_SLICE or k == TYK_ASCII or k == TYK_UTF32 or k == TYK_ARENA or k == TYK_OPT or k == TYK_RESULT {
+        return true
+    }
+    if k == TYK_DISTINCT {
+        return ty_is_agg(c, ty_elem(c, id))
+    }
+    return false
+}
+
+i64 ty_unwrap(*ctx.Ctx c, i64 id) {
+    while ty_kind(c, id) == TYK_DISTINCT {
+        id = ty_elem(c, id)
+    }
+    return id
+}
+
+i64 ty_alloc(*ctx.Ctx c, i64 kind, i64 sz, i64 al, i64 elem) {
+    i64 id = c.ty_buf[TB_TY_CNT]
+    c.ty_buf[TB_TY_CNT] = id + 1
+    ty_set(c, id, kind, sz, al, elem)
+    return id
+}
+
+i64 ty_ptr(*ctx.Ctx c, i64 elem) {
+    i64 n = c.ty_buf[TB_TY_CNT]
+    i64 i = 16
+    while i < n {
+        i64 b = TB_TY_BASE + i * 8
+        if c.ty_buf[b] == TYK_PTR and c.ty_buf[b + 3] == elem { return i }
+        i += 1
+    }
+    return ty_alloc(c, TYK_PTR, 8, 8, elem)
+}
+
+i64 ty_slice(*ctx.Ctx c, i64 elem) {
+    i64 n = c.ty_buf[TB_TY_CNT]
+    i64 i = 16
+    while i < n {
+        i64 b = TB_TY_BASE + i * 8
+        if c.ty_buf[b] == TYK_SLICE and c.ty_buf[b + 3] == elem { return i }
+        i += 1
+    }
+    return ty_alloc(c, TYK_SLICE, 16, 8, elem)
+}
+
+i64 ty_array(*ctx.Ctx c, i64 elem, i64 count) {
+    i64 n = c.ty_buf[TB_TY_CNT]
+    i64 i = 16
+    while i < n {
+        i64 b = TB_TY_BASE + i * 8
+        if c.ty_buf[b] == TYK_ARRAY and c.ty_buf[b + 3] == elem and c.ty_buf[b + 4] == count { return i }
+        i += 1
+    }
+    i64 al = ty_align(c, elem)
+    i64 esz = ty_align_up(ty_size(c, elem), al)
+    i64 id = ty_alloc(c, TYK_ARRAY, esz * count, al, elem)
+    c.ty_buf[TB_TY_BASE + id * 8 + 4] = count
+    return id
+}
+
+i64 ty_opt(*ctx.Ctx c, i64 elem) {
+    i64 n = c.ty_buf[TB_TY_CNT]
+    i64 i = 16
+    while i < n {
+        i64 b = TB_TY_BASE + i * 8
+        if c.ty_buf[b] == TYK_OPT and c.ty_buf[b + 3] == elem { return i }
+        i += 1
+    }
+    i64 al = ty_align(c, elem)
+    if al < 8 { al = 8 }
+    i64 sz = ty_align_up(8 + ty_size(c, elem), al)
+    return ty_alloc(c, TYK_OPT, sz, al, elem)
+}
+
+i64 ty_result(*ctx.Ctx c, i64 ok_ty, i64 err_ty) {
+    i64 n = c.ty_buf[TB_TY_CNT]
+    i64 i = 16
+    while i < n {
+        i64 b = TB_TY_BASE + i * 8
+        if c.ty_buf[b] == TYK_RESULT and c.ty_buf[b + 3] == ok_ty and c.ty_buf[b + 4] == err_ty { return i }
+        i += 1
+    }
+    i64 psz = ty_size(c, ok_ty)
+    i64 esz = ty_size(c, err_ty)
+    if esz > psz { psz = esz }
+    i64 al = 8
+    if ty_align(c, ok_ty) > al  { al = ty_align(c, ok_ty) }
+    if ty_align(c, err_ty) > al { al = ty_align(c, err_ty) }
+    i64 sz = ty_align_up(8 + psz, al)
+    i64 id = ty_alloc(c, TYK_RESULT, sz, al, ok_ty)
+    c.ty_buf[TB_TY_BASE + id * 8 + 4] = err_ty
+    return id
+}
+
+i64 ty_prim_by_name(*ctx.Ctx c, i64 off, i64 len) {
+    if ctx.span_eq_str(c, off, len, "i8")    { return T_I8 }
+    if ctx.span_eq_str(c, off, len, "i16")   { return T_I16 }
+    if ctx.span_eq_str(c, off, len, "i32")   { return T_I32 }
+    if ctx.span_eq_str(c, off, len, "i64")   { return T_I64 }
+    if ctx.span_eq_str(c, off, len, "u8")    { return T_U8 }
+    if ctx.span_eq_str(c, off, len, "u16")   { return T_U16 }
+    if ctx.span_eq_str(c, off, len, "u32")   { return T_U32 }
+    if ctx.span_eq_str(c, off, len, "u64")   { return T_U64 }
+    if ctx.span_eq_str(c, off, len, "f32")   { return T_F32 }
+    if ctx.span_eq_str(c, off, len, "f64")   { return T_F64 }
+    if ctx.span_eq_str(c, off, len, "bool")  { return T_BOOL }
+    if ctx.span_eq_str(c, off, len, "ascii") { return T_ASCII }
+    if ctx.span_eq_str(c, off, len, "utf32") { return T_UTF32 }
+    return -1
+}
+
+// ===== Generic Type-Param Substitution Environment =====
+
+ty_env_push(*ctx.Ctx c, i64 noff, i64 nlen, i64 bound_ty) {
+    i64 cnt = c.ty_buf[TB_ENV_CNT]
+    c.ty_buf[TB_ENV_CNT] = cnt + 1
+    i64 b = TB_ENV_BASE + cnt * 4
+    c.ty_buf[b]     = noff
+    c.ty_buf[b + 1] = nlen
+    c.ty_buf[b + 2] = bound_ty
+}
+
+i64 ty_env_lookup(*ctx.Ctx c, i64 noff, i64 nlen) {
+    i64 i = c.ty_buf[TB_ENV_CNT] - 1
+    while i >= 0 {
+        i64 b = TB_ENV_BASE + i * 4
+        if ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            return c.ty_buf[b + 2]
+        }
+        i -= 1
+    }
+    return -1
+}
+
+// ===== Def Lookups (Struct, Enum, Union, Distinct, Const) =====
+
+i64 ty_find_struct(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 n = c.ty_buf[TB_ST_CNT]
+    for i in 0..<n {
+        i64 b = TB_ST_BASE + i * 16
+        if c.ty_buf[b + 11] != 0 { continue } // skip monomorphized instances
+        if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail("private struct accessed from another module")
+            }
+            return i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_struct_inst(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
+    i64 n = c.ty_buf[TB_ST_CNT]
+    for i in 0..<n {
+        i64 b = TB_ST_BASE + i * 16
+        if c.ty_buf[b + 11] != 0 and c.ty_buf[b + 12] == orig_id and c.ty_buf[b + 14] == ta_cnt {
+            bool eq = true
+            i64 s2 = c.ty_buf[b + 13]
+            for k in 0..<ta_cnt {
+                if c.ty_buf[TB_TP_BASE + (s2 + k) * 4] != c.ty_buf[TB_TP_BASE + (ta_start + k) * 4] {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return i }
+        }
+    }
+    return -1
+}
+
+i64 ty_find_field(*ctx.Ctx c, i64 st_id, i64 noff, i64 nlen) {
+    i64 sb = TB_ST_BASE + st_id * 16
+    i64 fstart = c.ty_buf[sb + 4]
+    i64 fc = c.ty_buf[sb + 5]
+    for i in 0..<fc {
+        i64 fb = TB_FL_BASE + (fstart + i) * 4
+        if ctx.span_eq(c, c.ty_buf[fb], c.ty_buf[fb + 1], noff, nlen) {
+            return fstart + i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_enum(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 n = c.ty_buf[TB_EN_CNT]
+    for i in 0..<n {
+        i64 b = TB_EN_BASE + i * 8
+        if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail("private enum accessed from another module")
+            }
+            return i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_enum_var(*ctx.Ctx c, i64 en_id, i64 noff, i64 nlen) {
+    i64 eb = TB_EN_BASE + en_id * 8
+    i64 vs = c.ty_buf[eb + 4]
+    i64 vc = c.ty_buf[eb + 5]
+    for i in 0..<vc {
+        i64 vb = TB_EV_BASE + (vs + i) * 4
+        if ctx.span_eq(c, c.ty_buf[vb], c.ty_buf[vb + 1], noff, nlen) {
+            return vs + i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_union(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 n = c.ty_buf[TB_UN_CNT]
+    for i in 0..<n {
+        i64 b = TB_UN_BASE + i * 16
+        if c.ty_buf[b + 11] != 0 { continue }
+        if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail("private union accessed from another module")
+            }
+            return i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_union_inst(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
+    i64 n = c.ty_buf[TB_UN_CNT]
+    for i in 0..<n {
+        i64 b = TB_UN_BASE + i * 16
+        if c.ty_buf[b + 11] != 0 and c.ty_buf[b + 12] == orig_id and c.ty_buf[b + 14] == ta_cnt {
+            bool eq = true
+            i64 s2 = c.ty_buf[b + 13]
+            for k in 0..<ta_cnt {
+                if c.ty_buf[TB_TP_BASE + (s2 + k) * 4] != c.ty_buf[TB_TP_BASE + (ta_start + k) * 4] {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return i }
+        }
+    }
+    return -1
+}
+
+i64 ty_find_union_var(*ctx.Ctx c, i64 un_id, i64 noff, i64 nlen) {
+    i64 ub = TB_UN_BASE + un_id * 16
+    i64 vs = c.ty_buf[ub + 4]
+    i64 vc = c.ty_buf[ub + 5]
+    for i in 0..<vc {
+        i64 vb = TB_UV_BASE + (vs + i) * 4
+        if ctx.span_eq(c, c.ty_buf[vb], c.ty_buf[vb + 1], noff, nlen) {
+            return vs + i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_distinct(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 n = c.ty_buf[TB_DT_CNT]
+    for i in 0..<n {
+        i64 b = TB_DT_BASE + i * 8
+        if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail("private distinct type accessed from another module")
+            }
+            return i
+        }
+    }
+    return -1
+}
+
+i64 ty_find_const(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 n = c.ty_buf[TB_CN_CNT]
+    for i in 0..<n {
+        i64 b = TB_CN_BASE + i * 8
+        if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail("private const accessed from another module")
+            }
+            return i
+        }
+    }
+    return -1
+}
+
+// Compute natural C-aligned layout for struct st_id and update its Type entry.
+ty_finish_struct_layout(*ctx.Ctx c, i64 st_id) {
+    i64 sb = TB_ST_BASE + st_id * 16
+    i64 fstart = c.ty_buf[sb + 4]
+    i64 fc = c.ty_buf[sb + 5]
+    i64 off = 0
+    i64 max_al = 1
+    for i in 0..<fc {
+        i64 fb = TB_FL_BASE + (fstart + i) * 4
+        i64 fty = c.ty_buf[fb + 2]
+        i64 fal = ty_align(c, fty)
+        i64 fsz = ty_size(c, fty)
+        if fal > max_al { max_al = fal }
+        off = ty_align_up(off, fal)
+        c.ty_buf[fb + 3] = off
+        off += fsz
+    }
+    i64 total = ty_align_up(off, max_al)
+    c.ty_buf[sb + 6] = total
+    c.ty_buf[sb + 7] = max_al
+    i64 tid = c.ty_buf[sb + 15]
+    i64 tb = TB_TY_BASE + tid * 8
+    c.ty_buf[tb + 1] = total
+    c.ty_buf[tb + 2] = max_al
+}
+
+// Compute tagged-union layout (8-byte tag at offset 0, payload at offset 8).
+ty_finish_union_layout(*ctx.Ctx c, i64 un_id) {
+    i64 ub = TB_UN_BASE + un_id * 16
+    i64 vs = c.ty_buf[ub + 4]
+    i64 vc = c.ty_buf[ub + 5]
+    i64 max_p = 0
+    i64 max_al = 8
+    for i in 0..<vc {
+        i64 vb = TB_UV_BASE + (vs + i) * 4
+        i64 pty = c.ty_buf[vb + 2]
+        if pty != T_VOID {
+            i64 psz = ty_size(c, pty)
+            i64 pal = ty_align(c, pty)
+            if psz > max_p { max_p = psz }
+            if pal > max_al { max_al = pal }
+        }
+    }
+    i64 total = ty_align_up(8 + max_p, max_al)
+    c.ty_buf[ub + 6] = total
+    c.ty_buf[ub + 7] = max_al
+    i64 tid = c.ty_buf[ub + 15]
+    i64 tb = TB_TY_BASE + tid * 8
+    c.ty_buf[tb + 1] = total
+    c.ty_buf[tb + 2] = max_al
+}

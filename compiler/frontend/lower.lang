@@ -1,0 +1,2112 @@
+// Statement and expression lowering to SSA IR.
+
+import frontend/ctx
+import frontend/lexer
+import frontend/types
+import ir/ir
+import frontend/decl
+
+// ===== Local Variable & Loop Management =====
+
+private i64 loc_find(*ctx.Ctx c, i64 noff, i64 nlen) {
+    i64 i = c.g_pool[decl.LS_LOC_CNT] - 1
+    while i >= 0 {
+        i64 lb = decl.LP_LOC_BASE + i * 8
+        if ctx.span_eq(c, c.g_pool[lb], c.g_pool[lb + 1], noff, nlen) {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+private i64 loc_add(*ctx.Ctx c, i64 noff, i64 nlen, i64 ty_id, i64 ptr_val) {
+    i64 idx = c.g_pool[decl.LS_LOC_CNT]
+    c.g_pool[decl.LS_LOC_CNT] = idx + 1
+    i64 lb = decl.LP_LOC_BASE + idx * 8
+    c.g_pool[lb]     = noff
+    c.g_pool[lb + 1] = nlen
+    c.g_pool[lb + 2] = ty_id
+    c.g_pool[lb + 3] = ptr_val
+    c.g_pool[lb + 4] = c.g_pool[decl.LS_SCOPE]
+    c.g_pool[lb + 5] = 0
+    return idx
+}
+
+private i64 low_push_scope(*ctx.Ctx c) {
+    c.g_pool[decl.LS_SCOPE] = c.g_pool[decl.LS_SCOPE] + 1
+    return c.g_pool[decl.LS_LOC_CNT]
+}
+
+private low_pop_scope(*ctx.Ctx c, i64 saved_cnt) {
+    c.g_pool[decl.LS_LOC_CNT] = saved_cnt
+    c.g_pool[decl.LS_SCOPE] = c.g_pool[decl.LS_SCOPE] - 1
+}
+
+// ===== Coercion & Value Wrapping (?T, T!E, integer/float literals) =====
+
+private i64 low_coerce(*ctx.Ctx c, i64 val, i64 src_ty, i64 dst_ty) {
+    if dst_ty < 0 or src_ty == dst_ty { return val }
+
+    i64 dk = types.ty_kind(c, dst_ty)
+    i64 sk = types.ty_kind(c, src_ty)
+
+    // Coerce into Optional ?T
+    if dk == types.TYK_OPT {
+        i64 elem = types.ty_elem(c, dst_ty)
+        i64 ptr = ir.ir_alloca(c, dst_ty)
+        if sk == types.TYK_NONE_T {
+            i64 z = ir.ir_const_i(c, types.T_I64, 0)
+            ir.ir_store(c, types.T_I64, ptr, z, 0)
+            return ptr
+        }
+        i64 cv = low_coerce(c, val, src_ty, elem)
+        i64 one = ir.ir_const_i(c, types.T_I64, 1)
+        ir.ir_store(c, types.T_I64, ptr, one, 0)
+        if types.ty_is_agg(c, elem) {
+            i64 dst_p = ir.ir_ptr_off(c, types.ty_ptr(c, elem), ptr, 8)
+            ir.ir_memcpy(c, dst_p, cv, types.ty_size(c, elem))
+        } else {
+            ir.ir_store(c, elem, ptr, cv, 8)
+        }
+        return ptr
+    }
+
+    // Coerce into Result T!E or !E
+    if dk == types.TYK_RESULT {
+        i64 ok_ty  = types.ty_elem(c, dst_ty)
+        i64 err_ty = types.ty_ext1(c, dst_ty)
+        i64 ptr = ir.ir_alloca(c, dst_ty)
+        if src_ty == err_ty {
+            i64 one = ir.ir_const_i(c, types.T_I64, 1)
+            ir.ir_store(c, types.T_I64, ptr, one, 0)
+            if types.ty_is_agg(c, err_ty) {
+                i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), ptr, 8)
+                ir.ir_memcpy(c, dp, val, types.ty_size(c, err_ty))
+            } else {
+                ir.ir_store(c, err_ty, ptr, val, 8)
+            }
+            return ptr
+        }
+        if ok_ty != types.T_VOID {
+            i64 cv = low_coerce(c, val, src_ty, ok_ty)
+            i64 z = ir.ir_const_i(c, types.T_I64, 0)
+            ir.ir_store(c, types.T_I64, ptr, z, 0)
+            if types.ty_is_agg(c, ok_ty) {
+                i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, ok_ty), ptr, 8)
+                ir.ir_memcpy(c, dp, cv, types.ty_size(c, ok_ty))
+            } else {
+                ir.ir_store(c, ok_ty, ptr, cv, 8)
+            }
+            return ptr
+        }
+        return val
+    }
+
+    // Reject implicit bool <-> non-bool conversion
+    if (src_ty == types.T_BOOL and dst_ty != types.T_BOOL) or (dst_ty == types.T_BOOL and src_ty != types.T_BOOL) {
+        ctx.fail("type error: cannot implicitly convert bool")
+    }
+
+    // Integer / Float literal adaptation
+    if types.ty_is_int(c, src_ty) and types.ty_is_int(c, dst_ty) {
+        i64 dst = ir.ir_new_val(c)
+        i64 idx = ir.ir_emit(c, ir.OP_CAST, dst, dst_ty, val, -1)
+        c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = src_ty
+        return dst
+    }
+    if types.ty_is_float(c, src_ty) and types.ty_is_float(c, dst_ty) {
+        i64 dst = ir.ir_new_val(c)
+        i64 idx = ir.ir_emit(c, ir.OP_CAST, dst, dst_ty, val, -1)
+        c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = src_ty
+        return dst
+    }
+    return val
+}
+
+private i64 low_copy_to_alloca(*ctx.Ctx c, i64 val, i64 ty_id) {
+    i64 ptr = ir.ir_alloca(c, ty_id)
+    if types.ty_is_agg(c, ty_id) {
+        ir.ir_memcpy(c, ptr, val, types.ty_size(c, ty_id))
+    } else {
+        ir.ir_store(c, ty_id, ptr, val, 0)
+    }
+    return ptr
+}
+
+// ===== String Literal Emission (ASCII and UTF-8 -> UTF-32) =====
+
+private i64 low_emit_string(*ctx.Ctx c, i64 tok_idx, bool is_utf32) {
+    i64 so = c.tk_off[tok_idx] + 1
+    i64 se = c.tk_off[tok_idx] + c.tk_len[tok_idx] - 1
+    if !is_utf32 {
+        i64 ro_off = c.ro_len
+        i64 i = so
+        while i < se {
+            i64 b = i64(c.src[i])
+            if b == 92 and i + 1 < se {
+                i += 1
+                i64 e = i64(c.src[i])
+                if e == 110      { b = 10 }
+                elif e == 114    { b = 13 }
+                elif e == 116    { b = 9 }
+                elif e == 48     { b = 0 }
+                else             { b = e }
+            }
+            c.rodata[c.ro_len] = u8(b & 255)
+            c.ro_len += 1
+            i += 1
+        }
+        i64 blen = c.ro_len - ro_off
+        c.rodata[c.ro_len] = u8(0)
+        c.ro_len += 1
+        i64 ptr = ir.ir_alloca(c, types.T_ASCII)
+        i64 idx = ir.ir_emit(c, ir.OP_CONST_STR, -1, types.T_ASCII, ptr, -1)
+        ir.ir_set_c_aux(c, idx, -1, ro_off, blen)
+        c.g_pool[decl.LS_EXPR_TY] = types.T_ASCII
+        return ptr
+    }
+
+    // Align ro_len to 4 for UTF-32 u32 array
+    while (c.ro_len & 3) != 0 {
+        c.rodata[c.ro_len] = u8(0)
+        c.ro_len += 1
+    }
+    i64 ro_off = c.ro_len
+    i64 cp_cnt = 0
+    i64 i = so
+    while i < se {
+        i64 b0 = i64(c.src[i])
+        i64 cp = 0
+        if b0 == 92 and i + 1 < se {
+            i += 1
+            i64 e = i64(c.src[i])
+            if e == 110      { cp = 10 }
+            elif e == 114    { cp = 13 }
+            elif e == 116    { cp = 9 }
+            elif e == 48     { cp = 0 }
+            else             { cp = e }
+            i += 1
+        } elif b0 < 128 {
+            cp = b0
+            i += 1
+        } elif (b0 & 224) == 192 and i + 1 < se {
+            i64 b1 = i64(c.src[i + 1]) & 63
+            cp = ((b0 & 31) << 6) | b1
+            i += 2
+        } elif (b0 & 240) == 224 and i + 2 < se {
+            i64 b1 = i64(c.src[i + 1]) & 63
+            i64 b2 = i64(c.src[i + 2]) & 63
+            cp = ((b0 & 15) << 12) | (b1 << 6) | b2
+            i += 3
+        } elif (b0 & 248) == 240 and i + 3 < se {
+            i64 b1 = i64(c.src[i + 1]) & 63
+            i64 b2 = i64(c.src[i + 2]) & 63
+            i64 b3 = i64(c.src[i + 3]) & 63
+            cp = ((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | b3
+            i += 4
+        } else {
+            cp = b0
+            i += 1
+        }
+        c.rodata[c.ro_len]     = u8(cp & 255)
+        c.rodata[c.ro_len + 1] = u8((cp >> 8) & 255)
+        c.rodata[c.ro_len + 2] = u8((cp >> 16) & 255)
+        c.rodata[c.ro_len + 3] = u8((cp >> 24) & 255)
+        c.ro_len += 4
+        cp_cnt += 1
+    }
+    i64 ptr = ir.ir_alloca(c, types.T_UTF32)
+    i64 idx = ir.ir_emit(c, ir.OP_CONST_STR, -1, types.T_UTF32, ptr, -1)
+    ir.ir_set_c_aux(c, idx, -1, ro_off, cp_cnt)
+    c.g_pool[decl.LS_EXPR_TY] = types.T_UTF32
+    return ptr
+}
+
+// ===== Built-in Module & Global Calls =====
+
+private i64 low_builtin_print(*ctx.Ctx c, bool with_nl) {
+    decl.ld_expect(c, ctx.TK_LPAREN)
+    decl.ld_skip_nl(c)
+    i64 idx = 0
+    while c.pos < c.tk_cnt and decl.ld_peek(c) != ctx.TK_RPAREN {
+        i64 v = low_expr(c, -1)
+        i64 ty = c.g_pool[decl.LS_EXPR_TY]
+        i64 fl = 0
+        if idx > 0 { fl = fl | 1 } // space before
+        i64 pi = ir.ir_emit(c, ir.OP_PRINT, -1, ty, v, -1)
+        c.ir_buf[ir.IB_IN_BASE + pi * 8 + 6] = fl
+        idx += 1
+        decl.ld_skip_nl(c)
+        if decl.ld_peek(c) == ctx.TK_COMMA {
+            c.pos += 1
+            decl.ld_skip_nl(c)
+        }
+    }
+    decl.ld_expect(c, ctx.TK_RPAREN)
+    if with_nl {
+        i64 pi = ir.ir_emit(c, ir.OP_PRINT, -1, types.T_VOID, -1, -1)
+        c.ir_buf[ir.IB_IN_BASE + pi * 8 + 6] = 2 // trailing newline
+    }
+    c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+    return -1
+}
+
+private i64 low_builtin_assert(*ctx.Ctx c) {
+    decl.ld_expect(c, ctx.TK_LPAREN)
+    i64 cond = low_expr(c, types.T_BOOL)
+    decl.ld_expect(c, ctx.TK_RPAREN)
+    i64 l_ok = ir.ir_new_lbl(c)
+    i64 l_fail = ir.ir_new_lbl(c)
+    ir.ir_br(c, cond, l_ok, l_fail)
+    ir.ir_label(c, l_fail)
+    ir.ir_trap(c, ir.TRAP_ASSERT)
+    ir.ir_label(c, l_ok)
+    c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+    return -1
+}
+
+private i64 low_builtin_mod_call(*ctx.Ctx c, i64 mod_tk, i64 fn_tk) {
+    // mem.*
+    if ctx.tok_is_str(c, mod_tk, "mem") {
+        if ctx.tok_is_str(c, fn_tk, "alloc") and decl.ld_peek(c) == ctx.TK_LT {
+            c.pos += 1
+            i64 elem_ty = decl.ld_parse_type(c)
+            decl.ld_expect_gt(c)
+            decl.ld_expect(c, ctx.TK_LPAREN)
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_U64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 sl_ty = types.ty_slice(c, elem_ty)
+            i64 dst = ir.ir_alloca(c, sl_ty)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, sl_ty, dst, a0)
+            ir.ir_set_c_aux(c, bi, a1, ir.BI_ARENA_ALLOC, types.ty_size(c, elem_ty))
+            c.g_pool[decl.LS_EXPR_TY] = sl_ty
+            return dst
+        }
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "arena_create") {
+            i64 a0 = low_expr(c, types.T_U64)
+            a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_alloca(c, types.T_ARENA)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_ARENA, dst, a0)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_ARENA_CREATE, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_ARENA
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "arena_reset") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_ARENA_RESET, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
+        if ctx.tok_is_str(c, fn_tk, "arena_destroy") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_ARENA_DESTROY, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
+        if ctx.tok_is_str(c, fn_tk, "arena_used") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_U64, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_ARENA_USED, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "alloc_bytes") or ctx.tok_is_str(c, fn_tk, "alloc_i64") {
+            bool is_i64 = ctx.tok_is_str(c, fn_tk, "alloc_i64")
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_U64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 ety = types.T_U8
+            i64 esz = 1
+            if is_i64 {
+                ety = types.T_I64
+                esz = 8
+            }
+            i64 sl_ty = types.ty_slice(c, ety)
+            i64 dst = ir.ir_alloca(c, sl_ty)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, sl_ty, dst, a0)
+            ir.ir_set_c_aux(c, bi, a1, ir.BI_ARENA_ALLOC, esz)
+            c.g_pool[decl.LS_EXPR_TY] = sl_ty
+            return dst
+        }
+        ctx.fail("unknown mem.* builtin")
+    }
+
+    // fs.*
+    if ctx.tok_is_str(c, mod_tk, "fs") {
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "read_file") or ctx.tok_is_str(c, fn_tk, "read_bytes") {
+            bool is_str = ctx.tok_is_str(c, fn_tk, "read_file")
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_ASCII)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 rty = types.ty_slice(c, types.T_U8)
+            if is_str { rty = types.T_ASCII }
+            i64 dst = ir.ir_alloca(c, rty)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, rty, dst, a0)
+            ir.ir_set_c_aux(c, bi, a1, ir.BI_FS_READ_FILE, 0)
+            c.g_pool[decl.LS_EXPR_TY] = rty
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "write_file") or ctx.tok_is_str(c, fn_tk, "write_exec") {
+            bool is_exec = ctx.tok_is_str(c, fn_tk, "write_exec")
+            i64 a0 = low_expr(c, types.T_ASCII)
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, -1)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bop = ir.BI_FS_WRITE_FILE
+            if is_exec { bop = ir.BI_FS_WRITE_EXEC }
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_BOOL, a0, a1)
+            ir.ir_set_c_aux(c, bi, -1, bop, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+            return dst
+        }
+        ctx.fail("unknown fs.* builtin")
+    }
+
+    // os.*
+    if ctx.tok_is_str(c, mod_tk, "os") {
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "argc") {
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_U64, -1, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_OS_ARGC, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "arg") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_U64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_alloca(c, types.T_ASCII)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_ASCII, dst, a0)
+            ir.ir_set_c_aux(c, bi, a1, ir.BI_OS_ARG, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_ASCII
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "exit") {
+            i64 a0 = low_expr(c, types.T_I64)
+            a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_OS_EXIT, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
+        if ctx.tok_is_str(c, fn_tk, "cstr") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_ASCII)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 rty = types.ty_ptr(c, types.T_U8)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, rty, a0, a1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_OS_CSTR, 0)
+            c.g_pool[decl.LS_EXPR_TY] = rty
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "run") {
+            i64 a0 = low_expr(c, types.T_ASCII)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_I64, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_OS_RUN, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_I64
+            return dst
+        }
+        ctx.fail("unknown os.* builtin")
+    }
+
+    // time.*
+    if ctx.tok_is_str(c, mod_tk, "time") {
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        decl.ld_expect(c, ctx.TK_RPAREN)
+        i64 dst = ir.ir_new_val(c)
+        i64 bop = ir.BI_TIME_NOW_NS
+        if ctx.tok_is_str(c, fn_tk, "cycles") { bop = ir.BI_TIME_CYCLES }
+        i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_U64, -1, -1)
+        ir.ir_set_c_aux(c, bi, -1, bop, 0)
+        c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+        return dst
+    }
+
+    // sync.*
+    if ctx.tok_is_str(c, mod_tk, "sync") {
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "spawn") {
+            if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail("sync.spawn expects worker function name") }
+            i64 wtk = c.pos
+            c.pos += 1
+            i64 wfid = ir.ir_find_fn(c, c.tk_off[wtk], c.tk_len[wtk], c.cur_mod)
+            if wfid < 0 { ctx.fail("unknown worker function in sync.spawn") }
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 arg_v = low_expr(c, -1)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 si = ir.ir_emit(c, ir.OP_SPAWN, dst, types.T_U64, arg_v, -1)
+            c.ir_buf[ir.IB_IN_BASE + si * 8 + 6] = wfid
+            c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "join") {
+            i64 a0 = low_expr(c, types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_SYNC_JOIN, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
+        if ctx.tok_is_str(c, fn_tk, "fence") {
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, -1, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_SYNC_FENCE, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
+        if ctx.tok_is_str(c, fn_tk, "load") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_I64))
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_I64, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_SYNC_LOAD, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_I64
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "store") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_I64))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_I64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, a0, a1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_SYNC_STORE, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
+        if ctx.tok_is_str(c, fn_tk, "fetch_add") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_I64))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_I64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_I64, a0, a1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_SYNC_FADD, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_I64
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "cas") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_I64))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_I64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a2 = low_expr(c, types.T_I64)
+            a2 = low_coerce(c, a2, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_BOOL, a0, a1)
+            ir.ir_set_c_aux(c, bi, a2, ir.BI_SYNC_CAS, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+            return dst
+        }
+        ctx.fail("unknown sync.* builtin")
+    }
+    return -1
+}
+
+// ===== Struct, Array, Union Literal & Function Call Lowering =====
+
+private i64 low_struct_lit(*ctx.Ctx c, i64 st_ty) {
+    decl.ld_expect(c, ctx.TK_LBRACE)
+    i64 ptr = ir.ir_alloca(c, st_ty)
+    ir.ir_memzero(c, ptr, types.ty_size(c, st_ty))
+    i64 st_id = types.ty_elem(c, st_ty)
+    while c.pos < c.tk_cnt {
+        decl.ld_skip_nl(c)
+        if decl.ld_peek(c) == ctx.TK_RBRACE { break }
+        if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected field name in struct literal") }
+        i64 ftk = c.pos
+        c.pos += 1
+        decl.ld_expect(c, ctx.TK_ASSIGN)
+        i64 fi = types.ty_find_field(c, st_id, c.tk_off[ftk], c.tk_len[ftk])
+        if fi < 0 { ctx.fail("unknown struct field in literal") }
+        i64 fb = types.TB_FL_BASE + fi * 4
+        i64 fty = c.ty_buf[fb + 2]
+        i64 foff = c.ty_buf[fb + 3]
+        i64 v = low_expr(c, fty)
+        v = low_coerce(c, v, c.g_pool[decl.LS_EXPR_TY], fty)
+        if types.ty_is_agg(c, fty) {
+            i64 fp = ir.ir_ptr_off(c, types.ty_ptr(c, fty), ptr, foff)
+            ir.ir_memcpy(c, fp, v, types.ty_size(c, fty))
+        } else {
+            ir.ir_store(c, fty, ptr, v, foff)
+        }
+        if decl.ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
+    }
+    decl.ld_expect(c, ctx.TK_RBRACE)
+    c.g_pool[decl.LS_EXPR_TY] = st_ty
+    return ptr
+}
+
+private i64 low_union_ctor(*ctx.Ctx c, i64 un_ty) {
+    decl.ld_expect(c, ctx.TK_DOT)
+    if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected union variant name") }
+    i64 vtk = c.pos
+    c.pos += 1
+    i64 un_id = types.ty_elem(c, un_ty)
+    i64 vi = types.ty_find_union_var(c, un_id, c.tk_off[vtk], c.tk_len[vtk])
+    if vi < 0 { ctx.fail("unknown union variant") }
+    i64 vb = types.TB_UV_BASE + vi * 4
+    i64 pty = c.ty_buf[vb + 2]
+    i64 tag = c.ty_buf[vb + 3]
+    i64 ptr = ir.ir_alloca(c, un_ty)
+    ir.ir_memzero(c, ptr, types.ty_size(c, un_ty))
+    i64 tv = ir.ir_const_i(c, types.T_I64, tag)
+    ir.ir_store(c, types.T_I64, ptr, tv, 0)
+    if pty != types.T_VOID {
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        i64 pv = low_expr(c, pty)
+        pv = low_coerce(c, pv, c.g_pool[decl.LS_EXPR_TY], pty)
+        decl.ld_expect(c, ctx.TK_RPAREN)
+        if types.ty_is_agg(c, pty) {
+            i64 pp = ir.ir_ptr_off(c, types.ty_ptr(c, pty), ptr, 8)
+            ir.ir_memcpy(c, pp, pv, types.ty_size(c, pty))
+        } else {
+            ir.ir_store(c, pty, ptr, pv, 8)
+        }
+    }
+    c.g_pool[decl.LS_EXPR_TY] = un_ty
+    return ptr
+}
+
+private i64 low_cast_expr(*ctx.Ctx c, i64 dst_ty) {
+    decl.ld_expect(c, ctx.TK_LPAREN)
+    i64 v = low_expr(c, -1)
+    i64 src_ty = c.g_pool[decl.LS_EXPR_TY]
+    decl.ld_expect(c, ctx.TK_RPAREN)
+    c.g_pool[decl.LS_EXPR_TY] = dst_ty
+    if src_ty == dst_ty { return v }
+    // Special case: u8(ascii_1byte) -> load byte at slice.ptr[0]
+    if dst_ty == types.T_U8 and src_ty == types.T_ASCII {
+        i64 dptr = ir.ir_load(c, types.ty_ptr(c, types.T_U8), v, 0)
+        return ir.ir_load(c, types.T_U8, dptr, 0)
+    }
+    // Special case: ascii([]u8) or []u8(ascii) -> transparent aggregate copy
+    if (dst_ty == types.T_ASCII and types.ty_kind(c, src_ty) == types.TYK_SLICE) or (src_ty == types.T_ASCII and types.ty_kind(c, dst_ty) == types.TYK_SLICE) {
+        return v
+    }
+    // Distinct cast (e.g. Meters(42) or i64(dist))
+    i64 du = types.ty_unwrap(c, dst_ty)
+    i64 su = types.ty_unwrap(c, src_ty)
+    if du == su { return v }
+    i64 dst = ir.ir_new_val(c)
+    i64 idx = ir.ir_emit(c, ir.OP_CAST, dst, du, v, -1)
+    c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = su
+    return dst
+}
+
+// Lower a direct or generic function call (with optional explicit <...> OR progressive type inference)
+private i64 low_fn_call(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 fl = c.ir_buf[fb + 11]
+    bool is_gen = (fl & 4) != 0
+    i64 target_fid = fid
+
+    if is_gen and decl.ld_peek(c) == ctx.TK_LT {
+        i64 saved_tsp = c.g_pool[80022]
+        c.g_pool[80022] = saved_tsp + 16
+        i64 tac = decl.ld_parse_type_args(c)
+        i64 tas = c.g_pool[80021]
+        c.g_pool[80022] = saved_tsp
+        target_fid = decl.ld_inst_fn(c, fid, tas, tac)
+        is_gen = false
+    }
+
+    decl.ld_expect(c, ctx.TK_LPAREN)
+    decl.ld_skip_nl(c)
+    i64 arg_base = c.g_pool[decl.LS_ARG_SP]
+    i64 acnt = 0
+
+    if is_gen {
+        // Progressive inference: evaluate args left-to-right; for inferred struct literals,
+        // infer from already-evaluated args first.
+        i64 inferred_fid = -1
+        while c.pos < c.tk_cnt and decl.ld_peek(c) != ctx.TK_RPAREN {
+            i64 exp = -1
+            if decl.ld_peek(c) == ctx.TK_LBRACE and acnt > 0 {
+                if inferred_fid < 0 {
+                    inferred_fid = decl.ld_infer_fn_call(c, fid, arg_base, acnt)
+                }
+                i64 ifb = ir.IB_FN_BASE + inferred_fid * 16
+                if acnt < c.ir_buf[ifb + 6] {
+                    exp = c.ir_buf[ir.IB_PM_BASE + (c.ir_buf[ifb + 5] + acnt) * 4 + 2]
+                }
+            }
+            c.g_pool[decl.LS_ARG_SP] = arg_base + acnt + 1
+            i64 av = low_expr(c, exp)
+            i64 aty = c.g_pool[decl.LS_EXPR_TY]
+            c.g_pool[decl.LP_ARG_BASE + (arg_base + acnt) * 2]     = av
+            c.g_pool[decl.LP_ARG_BASE + (arg_base + acnt) * 2 + 1] = aty
+            acnt += 1
+            decl.ld_skip_nl(c)
+            if decl.ld_peek(c) == ctx.TK_COMMA {
+                c.pos += 1
+                decl.ld_skip_nl(c)
+            }
+        }
+        decl.ld_expect(c, ctx.TK_RPAREN)
+        if inferred_fid >= 0 {
+            target_fid = inferred_fid
+        } else {
+            target_fid = decl.ld_infer_fn_call(c, fid, arg_base, acnt)
+        }
+        // Coerce evaluated args to instantiated param types
+        i64 tfb = ir.IB_FN_BASE + target_fid * 16
+        i64 pstart = c.ir_buf[tfb + 5]
+        i64 pcnt   = c.ir_buf[tfb + 6]
+        if pcnt != acnt { ctx.fail("generic function argument count mismatch") }
+        for k in 0..<acnt {
+            i64 pty = c.ir_buf[ir.IB_PM_BASE + (pstart + k) * 4 + 2]
+            i64 av  = c.g_pool[decl.LP_ARG_BASE + (arg_base + k) * 2]
+            i64 aty = c.g_pool[decl.LP_ARG_BASE + (arg_base + k) * 2 + 1]
+            c.g_pool[decl.LP_ARG_BASE + (arg_base + k) * 2] = low_coerce(c, av, aty, pty)
+        }
+    } else {
+        i64 tfb = ir.IB_FN_BASE + target_fid * 16
+        i64 pstart = c.ir_buf[tfb + 5]
+        i64 pcnt   = c.ir_buf[tfb + 6]
+        while c.pos < c.tk_cnt and decl.ld_peek(c) != ctx.TK_RPAREN {
+            i64 pty = -1
+            if acnt < pcnt { pty = c.ir_buf[ir.IB_PM_BASE + (pstart + acnt) * 4 + 2] }
+            c.g_pool[decl.LS_ARG_SP] = arg_base + acnt + 1
+            i64 av = low_expr(c, pty)
+            i64 aty = c.g_pool[decl.LS_EXPR_TY]
+            av = low_coerce(c, av, aty, pty)
+            c.g_pool[decl.LP_ARG_BASE + (arg_base + acnt) * 2]     = av
+            c.g_pool[decl.LP_ARG_BASE + (arg_base + acnt) * 2 + 1] = pty
+            acnt += 1
+            decl.ld_skip_nl(c)
+            if decl.ld_peek(c) == ctx.TK_COMMA {
+                c.pos += 1
+                decl.ld_skip_nl(c)
+            }
+        }
+        decl.ld_expect(c, ctx.TK_RPAREN)
+        if pcnt != acnt { ctx.fail("function argument count mismatch") }
+    }
+
+    // Copy args into IR Call Arg Pool
+    i64 ir_as = c.ir_buf[ir.IB_ARG_CNT]
+    c.ir_buf[ir.IB_ARG_CNT] = ir_as + acnt
+    for k in 0..<acnt {
+        c.ir_buf[ir.IB_ARG_BASE + ir_as + k] = c.g_pool[decl.LP_ARG_BASE + (arg_base + k) * 2]
+    }
+    c.g_pool[decl.LS_ARG_SP] = arg_base
+
+    i64 tfb = ir.IB_FN_BASE + target_fid * 16
+    i64 tfl = c.ir_buf[tfb + 11]
+    i64 ret_ty = c.ir_buf[tfb + 4]
+    c.g_pool[decl.LS_EXPR_TY] = ret_ty
+
+    // External call (dynamic C FFI or .asm interop)
+    if (tfl & 1) != 0 {
+        i64 dst = -1
+        if ret_ty != types.T_VOID { dst = ir.ir_new_val(c) }
+        i64 ci = ir.ir_emit(c, ir.OP_CALL_EXT, dst, ret_ty, -1, ir_as)
+        if (tfl & 32) != 0 {
+            ir.ir_set_c_aux(c, ci, acnt, target_fid, 1) // .asm extern
+        } else {
+            ir.ir_set_c_aux(c, ci, acnt, c.ir_buf[tfb + 15], 0) // dynamic FFI sym_id
+        }
+        return dst
+    }
+
+    // Normal / monomorphized IR function call
+    if types.ty_is_agg(c, ret_ty) {
+        i64 sret = ir.ir_alloca(c, ret_ty)
+        i64 ci = ir.ir_emit(c, ir.OP_CALL, -1, ret_ty, sret, ir_as)
+        ir.ir_set_c_aux(c, ci, acnt, target_fid, 0)
+        return sret
+    }
+    i64 dst = -1
+    if ret_ty != types.T_VOID { dst = ir.ir_new_val(c) }
+    i64 ci = ir.ir_emit(c, ir.OP_CALL, dst, ret_ty, -1, ir_as)
+    ir.ir_set_c_aux(c, ci, acnt, target_fid, 0)
+    return dst
+}
+
+// ===== Primary & Postfix Expressions =====
+
+private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
+    c.g_pool[decl.LS_IS_LVAL]  = 0
+    c.g_pool[decl.LS_LVAL_LOC] = 0
+    c.g_pool[decl.LS_LVAL_PTR] = -1
+
+    i64 k = decl.ld_peek(c)
+    if k == ctx.TK_INT {
+        i64 v = c.tk_val[c.pos]
+        c.pos += 1
+        i64 ty = types.T_I64
+        if exp_ty >= 0 and types.ty_is_int(c, exp_ty) { ty = exp_ty }
+        c.g_pool[decl.LS_EXPR_TY] = ty
+        return ir.ir_const_i(c, ty, v)
+    }
+    if k == ctx.TK_FLOAT {
+        i64 bits = c.tk_val[c.pos]
+        c.pos += 1
+        i64 ty = types.T_F64
+        if exp_ty == types.T_F32 { ty = types.T_F32 }
+        c.g_pool[decl.LS_EXPR_TY] = ty
+        return ir.ir_const_f(c, ty, bits)
+    }
+    if k == ctx.TK_TRUE {
+        c.pos += 1
+        c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+        return ir.ir_const_i(c, types.T_BOOL, 1)
+    }
+    if k == ctx.TK_FALSE {
+        c.pos += 1
+        c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+        return ir.ir_const_i(c, types.T_BOOL, 0)
+    }
+    if k == ctx.TK_NONE {
+        c.pos += 1
+        c.g_pool[decl.LS_EXPR_TY] = types.T_NONE
+        return ir.ir_const_i(c, types.T_I64, 0)
+    }
+    if k == ctx.TK_STR {
+        i64 tk = c.pos
+        c.pos += 1
+        return low_emit_string(c, tk, exp_ty == types.T_UTF32)
+    }
+    if k == ctx.TK_LPAREN {
+        c.pos += 1
+        decl.ld_skip_nl(c)
+        i64 v = low_expr(c, exp_ty)
+        decl.ld_skip_nl(c)
+        decl.ld_expect(c, ctx.TK_RPAREN)
+        return v
+    }
+    if k == ctx.TK_LBRACE {
+        // Either '{}' zero-init of exp_ty, OR inferred struct literal '{ f = v, ... }'
+        if c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_RBRACE {
+            c.pos += 2
+            if exp_ty < 0 { ctx.fail("cannot infer type of '{}' zero initializer") }
+            c.g_pool[decl.LS_EXPR_TY] = exp_ty
+            if types.ty_is_agg(c, exp_ty) {
+                i64 ptr = ir.ir_alloca(c, exp_ty)
+                ir.ir_memzero(c, ptr, types.ty_size(c, exp_ty))
+                return ptr
+            }
+            if types.ty_is_float(c, exp_ty) { return ir.ir_const_f(c, exp_ty, 0) }
+            return ir.ir_const_i(c, exp_ty, 0)
+        }
+        if exp_ty < 0 or types.ty_kind(c, exp_ty) != types.TYK_STRUCT {
+            ctx.fail("inferred struct literal requires known struct type")
+        }
+        return low_struct_lit(c, exp_ty)
+    }
+    if k == ctx.TK_LBRACKET {
+        // Array literal [e0, e1, ...]
+        c.pos += 1
+        decl.ld_skip_nl(c)
+        i64 elem_exp = -1
+        if exp_ty >= 0 and types.ty_kind(c, exp_ty) == types.TYK_ARRAY {
+            elem_exp = types.ty_elem(c, exp_ty)
+        }
+        i64 arg_base = c.g_pool[decl.LS_ARG_SP]
+        i64 cnt = 0
+        while c.pos < c.tk_cnt and decl.ld_peek(c) != ctx.TK_RBRACKET {
+            c.g_pool[decl.LS_ARG_SP] = arg_base + cnt + 1
+            i64 ev = low_expr(c, elem_exp)
+            i64 ety = c.g_pool[decl.LS_EXPR_TY]
+            if elem_exp < 0 { elem_exp = ety }
+            ev = low_coerce(c, ev, ety, elem_exp)
+            c.g_pool[decl.LP_ARG_BASE + (arg_base + cnt) * 2] = ev
+            cnt += 1
+            decl.ld_skip_nl(c)
+            if decl.ld_peek(c) == ctx.TK_COMMA {
+                c.pos += 1
+                decl.ld_skip_nl(c)
+            }
+        }
+        decl.ld_expect(c, ctx.TK_RBRACKET)
+        c.g_pool[decl.LS_ARG_SP] = arg_base
+        if elem_exp < 0 { elem_exp = types.T_I64 }
+        i64 arr_ty = types.ty_array(c, elem_exp, cnt)
+        i64 ptr = ir.ir_alloca(c, arr_ty)
+        i64 stride = types.ty_align_up(types.ty_size(c, elem_exp), types.ty_align(c, elem_exp))
+        for i in 0..<cnt {
+            i64 ev = c.g_pool[decl.LP_ARG_BASE + (arg_base + i) * 2]
+            if types.ty_is_agg(c, elem_exp) {
+                i64 ep = ir.ir_ptr_off(c, types.ty_ptr(c, elem_exp), ptr, i * stride)
+                ir.ir_memcpy(c, ep, ev, types.ty_size(c, elem_exp))
+            } else {
+                ir.ir_store(c, elem_exp, ptr, ev, i * stride)
+            }
+        }
+        c.g_pool[decl.LS_EXPR_TY] = arr_ty
+        return ptr
+    }
+    if k != ctx.TK_IDENT {
+        ctx.fail("unexpected token in primary expression")
+    }
+
+    i64 tk = c.pos
+    // 1. Global built-in functions: print, println, assert
+    if ctx.tok_is_str(c, tk, "println") and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        c.pos += 1
+        return low_builtin_print(c, true)
+    }
+    if ctx.tok_is_str(c, tk, "print") and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        c.pos += 1
+        return low_builtin_print(c, false)
+    }
+    if ctx.tok_is_str(c, tk, "assert") and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        c.pos += 1
+        return low_builtin_assert(c)
+    }
+
+    // 2. Built-in module calls: mem.*, fs.*, os.*, time.*, sync.*
+    if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+        if ctx.tok_is_str(c, tk, "mem") or ctx.tok_is_str(c, tk, "fs") or ctx.tok_is_str(c, tk, "os") or ctx.tok_is_str(c, tk, "time") or ctx.tok_is_str(c, tk, "sync") {
+            i64 fn_tk = c.pos + 2
+            c.pos += 3
+            return low_builtin_mod_call(c, tk, fn_tk)
+        }
+    }
+
+    // 3. Active generic type param cast e.g. T(0) / T(1)
+    i64 bound = types.ty_env_lookup(c, c.tk_off[tk], c.tk_len[tk])
+    if bound >= 0 and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        c.pos += 1
+        return low_cast_expr(c, bound)
+    }
+
+    // 4. Primitive cast e.g. i64(x), u8(s[0]), f32(x), ascii(...)
+    i64 prim = types.ty_prim_by_name(c, c.tk_off[tk], c.tk_len[tk])
+    if prim >= 0 and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        c.pos += 1
+        return low_cast_expr(c, prim)
+    }
+
+    // 5. Local variable?
+    i64 li = loc_find(c, c.tk_off[tk], c.tk_len[tk])
+    if li >= 0 {
+        c.pos += 1
+        i64 lb = decl.LP_LOC_BASE + li * 8
+        i64 lty = c.g_pool[lb + 2]
+        i64 lptr = c.g_pool[lb + 3]
+        c.g_pool[decl.LS_EXPR_TY]  = lty
+        c.g_pool[decl.LS_IS_LVAL]  = 1
+        c.g_pool[decl.LS_LVAL_LOC] = 1
+        c.g_pool[decl.LS_LVAL_PTR] = lptr
+        if types.ty_is_agg(c, lty) { return lptr }
+        return ir.ir_load(c, lty, lptr, 0)
+    }
+
+    // 6. Optional user module prefix: mod.Item
+    i64 target_mod = c.cur_mod
+    if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+        i64 m = lexer.find_module(c, c.tk_off[tk], c.tk_len[tk])
+        if m >= 0 {
+            c.pos += 2
+            tk = c.pos
+            target_mod = m
+        }
+    }
+    i64 noff = c.tk_off[tk]
+    i64 nlen = c.tk_len[tk]
+
+    // 7. Distinct type cast e.g. Meters(42)
+    i64 dt = types.ty_find_distinct(c, noff, nlen, target_mod)
+    if dt >= 0 and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        c.pos += 1
+        return low_cast_expr(c, c.ty_buf[types.TB_DT_BASE + dt * 8 + 5])
+    }
+
+    // 8. Struct literal: Struct { ... } or Struct<T> { ... }
+    i64 st = types.ty_find_struct(c, noff, nlen, target_mod)
+    if st >= 0 {
+        c.pos += 1
+        i64 st_ty = c.ty_buf[types.TB_ST_BASE + st * 16 + 15]
+        if c.ty_buf[types.TB_ST_BASE + st * 16 + 9] > 0 {
+            i64 saved_tsp = c.g_pool[80022]
+            c.g_pool[80022] = saved_tsp + 16
+            i64 tac = decl.ld_parse_type_args(c)
+            i64 tas = c.g_pool[80021]
+            c.g_pool[80022] = saved_tsp
+            st_ty = decl.ld_inst_struct(c, st, tas, tac)
+        }
+        return low_struct_lit(c, st_ty)
+    }
+
+    // 9. Union constructor: Union.Variant(...) or Union<T>.Variant(...)
+    i64 un = types.ty_find_union(c, noff, nlen, target_mod)
+    if un >= 0 {
+        c.pos += 1
+        i64 un_ty = c.ty_buf[types.TB_UN_BASE + un * 16 + 15]
+        if c.ty_buf[types.TB_UN_BASE + un * 16 + 9] > 0 {
+            i64 saved_tsp = c.g_pool[80022]
+            c.g_pool[80022] = saved_tsp + 16
+            i64 tac = decl.ld_parse_type_args(c)
+            i64 tas = c.g_pool[80021]
+            c.g_pool[80022] = saved_tsp
+            un_ty = decl.ld_inst_union(c, un, tas, tac)
+        }
+        return low_union_ctor(c, un_ty)
+    }
+
+    // 10. Enum variant: Enum.Variant
+    i64 en = types.ty_find_enum(c, noff, nlen, target_mod)
+    if en >= 0 {
+        c.pos += 1
+        decl.ld_expect(c, ctx.TK_DOT)
+        i64 vtk = c.pos
+        c.pos += 1
+        i64 vi = types.ty_find_enum_var(c, en, c.tk_off[vtk], c.tk_len[vtk])
+        if vi < 0 { ctx.fail("unknown enum variant") }
+        i64 en_ty = c.ty_buf[types.TB_EN_BASE + en * 8 + 6]
+        c.g_pool[decl.LS_EXPR_TY] = en_ty
+        return ir.ir_const_i(c, en_ty, c.ty_buf[types.TB_EV_BASE + vi * 4 + 2])
+    }
+
+    // 11. Constant
+    i64 ci = types.ty_find_const(c, noff, nlen, target_mod)
+    if ci >= 0 {
+        c.pos += 1
+        i64 cb = types.TB_CN_BASE + ci * 8
+        i64 cty = c.ty_buf[cb + 4]
+        c.g_pool[decl.LS_EXPR_TY] = cty
+        return ir.ir_const_i(c, cty, c.ty_buf[cb + 5])
+    }
+
+    // 12. Function call (regular, generic, extern)
+    i64 fid = ir.ir_find_fn(c, noff, nlen, target_mod)
+    if fid >= 0 {
+        c.pos += 1
+        return low_fn_call(c, fid)
+    }
+
+    ctx.fail("unknown identifier in expression")
+    return -1
+}
+
+private i64 low_postfix(*ctx.Ctx c, i64 exp_ty) {
+    i64 val = low_primary(c, exp_ty)
+    while c.pos < c.tk_cnt {
+        i64 ty = c.g_pool[decl.LS_EXPR_TY]
+        i64 k = decl.ld_peek(c)
+
+        // Field access or .len
+        if k == ctx.TK_DOT {
+            c.pos += 1
+            if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected field name after '.'") }
+            i64 ftk = c.pos
+            c.pos += 1
+            i64 tk = types.ty_kind(c, ty)
+            // .len on slice / ascii / utf32 / array
+            if ctx.tok_is_str(c, ftk, "len") {
+                c.g_pool[decl.LS_IS_LVAL] = 0
+                if tk == types.TYK_ARRAY {
+                    c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+                    val = ir.ir_const_i(c, types.T_U64, types.ty_ext1(c, ty))
+                    continue
+                }
+                if types.ty_is_slice_like(c, ty) {
+                    c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+                    val = ir.ir_load(c, types.T_U64, val, 8)
+                    continue
+                }
+                if tk == types.TYK_PTR and types.ty_is_slice_like(c, types.ty_elem(c, ty)) {
+                    c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+                    val = ir.ir_load(c, types.T_U64, val, 8)
+                    continue
+                }
+            }
+            // Auto-deref *Struct
+            i64 base_ptr = val
+            i64 st_ty = ty
+            bool was_ptr = false
+            if tk == types.TYK_PTR {
+                st_ty = types.ty_elem(c, ty)
+                tk = types.ty_kind(c, st_ty)
+                was_ptr = true
+            }
+            if tk != types.TYK_STRUCT { ctx.fail("field access on non-struct type") }
+            i64 st_id = types.ty_elem(c, st_ty)
+            i64 fi = types.ty_find_field(c, st_id, c.tk_off[ftk], c.tk_len[ftk])
+            if fi < 0 { ctx.fail("unknown struct field") }
+            i64 fb = types.TB_FL_BASE + fi * 4
+            i64 fty = c.ty_buf[fb + 2]
+            i64 foff = c.ty_buf[fb + 3]
+            i64 fptr = ir.ir_ptr_off(c, types.ty_ptr(c, fty), base_ptr, foff)
+            c.g_pool[decl.LS_EXPR_TY] = fty
+            c.g_pool[decl.LS_IS_LVAL] = 1
+            if was_ptr { c.g_pool[decl.LS_LVAL_LOC] = 0 }
+            c.g_pool[decl.LS_LVAL_PTR] = fptr
+            if types.ty_is_agg(c, fty) { val = fptr }
+            else                       { val = ir.ir_load(c, fty, fptr, 0) }
+            continue
+        }
+
+        // Indexing [i] or Slicing [lo..hi] / [lo..<hi]
+        if k == ctx.TK_LBRACKET {
+            c.pos += 1
+            i64 tk = types.ty_kind(c, ty)
+            bool src_local_arr = (tk == types.TYK_ARRAY and c.g_pool[decl.LS_LVAL_LOC] != 0)
+            i64 data_ptr = val
+            i64 len_val = -1
+            i64 elem_ty = types.ty_elem(c, ty)
+            if tk == types.TYK_ARRAY {
+                len_val = ir.ir_const_i(c, types.T_U64, types.ty_ext1(c, ty))
+            } elif types.ty_is_slice_like(c, ty) {
+                data_ptr = ir.ir_load(c, types.ty_ptr(c, elem_ty), val, 0)
+                len_val  = ir.ir_load(c, types.T_U64, val, 8)
+            } else {
+                ctx.fail("indexing non-array/non-slice value")
+            }
+
+            i64 idx_v = low_expr(c, types.T_I64)
+            idx_v = low_coerce(c, idx_v, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            i64 nk = decl.ld_peek(c)
+
+            if nk == ctx.TK_DOTDOT or nk == ctx.TK_DOTDOT_LT {
+                bool incl = (nk == ctx.TK_DOTDOT)
+                c.pos += 1
+                i64 hi_v = low_expr(c, types.T_I64)
+                hi_v = low_coerce(c, hi_v, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+                decl.ld_expect(c, ctx.TK_RBRACKET)
+                if incl {
+                    i64 c1 = ir.ir_const_i(c, types.T_I64, 1)
+                    i64 hi2 = ir.ir_new_val(c)
+                    ir.ir_emit(c, ir.OP_ADD, hi2, types.T_I64, hi_v, c1)
+                    hi_v = hi2
+                }
+                // Bounds check: 0 <= idx <= hi <= len
+                if c.no_checks == 0 {
+                    i64 l_ok1 = ir.ir_new_lbl(c)
+                    i64 l_tr  = ir.ir_new_lbl(c)
+                    i64 z = ir.ir_const_i(c, types.T_I64, 0)
+                    i64 c_lo = ir.ir_new_val(c)
+                    i64 i1 = ir.ir_emit(c, ir.OP_CMP, c_lo, types.T_I64, idx_v, z)
+                    c.ir_buf[ir.IB_IN_BASE + i1 * 8 + 6] = ir.CMP_LT
+                    ir.ir_br(c, c_lo, l_tr, l_ok1)
+                    ir.ir_label(c, l_ok1)
+                    i64 l_ok2 = ir.ir_new_lbl(c)
+                    i64 c_od = ir.ir_new_val(c)
+                    i64 i2 = ir.ir_emit(c, ir.OP_CMP, c_od, types.T_I64, hi_v, idx_v)
+                    c.ir_buf[ir.IB_IN_BASE + i2 * 8 + 6] = ir.CMP_LT
+                    ir.ir_br(c, c_od, l_tr, l_ok2)
+                    ir.ir_label(c, l_ok2)
+                    i64 l_ok3 = ir.ir_new_lbl(c)
+                    i64 c_hi = ir.ir_new_val(c)
+                    i64 i3 = ir.ir_emit(c, ir.OP_CMP, c_hi, types.T_I64, hi_v, len_val)
+                    c.ir_buf[ir.IB_IN_BASE + i3 * 8 + 6] = ir.CMP_GT
+                    ir.ir_br(c, c_hi, l_tr, l_ok3)
+                    ir.ir_label(c, l_tr)
+                    ir.ir_trap(c, ir.TRAP_BOUNDS)
+                    ir.ir_label(c, l_ok3)
+                }
+                i64 new_len = ir.ir_new_val(c)
+                ir.ir_emit(c, ir.OP_SUB, new_len, types.T_I64, hi_v, idx_v)
+                i64 stride = types.ty_align_up(types.ty_size(c, elem_ty), types.ty_align(c, elem_ty))
+                i64 new_ptr = ir.ir_ptr_add(c, types.ty_ptr(c, elem_ty), data_ptr, idx_v, stride)
+                i64 res_ty = types.ty_slice(c, elem_ty)
+                if ty == types.T_ASCII { res_ty = types.T_ASCII }
+                elif ty == types.T_UTF32 { res_ty = types.T_UTF32 }
+                i64 sp = ir.ir_alloca(c, res_ty)
+                ir.ir_store(c, types.ty_ptr(c, elem_ty), sp, new_ptr, 0)
+                ir.ir_store(c, types.T_U64, sp, new_len, 8)
+                c.g_pool[decl.LS_EXPR_TY] = res_ty
+                c.g_pool[decl.LS_IS_LVAL] = 0
+                if src_local_arr { c.g_pool[decl.LS_LVAL_LOC] = 1 }
+                else             { c.g_pool[decl.LS_LVAL_LOC] = 0 }
+                val = sp
+                continue
+            }
+
+            decl.ld_expect(c, ctx.TK_RBRACKET)
+            if c.no_checks == 0 {
+                ir.ir_emit(c, ir.OP_BOUNDS, -1, types.T_VOID, idx_v, len_val)
+            }
+            i64 stride = types.ty_align_up(types.ty_size(c, elem_ty), types.ty_align(c, elem_ty))
+            i64 eptr = ir.ir_ptr_add(c, types.ty_ptr(c, elem_ty), data_ptr, idx_v, stride)
+
+            // Special rule: indexing 'ascii' yields a 1-byte 'ascii' slice
+            if ty == types.T_ASCII {
+                i64 sp = ir.ir_alloca(c, types.T_ASCII)
+                i64 one = ir.ir_const_i(c, types.T_U64, 1)
+                ir.ir_store(c, types.ty_ptr(c, types.T_U8), sp, eptr, 0)
+                ir.ir_store(c, types.T_U64, sp, one, 8)
+                c.g_pool[decl.LS_EXPR_TY] = types.T_ASCII
+                c.g_pool[decl.LS_IS_LVAL] = 0
+                val = sp
+                continue
+            }
+            c.g_pool[decl.LS_EXPR_TY]  = elem_ty
+            c.g_pool[decl.LS_IS_LVAL]  = 1
+            c.g_pool[decl.LS_LVAL_LOC] = 0
+            c.g_pool[decl.LS_LVAL_PTR] = eptr
+            if types.ty_is_agg(c, elem_ty) { val = eptr }
+            else                           { val = ir.ir_load(c, elem_ty, eptr, 0) }
+            continue
+        }
+
+        // Postfix '?' propagation for ?T or T!E / !E
+        if k == ctx.TK_QUESTION {
+            c.pos += 1
+            i64 tk = types.ty_kind(c, ty)
+            i64 fn_ret = c.g_pool[decl.LS_RET_TY]
+            i64 sret = c.g_pool[decl.LS_SRET_VAL]
+            if tk == types.TYK_OPT {
+                if types.ty_kind(c, fn_ret) != types.TYK_OPT { ctx.fail("'?' on ?T requires enclosing ?U function") }
+                i64 tag = ir.ir_load(c, types.T_I64, val, 0)
+                i64 z = ir.ir_const_i(c, types.T_I64, 0)
+                i64 is_none = ir.ir_new_val(c)
+                i64 ci = ir.ir_emit(c, ir.OP_CMP, is_none, types.T_I64, tag, z)
+                c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_EQ
+                i64 l_ret = ir.ir_new_lbl(c)
+                i64 l_ok  = ir.ir_new_lbl(c)
+                ir.ir_br(c, is_none, l_ret, l_ok)
+                ir.ir_label(c, l_ret)
+                ir.ir_store(c, types.T_I64, sret, z, 0)
+                ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+                ir.ir_label(c, l_ok)
+                i64 elem = types.ty_elem(c, ty)
+                c.g_pool[decl.LS_EXPR_TY] = elem
+                c.g_pool[decl.LS_IS_LVAL] = 0
+                if types.ty_is_agg(c, elem) {
+                    val = ir.ir_ptr_off(c, types.ty_ptr(c, elem), val, 8)
+                } else {
+                    val = ir.ir_load(c, elem, val, 8)
+                }
+                continue
+            }
+            if tk == types.TYK_RESULT {
+                if types.ty_kind(c, fn_ret) != types.TYK_RESULT { ctx.fail("'?' on T!E requires enclosing U!E function") }
+                i64 tag = ir.ir_load(c, types.T_I64, val, 0)
+                i64 z = ir.ir_const_i(c, types.T_I64, 0)
+                i64 is_err = ir.ir_new_val(c)
+                i64 ci = ir.ir_emit(c, ir.OP_CMP, is_err, types.T_I64, tag, z)
+                c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_NE
+                i64 l_ret = ir.ir_new_lbl(c)
+                i64 l_ok  = ir.ir_new_lbl(c)
+                ir.ir_br(c, is_err, l_ret, l_ok)
+                ir.ir_label(c, l_ret)
+                i64 one = ir.ir_const_i(c, types.T_I64, 1)
+                ir.ir_store(c, types.T_I64, sret, one, 0)
+                i64 err_ty = types.ty_ext1(c, ty)
+                if types.ty_is_agg(c, err_ty) {
+                    i64 sp = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), val, 8)
+                    i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), sret, 8)
+                    ir.ir_memcpy(c, dp, sp, types.ty_size(c, err_ty))
+                } else {
+                    i64 ev = ir.ir_load(c, err_ty, val, 8)
+                    ir.ir_store(c, err_ty, sret, ev, 8)
+                }
+                ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+                ir.ir_label(c, l_ok)
+                i64 ok_ty = types.ty_elem(c, ty)
+                c.g_pool[decl.LS_EXPR_TY] = ok_ty
+                c.g_pool[decl.LS_IS_LVAL] = 0
+                if ok_ty == types.T_VOID {
+                    val = -1
+                } elif types.ty_is_agg(c, ok_ty) {
+                    val = ir.ir_ptr_off(c, types.ty_ptr(c, ok_ty), val, 8)
+                } else {
+                    val = ir.ir_load(c, ok_ty, val, 8)
+                }
+                continue
+            }
+            ctx.fail("'?' applied to non-optional/non-result type")
+        }
+        break
+    }
+    return val
+}
+
+// ===== Unary & Binary Precedence Levels =====
+
+private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
+    i64 k = decl.ld_peek(c)
+    if k == ctx.TK_MINUS {
+        c.pos += 1
+        i64 v = low_unary(c, exp_ty)
+        i64 ty = c.g_pool[decl.LS_EXPR_TY]
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_NEG, dst, ty, v, -1)
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        return dst
+    }
+    if k == ctx.TK_BANG {
+        c.pos += 1
+        i64 v = low_unary(c, types.T_BOOL)
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_NOT, dst, types.T_BOOL, v, -1)
+        c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        return dst
+    }
+    if k == ctx.TK_TILDE {
+        c.pos += 1
+        i64 v = low_unary(c, exp_ty)
+        i64 ty = c.g_pool[decl.LS_EXPR_TY]
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_BITNOT, dst, ty, v, -1)
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        return dst
+    }
+    if k == ctx.TK_AMP {
+        c.pos += 1
+        i64 v = low_unary(c, -1)
+        if c.g_pool[decl.LS_IS_LVAL] == 0 { ctx.fail("cannot take address of non-lvalue") }
+        i64 ptr = c.g_pool[decl.LS_LVAL_PTR]
+        i64 elem_ty = c.g_pool[decl.LS_EXPR_TY]
+        c.g_pool[decl.LS_EXPR_TY] = types.ty_ptr(c, elem_ty)
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        // Keep LS_LVAL_LOC set so 'return &local' is caught by escape analysis
+        if v < -999999 { return ptr }
+        return ptr
+    }
+    if k == ctx.TK_STAR {
+        c.pos += 1
+        i64 v = low_unary(c, -1)
+        i64 pty = c.g_pool[decl.LS_EXPR_TY]
+        if types.ty_kind(c, pty) != types.TYK_PTR { ctx.fail("dereference of non-pointer") }
+        i64 ety = types.ty_elem(c, pty)
+        c.g_pool[decl.LS_EXPR_TY]  = ety
+        c.g_pool[decl.LS_IS_LVAL]  = 1
+        c.g_pool[decl.LS_LVAL_LOC] = 0
+        c.g_pool[decl.LS_LVAL_PTR] = v
+        if types.ty_is_agg(c, ety) { return v }
+        return ir.ir_load(c, ety, v, 0)
+    }
+    return low_postfix(c, exp_ty)
+}
+
+private i64 low_coalesce(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_unary(c, exp_ty)
+    while decl.ld_peek(c) == ctx.TK_QQ {
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 lk = types.ty_kind(c, lty)
+        if lk != types.TYK_OPT and lk != types.TYK_RESULT {
+            ctx.fail("'??' requires ?T or T!E on left-hand side")
+        }
+        c.pos += 1
+        i64 ok_ty = types.ty_elem(c, lty)
+        i64 res_ptr = ir.ir_alloca(c, ok_ty)
+        i64 tag = ir.ir_load(c, types.T_I64, lhs, 0)
+        i64 z = ir.ir_const_i(c, types.T_I64, 0)
+        i64 is_present = ir.ir_new_val(c)
+        i64 ci = ir.ir_emit(c, ir.OP_CMP, is_present, types.T_I64, tag, z)
+        if lk == types.TYK_OPT { c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_NE }
+        else                  { c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_EQ }
+
+        i64 l_ok = ir.ir_new_lbl(c)
+        i64 l_fb = ir.ir_new_lbl(c)
+        i64 l_end = ir.ir_new_lbl(c)
+        ir.ir_br(c, is_present, l_ok, l_fb)
+
+        ir.ir_label(c, l_ok)
+        if types.ty_is_agg(c, ok_ty) {
+            i64 sp = ir.ir_ptr_off(c, types.ty_ptr(c, ok_ty), lhs, 8)
+            ir.ir_memcpy(c, res_ptr, sp, types.ty_size(c, ok_ty))
+        } else {
+            i64 lv = ir.ir_load(c, ok_ty, lhs, 8)
+            ir.ir_store(c, ok_ty, res_ptr, lv, 0)
+        }
+        ir.ir_jmp(c, l_end)
+
+        ir.ir_label(c, l_fb)
+        i64 rhs = low_unary(c, ok_ty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], ok_ty)
+        if types.ty_is_agg(c, ok_ty) {
+            ir.ir_memcpy(c, res_ptr, rhs, types.ty_size(c, ok_ty))
+        } else {
+            ir.ir_store(c, ok_ty, res_ptr, rhs, 0)
+        }
+        ir.ir_label(c, l_end)
+
+        c.g_pool[decl.LS_EXPR_TY] = ok_ty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        if types.ty_is_agg(c, ok_ty) { lhs = res_ptr }
+        else                         { lhs = ir.ir_load(c, ok_ty, res_ptr, 0) }
+    }
+    return lhs
+}
+
+private i64 low_mul(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_coalesce(c, exp_ty)
+    while c.pos < c.tk_cnt {
+        i64 k = decl.ld_peek(c)
+        i64 op = -1
+        i64 wrap = 0
+        if k == ctx.TK_STAR         { op = ir.OP_MUL }
+        elif k == ctx.TK_STAR_WRAP {
+            op = ir.OP_MUL
+            wrap = 1
+        }
+        elif k == ctx.TK_SLASH      { op = ir.OP_DIV }
+        elif k == ctx.TK_PERCENT    { op = ir.OP_MOD }
+        else                        { break }
+        c.pos += 1
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs = low_coalesce(c, lty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], lty)
+        i64 dst = ir.ir_new_val(c)
+        i64 idx = ir.ir_emit(c, op, dst, lty, lhs, rhs)
+        c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = wrap
+        c.g_pool[decl.LS_EXPR_TY] = lty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        lhs = dst
+    }
+    return lhs
+}
+
+private i64 low_add(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_mul(c, exp_ty)
+    while c.pos < c.tk_cnt {
+        i64 k = decl.ld_peek(c)
+        i64 op = -1
+        i64 wrap = 0
+        if k == ctx.TK_PLUS          { op = ir.OP_ADD }
+        elif k == ctx.TK_PLUS_WRAP {
+            op = ir.OP_ADD
+            wrap = 1
+        }
+        elif k == ctx.TK_MINUS       { op = ir.OP_SUB }
+        elif k == ctx.TK_MINUS_WRAP {
+            op = ir.OP_SUB
+            wrap = 1
+        }
+        else                         { break }
+        c.pos += 1
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs = low_mul(c, lty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], lty)
+        i64 dst = ir.ir_new_val(c)
+        i64 idx = ir.ir_emit(c, op, dst, lty, lhs, rhs)
+        c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = wrap
+        c.g_pool[decl.LS_EXPR_TY] = lty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        lhs = dst
+    }
+    return lhs
+}
+
+private i64 low_shift(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_add(c, exp_ty)
+    while c.pos < c.tk_cnt {
+        i64 k = decl.ld_peek(c)
+        i64 op = -1
+        if k == ctx.TK_SHL   { op = ir.OP_SHL }
+        elif k == ctx.TK_SHR { op = ir.OP_SHR }
+        else                 { break }
+        c.pos += 1
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs = low_add(c, lty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], lty)
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, op, dst, lty, lhs, rhs)
+        c.g_pool[decl.LS_EXPR_TY] = lty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        lhs = dst
+    }
+    return lhs
+}
+
+private i64 low_bitand(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_shift(c, exp_ty)
+    while decl.ld_peek(c) == ctx.TK_AMP {
+        c.pos += 1
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs = low_shift(c, lty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], lty)
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_AND, dst, lty, lhs, rhs)
+        c.g_pool[decl.LS_EXPR_TY] = lty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        lhs = dst
+    }
+    return lhs
+}
+
+private i64 low_bitxor(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_bitand(c, exp_ty)
+    while decl.ld_peek(c) == ctx.TK_CARET {
+        c.pos += 1
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs = low_bitand(c, lty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], lty)
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_XOR, dst, lty, lhs, rhs)
+        c.g_pool[decl.LS_EXPR_TY] = lty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        lhs = dst
+    }
+    return lhs
+}
+
+private i64 low_bitor(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_bitxor(c, exp_ty)
+    while decl.ld_peek(c) == ctx.TK_PIPE {
+        c.pos += 1
+        i64 lty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs = low_bitxor(c, lty)
+        rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], lty)
+        i64 dst = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_OR, dst, lty, lhs, rhs)
+        c.g_pool[decl.LS_EXPR_TY] = lty
+        c.g_pool[decl.LS_IS_LVAL] = 0
+        lhs = dst
+    }
+    return lhs
+}
+
+private i64 low_cmp(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_bitor(c, exp_ty)
+    i64 k = decl.ld_peek(c)
+    i64 cop = -1
+    if k == ctx.TK_EQ   { cop = ir.CMP_EQ }
+    elif k == ctx.TK_NE { cop = ir.CMP_NE }
+    elif k == ctx.TK_LT { cop = ir.CMP_LT }
+    elif k == ctx.TK_LE { cop = ir.CMP_LE }
+    elif k == ctx.TK_GT { cop = ir.CMP_GT }
+    elif k == ctx.TK_GE { cop = ir.CMP_GE }
+    if cop < 0 { return lhs }
+
+    c.pos += 1
+    i64 lty = c.g_pool[decl.LS_EXPR_TY]
+    i64 rhs = low_bitor(c, lty)
+    i64 rty = c.g_pool[decl.LS_EXPR_TY]
+    c.g_pool[decl.LS_IS_LVAL] = 0
+    c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+
+    // Optional == none / != none
+    if types.ty_kind(c, lty) == types.TYK_OPT and rty == types.T_NONE {
+        i64 tag = ir.ir_load(c, types.T_I64, lhs, 0)
+        i64 z = ir.ir_const_i(c, types.T_I64, 0)
+        i64 dst = ir.ir_new_val(c)
+        i64 idx = ir.ir_emit(c, ir.OP_CMP, dst, types.T_I64, tag, z)
+        c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = cop
+        return dst
+    }
+    // String / UTF-32 content equality
+    if (lty == types.T_ASCII or lty == types.T_UTF32) and (cop == ir.CMP_EQ or cop == ir.CMP_NE) {
+        i64 eqv = ir.ir_new_val(c)
+        i64 esz = 1
+        if lty == types.T_UTF32 { esz = 4 }
+        i64 idx = ir.ir_emit(c, ir.OP_STR_EQ, eqv, types.T_BOOL, lhs, rhs)
+        c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = esz
+        if cop == ir.CMP_NE {
+            i64 nv = ir.ir_new_val(c)
+            ir.ir_emit(c, ir.OP_NOT, nv, types.T_BOOL, eqv, -1)
+            return nv
+        }
+        return eqv
+    }
+
+    rhs = low_coerce(c, rhs, rty, lty)
+    i64 dst = ir.ir_new_val(c)
+    i64 idx = ir.ir_emit(c, ir.OP_CMP, dst, types.ty_unwrap(c, lty), lhs, rhs)
+    c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = cop
+    return dst
+}
+
+private i64 low_and(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_cmp(c, exp_ty)
+    while decl.ld_peek(c) == ctx.TK_AND {
+        c.pos += 1
+        decl.ld_skip_nl(c)
+        i64 res_p = ir.ir_alloca(c, types.T_BOOL)
+        i64 fval = ir.ir_const_i(c, types.T_BOOL, 0)
+        ir.ir_store(c, types.T_BOOL, res_p, fval, 0)
+        i64 l_rhs = ir.ir_new_lbl(c)
+        i64 l_end = ir.ir_new_lbl(c)
+        ir.ir_br(c, lhs, l_rhs, l_end)
+        ir.ir_label(c, l_rhs)
+        i64 rhs = low_cmp(c, types.T_BOOL)
+        ir.ir_store(c, types.T_BOOL, res_p, rhs, 0)
+        ir.ir_label(c, l_end)
+        lhs = ir.ir_load(c, types.T_BOOL, res_p, 0)
+        c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+        c.g_pool[decl.LS_IS_LVAL] = 0
+    }
+    return lhs
+}
+
+i64 low_expr(*ctx.Ctx c, i64 exp_ty) {
+    i64 lhs = low_and(c, exp_ty)
+    while decl.ld_peek(c) == ctx.TK_OR {
+        c.pos += 1
+        decl.ld_skip_nl(c)
+        i64 res_p = ir.ir_alloca(c, types.T_BOOL)
+        i64 tval = ir.ir_const_i(c, types.T_BOOL, 1)
+        ir.ir_store(c, types.T_BOOL, res_p, tval, 0)
+        i64 l_rhs = ir.ir_new_lbl(c)
+        i64 l_end = ir.ir_new_lbl(c)
+        ir.ir_br(c, lhs, l_end, l_rhs)
+        ir.ir_label(c, l_rhs)
+        i64 rhs = low_and(c, types.T_BOOL)
+        ir.ir_store(c, types.T_BOOL, res_p, rhs, 0)
+        ir.ir_label(c, l_end)
+        lhs = ir.ir_load(c, types.T_BOOL, res_p, 0)
+        c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
+        c.g_pool[decl.LS_IS_LVAL] = 0
+    }
+    return lhs
+}
+
+// ===== Statements & Control Flow =====
+
+private low_block(*ctx.Ctx c) {
+    decl.ld_expect(c, ctx.TK_LBRACE)
+    i64 saved = low_push_scope(c)
+    while c.pos < c.tk_cnt {
+        decl.ld_skip_nl(c)
+        if decl.ld_peek(c) == ctx.TK_RBRACE { break }
+        low_stmt(c)
+    }
+    decl.ld_expect(c, ctx.TK_RBRACE)
+    low_pop_scope(c, saved)
+}
+
+private low_switch(*ctx.Ctx c) {
+    c.pos += 1
+    i64 scrut = low_expr(c, -1)
+    i64 sty = c.g_pool[decl.LS_EXPR_TY]
+    i64 sk = types.ty_kind(c, sty)
+    decl.ld_skip_nl(c)
+    decl.ld_expect(c, ctx.TK_LBRACE)
+
+    i64 tag_val = scrut
+    if sk == types.TYK_UNION or sk == types.TYK_OPT or sk == types.TYK_RESULT {
+        tag_val = ir.ir_load(c, types.T_I64, scrut, 0)
+    }
+    i64 l_end = ir.ir_new_lbl(c)
+    i64 arm_cnt = 0
+    i64 seen_mask = 0
+
+    while c.pos < c.tk_cnt {
+        decl.ld_skip_nl(c)
+        if decl.ld_peek(c) == ctx.TK_RBRACE { break }
+
+        i64 want_tag = 0
+        i64 bind_tk = -1
+        i64 bind_ty = types.T_VOID
+
+        if sk == types.TYK_OPT {
+            if decl.ld_peek(c) == ctx.TK_NONE {
+                c.pos += 1
+                want_tag = 0
+            } elif decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "some") {
+                c.pos += 1
+                want_tag = 1
+                decl.ld_expect(c, ctx.TK_LPAREN)
+                bind_tk = c.pos
+                c.pos += 1
+                decl.ld_expect(c, ctx.TK_RPAREN)
+                bind_ty = types.ty_elem(c, sty)
+            } else {
+                ctx.fail("invalid optional switch arm (expected none or some(x))")
+            }
+        } elif sk == types.TYK_RESULT {
+            if decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "ok") {
+                c.pos += 1
+                want_tag = 0
+                if decl.ld_peek(c) == ctx.TK_LPAREN {
+                    c.pos += 1
+                    bind_tk = c.pos
+                    c.pos += 1
+                    decl.ld_expect(c, ctx.TK_RPAREN)
+                    bind_ty = types.ty_elem(c, sty)
+                }
+            } elif decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "err") {
+                c.pos += 1
+                want_tag = 1
+                decl.ld_expect(c, ctx.TK_LPAREN)
+                bind_tk = c.pos
+                c.pos += 1
+                decl.ld_expect(c, ctx.TK_RPAREN)
+                bind_ty = types.ty_ext1(c, sty)
+            } else {
+                ctx.fail("invalid result switch arm (expected ok(...) or err(...))")
+            }
+        } elif sk == types.TYK_ENUM {
+            // Enum.Variant
+            decl.ld_parse_type(c)
+            decl.ld_expect(c, ctx.TK_DOT)
+            i64 vtk = c.pos
+            c.pos += 1
+            i64 vi = types.ty_find_enum_var(c, types.ty_elem(c, sty), c.tk_off[vtk], c.tk_len[vtk])
+            if vi < 0 { ctx.fail("unknown enum variant in switch") }
+            want_tag = c.ty_buf[types.TB_EV_BASE + vi * 4 + 2]
+        } elif sk == types.TYK_UNION {
+            // Union.Variant or Union<T>.Variant(bind)
+            decl.ld_parse_type(c)
+            decl.ld_expect(c, ctx.TK_DOT)
+            i64 vtk = c.pos
+            c.pos += 1
+            i64 vi = types.ty_find_union_var(c, types.ty_elem(c, sty), c.tk_off[vtk], c.tk_len[vtk])
+            if vi < 0 { ctx.fail("unknown union variant in switch") }
+            i64 vb = types.TB_UV_BASE + vi * 4
+            want_tag = c.ty_buf[vb + 3]
+            if decl.ld_peek(c) == ctx.TK_LPAREN {
+                c.pos += 1
+                bind_tk = c.pos
+                c.pos += 1
+                decl.ld_expect(c, ctx.TK_RPAREN)
+                bind_ty = c.ty_buf[vb + 2]
+            }
+        } else {
+            ctx.fail("switch requires enum, union, ?T, or T!E")
+        }
+
+        i64 wt = ir.ir_const_i(c, types.T_I64, want_tag)
+        if want_tag >= 0 and want_tag < 63 {
+            i64 bit = 1 << want_tag
+            if (seen_mask & bit) == 0 {
+                seen_mask = seen_mask | bit
+                arm_cnt += 1
+            }
+        } else {
+            arm_cnt += 1
+        }
+        i64 eq = ir.ir_new_val(c)
+        i64 ci = ir.ir_emit(c, ir.OP_CMP, eq, types.T_I64, tag_val, wt)
+        c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_EQ
+        i64 l_arm = ir.ir_new_lbl(c)
+        i64 l_nxt = ir.ir_new_lbl(c)
+        ir.ir_br(c, eq, l_arm, l_nxt)
+
+        ir.ir_label(c, l_arm)
+        i64 saved = low_push_scope(c)
+        if bind_tk >= 0 and bind_ty != types.T_VOID and !ctx.tok_is_str(c, bind_tk, "_") {
+            i64 bp = ir.ir_alloca(c, bind_ty)
+            if types.ty_is_agg(c, bind_ty) {
+                i64 sp = ir.ir_ptr_off(c, types.ty_ptr(c, bind_ty), scrut, 8)
+                ir.ir_memcpy(c, bp, sp, types.ty_size(c, bind_ty))
+            } else {
+                i64 bv = ir.ir_load(c, bind_ty, scrut, 8)
+                ir.ir_store(c, bind_ty, bp, bv, 0)
+            }
+            loc_add(c, c.tk_off[bind_tk], c.tk_len[bind_tk], bind_ty, bp)
+        }
+        decl.ld_skip_nl(c)
+        low_block(c)
+        low_pop_scope(c, saved)
+        ir.ir_jmp(c, l_end)
+        ir.ir_label(c, l_nxt)
+    }
+    decl.ld_expect(c, ctx.TK_RBRACE)
+    if sk == types.TYK_ENUM {
+        i64 ecnt = c.ty_buf[types.TB_EN_BASE + types.ty_elem(c, sty) * 8 + 5]
+        if arm_cnt < ecnt { ctx.fail("non-exhaustive enum switch") }
+    } elif sk == types.TYK_UNION {
+        i64 ucnt = c.ty_buf[types.TB_UN_BASE + types.ty_elem(c, sty) * 16 + 5]
+        if arm_cnt < ucnt { ctx.fail("non-exhaustive union switch") }
+    } elif sk == types.TYK_OPT or sk == types.TYK_RESULT {
+        if arm_cnt < 2 { ctx.fail("non-exhaustive switch") }
+    }
+    ir.ir_label(c, l_end)
+}
+
+private low_for(*ctx.Ctx c) {
+    c.pos += 1
+    if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected loop variable after 'for'") }
+    i64 vtk = c.pos
+    c.pos += 1
+    decl.ld_expect(c, ctx.TK_IN)
+
+    i64 first = low_expr(c, -1)
+    i64 fty = c.g_pool[decl.LS_EXPR_TY]
+    i64 nk = decl.ld_peek(c)
+
+    i64 saved = low_push_scope(c)
+    i64 l_hdr = ir.ir_new_lbl(c)
+    i64 l_body = ir.ir_new_lbl(c)
+    i64 l_step = ir.ir_new_lbl(c)
+    i64 l_end = ir.ir_new_lbl(c)
+
+    i64 lsp = c.g_pool[decl.LS_LOOP_SP]
+    c.g_pool[decl.LP_LOOP_BASE + lsp * 2]     = l_end
+    c.g_pool[decl.LP_LOOP_BASE + lsp * 2 + 1] = l_step
+    c.g_pool[decl.LS_LOOP_SP] = lsp + 1
+
+    if nk == ctx.TK_DOTDOT or nk == ctx.TK_DOTDOT_LT {
+        bool incl = (nk == ctx.TK_DOTDOT)
+        c.pos += 1
+        i64 hi = low_expr(c, fty)
+        i64 hty = c.g_pool[decl.LS_EXPR_TY]
+        // If lo was default i64 literal and hi is u64 (like 0..<items.len), promote lo to hi's type
+        i64 iv_ty = fty
+        if fty == types.T_I64 and hty == types.T_U64 {
+            iv_ty = types.T_U64
+            first = low_coerce(c, first, fty, iv_ty)
+        } else {
+            hi = low_coerce(c, hi, hty, iv_ty)
+        }
+        i64 iv_p = ir.ir_alloca(c, iv_ty)
+        ir.ir_store(c, iv_ty, iv_p, first, 0)
+        if !ctx.tok_is_str(c, vtk, "_") {
+            loc_add(c, c.tk_off[vtk], c.tk_len[vtk], iv_ty, iv_p)
+        }
+        ir.ir_label(c, l_hdr)
+        i64 cur = ir.ir_load(c, iv_ty, iv_p, 0)
+        i64 cond = ir.ir_new_val(c)
+        i64 ci = ir.ir_emit(c, ir.OP_CMP, cond, iv_ty, cur, hi)
+        if incl { c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_LE }
+        else    { c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_LT }
+        ir.ir_br(c, cond, l_body, l_end)
+
+        ir.ir_label(c, l_body)
+        decl.ld_skip_nl(c)
+        low_block(c)
+
+        ir.ir_label(c, l_step)
+        i64 cur2 = ir.ir_load(c, iv_ty, iv_p, 0)
+        i64 c1 = ir.ir_const_i(c, iv_ty, 1)
+        i64 nxt = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_ADD, nxt, iv_ty, cur2, c1)
+        ir.ir_store(c, iv_ty, iv_p, nxt, 0)
+        ir.ir_jmp(c, l_hdr)
+        ir.ir_label(c, l_end)
+    } else {
+        // Iterate over slice or array: for x in container { ... }
+        i64 tk = types.ty_kind(c, fty)
+        i64 data_ptr = first
+        i64 len_val = -1
+        i64 ety = types.ty_elem(c, fty)
+        if tk == types.TYK_ARRAY {
+            len_val = ir.ir_const_i(c, types.T_U64, types.ty_ext1(c, fty))
+        } elif types.ty_is_slice_like(c, fty) {
+            data_ptr = ir.ir_load(c, types.ty_ptr(c, ety), first, 0)
+            len_val  = ir.ir_load(c, types.T_U64, first, 8)
+        } else {
+            ctx.fail("for-in requires range, slice, or array")
+        }
+        i64 idx_p = ir.ir_alloca(c, types.T_U64)
+        i64 z = ir.ir_const_i(c, types.T_U64, 0)
+        ir.ir_store(c, types.T_U64, idx_p, z, 0)
+        i64 elem_p = ir.ir_alloca(c, ety)
+        if !ctx.tok_is_str(c, vtk, "_") {
+            loc_add(c, c.tk_off[vtk], c.tk_len[vtk], ety, elem_p)
+        }
+
+        ir.ir_label(c, l_hdr)
+        i64 cur = ir.ir_load(c, types.T_U64, idx_p, 0)
+        i64 cond = ir.ir_new_val(c)
+        i64 ci = ir.ir_emit(c, ir.OP_CMP, cond, types.T_U64, cur, len_val)
+        c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_LT
+        ir.ir_br(c, cond, l_body, l_end)
+
+        ir.ir_label(c, l_body)
+        i64 stride = types.ty_align_up(types.ty_size(c, ety), types.ty_align(c, ety))
+        i64 ep = ir.ir_ptr_add(c, types.ty_ptr(c, ety), data_ptr, cur, stride)
+        if types.ty_is_agg(c, ety) {
+            ir.ir_memcpy(c, elem_p, ep, types.ty_size(c, ety))
+        } else {
+            i64 ev = ir.ir_load(c, ety, ep, 0)
+            ir.ir_store(c, ety, elem_p, ev, 0)
+        }
+        decl.ld_skip_nl(c)
+        low_block(c)
+
+        ir.ir_label(c, l_step)
+        i64 cur2 = ir.ir_load(c, types.T_U64, idx_p, 0)
+        i64 c1 = ir.ir_const_i(c, types.T_U64, 1)
+        i64 nxt = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_ADD, nxt, types.T_U64, cur2, c1)
+        ir.ir_store(c, types.T_U64, idx_p, nxt, 0)
+        ir.ir_jmp(c, l_hdr)
+        ir.ir_label(c, l_end)
+    }
+
+    c.g_pool[decl.LS_LOOP_SP] = lsp
+    low_pop_scope(c, saved)
+}
+
+private low_stmt(*ctx.Ctx c) {
+    i64 k = decl.ld_peek(c)
+    if k == ctx.TK_NL {
+        c.pos += 1
+        return
+    }
+    if k == ctx.TK_IF {
+        c.pos += 1
+        i64 l_end = ir.ir_new_lbl(c)
+        i64 cond = low_expr(c, types.T_BOOL)
+        if c.g_pool[decl.LS_EXPR_TY] != types.T_BOOL { ctx.fail("if condition must be bool") }
+        i64 l_t = ir.ir_new_lbl(c)
+        i64 l_f = ir.ir_new_lbl(c)
+        ir.ir_br(c, cond, l_t, l_f)
+        ir.ir_label(c, l_t)
+        decl.ld_skip_nl(c)
+        low_block(c)
+        ir.ir_jmp(c, l_end)
+        ir.ir_label(c, l_f)
+
+        while c.pos < c.tk_cnt {
+            i64 saved_pos = c.pos
+            decl.ld_skip_nl(c)
+            if decl.ld_peek(c) == ctx.TK_ELIF {
+                c.pos += 1
+                i64 c2 = low_expr(c, types.T_BOOL)
+                if c.g_pool[decl.LS_EXPR_TY] != types.T_BOOL { ctx.fail("elif condition must be bool") }
+                i64 l_t2 = ir.ir_new_lbl(c)
+                i64 l_f2 = ir.ir_new_lbl(c)
+                ir.ir_br(c, c2, l_t2, l_f2)
+                ir.ir_label(c, l_t2)
+                decl.ld_skip_nl(c)
+                low_block(c)
+                ir.ir_jmp(c, l_end)
+                ir.ir_label(c, l_f2)
+            } elif decl.ld_peek(c) == ctx.TK_ELSE {
+                c.pos += 1
+                decl.ld_skip_nl(c)
+                low_block(c)
+                break
+            } else {
+                c.pos = saved_pos
+                break
+            }
+        }
+        ir.ir_label(c, l_end)
+        return
+    }
+    if k == ctx.TK_WHILE {
+        c.pos += 1
+        i64 l_hdr = ir.ir_new_lbl(c)
+        i64 l_body = ir.ir_new_lbl(c)
+        i64 l_end = ir.ir_new_lbl(c)
+        i64 lsp = c.g_pool[decl.LS_LOOP_SP]
+        c.g_pool[decl.LP_LOOP_BASE + lsp * 2]     = l_end
+        c.g_pool[decl.LP_LOOP_BASE + lsp * 2 + 1] = l_hdr
+        c.g_pool[decl.LS_LOOP_SP] = lsp + 1
+
+        ir.ir_label(c, l_hdr)
+        i64 cond = low_expr(c, types.T_BOOL)
+        if c.g_pool[decl.LS_EXPR_TY] != types.T_BOOL { ctx.fail("while condition must be bool") }
+        ir.ir_br(c, cond, l_body, l_end)
+        ir.ir_label(c, l_body)
+        decl.ld_skip_nl(c)
+        low_block(c)
+        ir.ir_jmp(c, l_hdr)
+        ir.ir_label(c, l_end)
+        c.g_pool[decl.LS_LOOP_SP] = lsp
+        return
+    }
+    if k == ctx.TK_FOR {
+        low_for(c)
+        return
+    }
+    if k == ctx.TK_SWITCH {
+        low_switch(c)
+        return
+    }
+    if k == ctx.TK_BREAK {
+        c.pos += 1
+        i64 lsp = c.g_pool[decl.LS_LOOP_SP]
+        if lsp <= 0 { ctx.fail("'break' outside loop") }
+        ir.ir_jmp(c, c.g_pool[decl.LP_LOOP_BASE + (lsp - 1) * 2])
+        return
+    }
+    if k == ctx.TK_CONTINUE {
+        c.pos += 1
+        i64 lsp = c.g_pool[decl.LS_LOOP_SP]
+        if lsp <= 0 { ctx.fail("'continue' outside loop") }
+        ir.ir_jmp(c, c.g_pool[decl.LP_LOOP_BASE + (lsp - 1) * 2 + 1])
+        return
+    }
+    if k == ctx.TK_RETURN {
+        c.pos += 1
+        i64 rty = c.g_pool[decl.LS_RET_TY]
+        i64 sret = c.g_pool[decl.LS_SRET_VAL]
+        i64 nk = decl.ld_peek(c)
+        if nk == ctx.TK_NL or nk == ctx.TK_RBRACE or nk == ctx.TK_EOF {
+            // Bare 'return' in void fn or !E fn (writes ok tag 0)
+            if types.ty_kind(c, rty) == types.TYK_RESULT and types.ty_elem(c, rty) == types.T_VOID {
+                i64 z = ir.ir_const_i(c, types.T_I64, 0)
+                ir.ir_store(c, types.T_I64, sret, z, 0)
+            }
+            ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+            return
+        }
+        i64 rv = low_expr(c, rty)
+        i64 sty = c.g_pool[decl.LS_EXPR_TY]
+        // Escape check: reject returning '&local' pointer or slice of local stack array
+        if (types.ty_kind(c, rty) == types.TYK_PTR or types.ty_is_slice_like(c, rty)) and c.g_pool[decl.LS_LVAL_LOC] != 0 {
+            ctx.fail("escape error: cannot return pointer or slice to local stack variable")
+        }
+        if types.ty_is_int(c, sty) and types.ty_is_int(c, rty) and sty != rty {
+            ctx.fail("type error: implicit integer conversion not allowed")
+        }
+        rv = low_coerce(c, rv, sty, rty)
+        if types.ty_is_agg(c, rty) {
+            ir.ir_memcpy(c, sret, rv, types.ty_size(c, rty))
+            ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+        } else {
+            ir.ir_emit(c, ir.OP_RET, -1, rty, rv, -1)
+        }
+        return
+    }
+
+    // Variable declaration: Type name = expr
+    if decl.ld_is_var_decl(c) {
+        i64 vty = decl.ld_parse_type(c)
+        if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected variable name") }
+        i64 ntk = c.pos
+        c.pos += 1
+        decl.ld_expect(c, ctx.TK_ASSIGN)
+        i64 init_v = low_expr(c, vty)
+        i64 isty = c.g_pool[decl.LS_EXPR_TY]
+        if types.ty_is_int(c, isty) and types.ty_is_int(c, vty) and isty != vty {
+            ctx.fail("type error: implicit integer conversion not allowed")
+        }
+        init_v = low_coerce(c, init_v, isty, vty)
+        i64 lptr = low_copy_to_alloca(c, init_v, vty)
+        loc_add(c, c.tk_off[ntk], c.tk_len[ntk], vty, lptr)
+        return
+    }
+
+    // Assignment, compound assignment, or expression statement
+    i64 lhs = low_expr(c, -1)
+    i64 lty = c.g_pool[decl.LS_EXPR_TY]
+    i64 is_lv = c.g_pool[decl.LS_IS_LVAL]
+    i64 lv_ptr = c.g_pool[decl.LS_LVAL_PTR]
+    i64 ak = decl.ld_peek(c)
+    if ak == ctx.TK_ASSIGN or ak == ctx.TK_PLUS_EQ or ak == ctx.TK_MINUS_EQ or ak == ctx.TK_STAR_EQ or ak == ctx.TK_SLASH_EQ {
+        if is_lv == 0 { ctx.fail("cannot assign to non-lvalue") }
+        c.pos += 1
+        i64 rhs = low_expr(c, lty)
+        i64 rsty = c.g_pool[decl.LS_EXPR_TY]
+        if types.ty_is_int(c, rsty) and types.ty_is_int(c, lty) and rsty != lty {
+            ctx.fail("type error: implicit integer conversion not allowed")
+        }
+        rhs = low_coerce(c, rhs, rsty, lty)
+        if ak == ctx.TK_ASSIGN {
+            if types.ty_is_agg(c, lty) {
+                ir.ir_memcpy(c, lv_ptr, rhs, types.ty_size(c, lty))
+            } else {
+                ir.ir_store(c, lty, lv_ptr, rhs, 0)
+            }
+        } else {
+            i64 op = ir.OP_ADD
+            if ak == ctx.TK_MINUS_EQ    { op = ir.OP_SUB }
+            elif ak == ctx.TK_STAR_EQ   { op = ir.OP_MUL }
+            elif ak == ctx.TK_SLASH_EQ  { op = ir.OP_DIV }
+            i64 dst = ir.ir_new_val(c)
+            ir.ir_emit(c, op, dst, lty, lhs, rhs)
+            ir.ir_store(c, lty, lv_ptr, dst, 0)
+        }
+    }
+}
+
+// ===== Lower All Functions (Including Monomorphized Generics Worklist) =====
+
+private low_one_func(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 fl = c.ir_buf[fb + 11]
+    if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 { return }
+    if (fl & 16) != 0 { return }
+
+    c.ir_buf[fb + 11] = fl | 16
+    c.cur_mod = c.ir_buf[fb + 2]
+    i64 ret_ty = c.ir_buf[fb + 4]
+
+    // If generic instance, push type-param env from orig_fid
+    i64 saved_env = c.ty_buf[types.TB_ENV_CNT]
+    if (fl & 8) != 0 {
+        i64 orig_fid = c.ir_buf[fb + 15]
+        i64 ob = ir.IB_FN_BASE + orig_fid * 16
+        i64 tps = c.ir_buf[ob + 13]
+        i64 tas = c.ir_buf[fb + 13]
+        i64 tac = c.ir_buf[fb + 14]
+        for k in 0..<tac {
+            i64 pb = types.TB_TP_BASE + (tps + k) * 4
+            i64 aty = c.ty_buf[types.TB_TP_BASE + (tas + k) * 4]
+            types.ty_env_push(c, c.ty_buf[pb], c.ty_buf[pb + 1], aty)
+        }
+    }
+
+    c.ir_buf[ir.IB_CUR_FN]   = fid
+    c.ir_buf[ir.IB_CUR_VCNT] = 0
+    c.ir_buf[ir.IB_CUR_LCNT] = 0
+    c.ir_buf[ir.IB_CUR_SCNT] = 0
+    c.g_pool[decl.LS_LOC_CNT] = 0
+    c.g_pool[decl.LS_SCOPE]   = 0
+    c.g_pool[decl.LS_LOOP_SP] = 0
+    c.g_pool[decl.LS_ARG_SP]  = 0
+    c.g_pool[decl.LS_RET_TY]  = ret_ty
+    c.g_pool[decl.LS_SRET_VAL] = -1
+
+    i64 istart = c.ir_buf[ir.IB_INST_CNT]
+
+    // If aggregate return, bind hidden sret pointer
+    if types.ty_is_agg(c, ret_ty) {
+        i64 sv = ir.ir_new_val(c)
+        ir.ir_emit(c, ir.OP_SRET_PTR, sv, types.ty_ptr(c, ret_ty), -1, -1)
+        c.g_pool[decl.LS_SRET_VAL] = sv
+    }
+
+    // Bind parameters into locals (making value copies for aggregates so mutations stay local)
+    i64 pstart = c.ir_buf[fb + 5]
+    i64 pcnt   = c.ir_buf[fb + 6]
+    for p in 0..<pcnt {
+        i64 pb = ir.IB_PM_BASE + (pstart + p) * 4
+        i64 pty = c.ir_buf[pb + 2]
+        i64 pv = ir.ir_new_val(c)
+        i64 pi = ir.ir_emit(c, ir.OP_PARAM, pv, pty, -1, -1)
+        c.ir_buf[ir.IB_IN_BASE + pi * 8 + 6] = p
+        i64 lptr = low_copy_to_alloca(c, pv, pty)
+        loc_add(c, c.ir_buf[pb], c.ir_buf[pb + 1], pty, lptr)
+    }
+
+    c.pos = c.ir_buf[fb + 12]
+    low_block(c)
+
+    // Ensure trailing return for void functions
+    if ret_ty == types.T_VOID {
+        ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+    }
+
+    c.ir_buf[fb + 7]  = istart
+    c.ir_buf[fb + 8]  = c.ir_buf[ir.IB_INST_CNT] - istart
+    c.ir_buf[fb + 9]  = c.ir_buf[ir.IB_CUR_VCNT]
+    c.ir_buf[fb + 10] = c.ir_buf[ir.IB_CUR_LCNT]
+    c.ir_buf[fb + 15] = c.ir_buf[ir.IB_CUR_SCNT]
+
+    c.ty_buf[types.TB_ENV_CNT] = saved_env
+}
+
+low_compile_all(*ctx.Ctx c) {
+    // Worklist loop: lowering a function may instantiate new generic functions at the end of IB_FN_CNT
+    i64 idx = 0
+    while idx < c.ir_buf[ir.IB_FN_CNT] {
+        low_one_func(c, idx)
+        idx += 1
+    }
+    if c.ir_buf[ir.IB_MAIN_FN] < 0 {
+        ctx.fail("no 'main()' entry point found")
+    }
+}
