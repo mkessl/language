@@ -1,0 +1,4451 @@
+# Zlib-licensed bootstrap compiler lang0 (x86-64 Linux ELF64)
+# Written directly in asm0 assembly; assembled by hex0 -> asm0 with ZERO C compiler.
+# Compiles the core bootstrap subset of .lang directly to native x86-64 ELF64 executables:
+#   Usage: lang0 <input.lang> <output_bin>
+#
+# Supported .lang subset (100% valid standard .lang):
+#   import mem | fs | os
+#   const i64 NAME = INT
+#   [T] func(params...) { ... }  (scalar i64/u64/u8/bool/*T, slices []u8/[]i64/ascii, mem.Arena)
+#   Expressions: int/hex/str/bool, unary -/!/~/&/*, binary + - * / % & | ^ << >> == != < <= > >= and or,
+#                casts i64/u64/u8(...), calls, s[i], s[lo..<hi], s.len, mem.*/fs.*/os.*/println/assert
+#   Statements:  T name = expr, lhs = / += / -= expr, if / elif / else, while, break, continue, return
+
+# ===== asm0 x86-64 Instruction Macros =====
+=PUSH_RAX      50
+=POP_RAX       58
+=PUSH_RCX      51
+=POP_RCX       59
+=PUSH_RDX      52
+=POP_RDX       5A
+=PUSH_RBX      53
+=POP_RBX       5B
+=PUSH_RBP      55
+=POP_RBP       5D
+=PUSH_RSI      56
+=POP_RSI       5E
+=PUSH_RDI      57
+=POP_RDI       5F
+=PUSH_R8       41 50
+=POP_R8        41 58
+=PUSH_R9       41 51
+=POP_R9        41 59
+=PUSH_R12      41 54
+=POP_R12       41 5C
+=PUSH_R13      41 55
+=POP_R13       41 5D
+
+=MOV_RBP_RSP   48 89 E5
+=MOV_RSP_RBP   48 89 EC
+=SUB_RSP_I8    48 83 EC
+=ADD_RSP_I8    48 83 C4
+=SUB_RSP_I32   48 81 EC
+=ADD_RSP_I32   48 81 C4
+=RET           C3
+=SYSCALL       0F 05
+=CALL          E8
+=JMP           E9
+=JE            0F 84
+=JNE           0F 85
+=JL            0F 8C
+=JLE           0F 8E
+=JG            0F 8F
+=JGE           0F 8D
+=JB            0F 82
+=JAE           0F 83
+=JBE           0F 86
+=JA            0F 87
+
+=MOV_RAX_I64   48 B8
+=MOV_RCX_I64   48 B9
+=MOV_RDX_I64   48 BA
+=MOV_RBX_I64   48 BB
+=MOV_RSI_I64   48 BE
+=MOV_RDI_I64   48 BF
+=MOV_R8_I64    49 B8
+=MOV_R9_I64    49 B9
+=MOV_R10_I64   49 BA
+=MOV_R12_I64   49 BC
+=MOV_R13_I64   49 BD
+=MOV_R14_I64   49 BE
+
+=MOV_EAX_I32   B8
+=MOV_ECX_I32   B9
+=MOV_EDX_I32   BA
+=MOV_ESI_I32   BE
+=MOV_EDI_I32   BF
+=XOR_EAX_EAX   31 C0
+=XOR_ECX_ECX   31 C9
+=XOR_EDX_EDX   31 D2
+=XOR_RBX_RBX   31 DB
+=INC_RBX       48 FF C3
+=XOR_EDI_EDI   31 FF
+=XOR_ESI_ESI   31 F6
+=XOR_R8_R8     45 31 C0
+=XOR_R9_R9     45 31 C9
+=XOR_R12_R12   45 31 E4
+=XOR_R13_R13   45 31 ED
+
+=MOV_RAX_RCX   48 89 C8
+=MOV_RAX_RDX   48 89 D0
+=MOV_RAX_RBX   48 89 D8
+=MOV_RAX_RSI   48 89 F0
+=MOV_RAX_RDI   48 89 F8
+=MOV_RAX_R12   4C 89 E0
+=MOV_RAX_R13   4C 89 E8
+=MOV_RCX_RAX   48 89 C1
+=MOV_RCX_RDX   48 89 D1
+=MOV_RDX_RAX   48 89 C2
+=MOV_RDX_RCX   48 89 CA
+=MOV_RDX_RSI   48 89 F2
+=MOV_RDX_RDI   48 89 FA
+=MOV_RBX_RAX   48 89 C3
+=MOV_RSI_RAX   48 89 C6
+=MOV_RSI_RDX   48 89 D6
+=MOV_RSI_RDI   48 89 FE
+=MOV_RDI_RAX   48 89 C7
+=MOV_RDI_RCX   48 89 CF
+=MOV_RDI_RSI   48 89 F7
+=MOV_R8_RAX    49 89 C0
+=MOV_R12_RAX   49 89 C4
+=MOV_R13_RAX   49 89 C5
+
+=ADD_RAX_RCX   48 01 C8
+=ADD_RAX_RDX   48 01 D0
+=ADD_RAX_R15   4C 01 F8
+=SUB_RAX_RCX   48 29 C8
+=SUB_RAX_RDX   48 29 D0
+=ADD_RAX_I32   48 05
+=SUB_RAX_I32   48 2D
+=ADD_RAX_I8    48 83 C0
+=SUB_RAX_I8    48 83 E8
+=INC_RAX       48 FF C0
+=DEC_RAX       48 FF C8
+=INC_RCX       48 FF C1
+=DEC_RCX       48 FF C9
+=INC_RSI       48 FF C6
+=INC_RDI       48 FF C7
+=INC_R12       49 FF C4
+=INC_R13       49 FF C5
+=SHL_RAX_I8    48 C1 E0
+=IMUL_RAX_I8   48 6B C0
+=NEG_RAX       48 F7 D8
+
+=TEST_RAX_RAX  48 85 C0
+=TEST_RCX_RCX  48 85 C9
+=TEST_RDX_RDX  48 85 D2
+=TEST_RSI_RSI  48 85 F6
+=TEST_AL_AL    84 C0
+=CMP_RAX_I32   48 3D
+=CMP_RAX_I8    48 83 F8
+=CMP_RAX_RCX   48 39 C8
+=CMP_RAX_RDX   48 39 D0
+=CMP_AL_I8     3C
+
+# State access via R14 = R15 + 0xC00000
+=LD_RAX_ST     49 8B 86
+=LD_RCX_ST     49 8B 8E
+=LD_RDX_ST     49 8B 96
+=LD_RSI_ST     49 8B B6
+=LD_RDI_ST     49 8B BE
+=ST_ST_RAX     49 89 86
+=ST_ST_RCX     49 89 8E
+=ST_ST_RDX     49 89 96
+=ST_ST_RSI     49 89 B6
+=LEA_RAX_ST    49 8D 86
+=LEA_RSI_ST    49 8D B6
+=LEA_RDI_ST    49 8D BE
+=INC_ST        49 FF 86
+=CMP_ST_I32    49 81 BE
+
+# Local stack frame access via RBP
+=LD_RAX_BP     48 8B 85
+=LD_RCX_BP     48 8B 8D
+=LD_RDX_BP     48 8B 95
+=LD_RSI_BP     48 8B B5
+=ST_BP_RAX     48 89 85
+=ST_BP_RCX     48 89 8D
+=ST_BP_RDX     48 89 95
+=LEA_RAX_BP    48 8D 85
+=LEA_RDI_BP    48 8D BD
+=LEA_RSI_BP    48 8D B5
+
+# ===== ELF64 Header (64 B) + PT_LOAD RX (56 B) =====
+7F 45 4C 46 02 01 01 00 00 00 00 00 00 00 00 00
+02 00 3E 00 01 00 00 00 $_start
+40 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 40 00 38 00 01 00 00 00 00 00 00 00
+01 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00
+00 00 40 00 00 00 00 00 00 00 40 00 00 00 00 00
+@_eof @_eof
+00 10 00 00 00 00 00 00
+
+# ===== State Offsets (relative to R14 = R15 + 0xC00000) =====
+#   0: src_pos       8: code_len     16: rodata_len   24: func_cnt
+#  32: const_cnt    40: local_cnt    48: call_fix_cnt 56: ro_fix_cnt
+#  64: tok_kind     72: tok_val      80: tok_len      88: local_stack
+#  96: sub_rsp_off 104: loop_depth  112: main_off    120: rt_arena_create
+# 128: rt_arena_all 136: rt_fs_read 144: rt_fs_wexec 152: rt_os_argc
+# 160: rt_os_arg   168: rt_os_exit  176: rt_str_eq   184: rt_panic
+# 192: rt_print_i  200: rt_write    208: rt_start    216: argv1
+# 224: argv2       232: expr_kind (0=scalar, 1=slice1, 2=slice8, 3=arena)
+# 240: brk_stack_sp (offset into brk_buf at +2048)
+# 248: cur_cont_lbl (code_off of active loop header)
+# 256..767: tok_buf[512]
+# 768..831: save_name1[64]
+# 832..895: save_name2[64]
+# 1024..2047: loop_cont[64] (u64) + loop_brk_base[64] (u64)
+# 2048..4095: brk_patches[256] (u64)
+#
+# Token kinds:
+#   0=EOF  1=IDENT  2=INT  3=STR
+#  10=+  11=-  12=*  13=/  14=%  15=&  16=|  17=^  18=~  19=
+#  20==  21=== 22=!= 23=<  24=<= 25=>  26=>= 27=<< 28=>>
+#  29=+= 30=-= 31=.  32=,  33=(  34=)  35={  36=}  37=[  38=]  39=..<
+
+:_start
+    # Kernel stack: [rsp]=argc, [rsp+8]=argv[0], [rsp+16]=argv[1], [rsp+24]=argv[2]
+    48 8B 04 24                 # mov rax, [rsp]
+    .CMP_RAX_I8 03
+    .JL %fail_usage
+    48 8B 6C 24 10              # mov rbp, [rsp+16]  ; argv[1]
+    48 8B 5C 24 18              # mov rbx, [rsp+24]  ; argv[2]
+    48 83 E4 F0                 # and rsp, -16
+
+    # mmap(0, 32 MiB = 0x2000000, RW, PRIV|ANON, -1, 0)
+    .XOR_EDI_EDI
+    .MOV_ESI_I32 ~0x2000000
+    .MOV_EDX_I32 ~3
+    .MOV_R10_I64 ^0x22
+    .MOV_R8_I64 ^-1
+    .XOR_R9_R9
+    .MOV_EAX_I32 ~9
+    .SYSCALL
+    49 89 C7                    # mov r15, rax
+    .MOV_R14_I64 ^0xC00000
+    4D 01 FE                    # add r14, r15       ; r14 = STATE base
+    49 89 AE ~216               # st argv1
+    49 89 9E ~224               # st argv2
+
+    # Extract directory prefix of argv1 into STATE+4096 (dir_buf) and dir_len into STATE+928
+    .LD_RSI_ST ~216
+    .XOR_ECX_ECX                # i = 0
+    .MOV_RDX_I64 ^-1            # last_slash = -1
+:dir_scan_lp
+    0F B6 04 0E                 # movzx eax, byte [rsi+rcx]
+    .TEST_AL_AL
+    .JE %dir_scan_done
+    .CMP_AL_I8 2F               # '/'
+    .JNE %dir_scan_nxt
+    .MOV_RDX_RCX
+:dir_scan_nxt
+    .INC_RCX
+    .JMP %dir_scan_lp
+:dir_scan_done
+    .TEST_RDX_RDX
+    .JL %dir_none
+    .ST_ST_RDX ~928             # dir_len = last_slash
+    .LEA_RDI_ST ~4096
+    .MOV_RCX_RDX
+    F3 A4                       # rep movsb
+:dir_none
+    # Load entry file + all transitively imported user modules in post-order into SRC (R15+0)
+    .LD_RDI_ST ~216
+    .CALL %load_file_postorder
+
+    # Emit runtime helpers into CODE_BUF, then parse & compile entire program
+    .CALL %emit_all_runtime
+    .CALL %next_tok
+    .CALL %parse_program
+    .CALL %patch_all_fixups
+    .CALL %write_elf_output
+
+    .MOV_EAX_I32 ~60
+    .XOR_EDI_EDI
+    .SYSCALL
+
+# load_file_postorder(rdi=cstr_path): loads imports recursively, then appends file to SRC
+:load_file_postorder
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .PUSH_R12
+    .PUSH_R13
+    .PUSH_RBX
+    .SUB_RSP_I32 ~600           # [rbp-64..-1] modname, [rbp-576..-65] child_path, [rbp-584] fstart, [rbp-592] flen, [rbp-600] saved_tmp
+
+    # openat(-100, path, 0, 0)
+    .MOV_RSI_RDI
+    .MOV_RDI_I64 ^-100
+    .XOR_EDX_EDX
+    45 31 D2
+    .MOV_EAX_I32 ~257
+    .SYSCALL
+    .TEST_RAX_RAX
+    .JL %fail_io
+    .MOV_R12_RAX                # fd
+
+    # Read file into R15 + 0x100000 + tmp_top
+    .LD_RAX_ST ~912             # saved tmp_top
+    .ST_BP_RAX ~-600
+    .ST_BP_RAX ~-584            # fstart (relative to R15+0x100000)
+    .XOR_R13_R13                # flen = 0
+:lfp_rd_lp
+    .XOR_EAX_EAX                # SYS_read
+    4C 89 E7                    # rdi = fd
+    .LD_RSI_BP ~-584
+    4C 01 EE                    # add rsi, r13
+    49 8D B4 37 ~0x100000       # lea rsi, [r15 + rsi + 0x100000]
+    .MOV_EDX_I32 ~0x40000
+    .SYSCALL
+    .TEST_RAX_RAX
+    .JLE %lfp_rd_done
+    49 01 C5                    # flen += nread
+    .JMP %lfp_rd_lp
+:lfp_rd_done
+    .MOV_RAX_R13
+    .ST_BP_RAX ~-592            # flen
+    .LD_RCX_BP ~-584
+    48 01 C1                    # fstart + flen
+    41 C6 84 0F ~0x100000 00    # NUL terminate
+    .INC_RCX
+    .ST_ST_RCX ~912             # tmp_top = fstart + flen + 1
+    .MOV_EAX_I32 ~3             # close(fd)
+    4C 89 E7
+    .SYSCALL
+
+    # Scan lines in [fstart .. fstart+flen) for "import <ident>"
+    .XOR_RBX_RBX                # pos = 0 (relative to fstart)
+:lfp_scan_lp
+    .LD_RAX_BP ~-592            # flen
+    48 39 C3                    # cmp rbx, flen
+    .JAE %lfp_scan_done
+    # Compute ptr = R15 + 0x100000 + fstart + pos
+    .LD_RCX_BP ~-584
+    48 01 D9                    # rcx = fstart + pos
+    49 8D B4 0F ~0x100000       # rsi = ptr
+    # Check remaining >= 8 bytes and starts with "import "
+    .LD_RAX_BP ~-592
+    48 29 D8                    # rem = flen - pos
+    .CMP_RAX_I8 08
+    .JB %lfp_next_line
+    81 3E 69 6D 70 6F           # cmp dword [rsi], "impo"
+    .JNE %lfp_next_line
+    66 81 7E 04 72 74           # cmp word [rsi+4], "rt"
+    .JNE %lfp_next_line
+    80 7E 06 20                 # cmp byte [rsi+6], ' '
+    .JNE %lfp_next_line
+
+    # Copy module identifier from rsi+7 into [rbp-64]
+    48 83 C6 07                 # rsi += 7
+    .LEA_RDI_BP ~-64
+    .XOR_ECX_ECX
+:lfp_id_lp
+    0F B6 04 0E                 # al = [rsi+rcx]
+    .CMP_AL_I8 5F               # '_'
+    .JE %lfp_id_ok
+    .CMP_AL_I8 2F               # '/' (subdirectory import)
+    .JE %lfp_id_ok
+    .CMP_AL_I8 30
+    .JB %lfp_id_done
+    .CMP_AL_I8 39
+    .JBE %lfp_id_ok
+    .CMP_AL_I8 41
+    .JB %lfp_id_done
+    .CMP_AL_I8 5A
+    .JBE %lfp_id_ok
+    .CMP_AL_I8 61
+    .JB %lfp_id_done
+    .CMP_AL_I8 7A
+    .JA %lfp_id_done
+:lfp_id_ok
+    88 04 0F                    # [rdi+rcx] = al
+    .INC_RCX
+    48 83 F9 2E                 # rcx < 46
+    .JB %lfp_id_lp
+:lfp_id_done
+    C6 04 0F 00                 # NUL terminate [rdi+rcx]
+    .TEST_RCX_RCX
+    .JE %lfp_next_line
+
+    # Skip builtin modules (mem, fs, os, time, sync, gpu)
+    .LEA_RDI_BP ~-64
+    .MOV_RSI_I64 $kw_mem
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+    .LEA_RDI_BP ~-64
+    .MOV_RSI_I64 $kw_fs
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+    .LEA_RDI_BP ~-64
+    .MOV_RSI_I64 $kw_os
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+    .LEA_RDI_BP ~-64
+    .MOV_RSI_I64 $kw_time
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+    .LEA_RDI_BP ~-64
+    .MOV_RSI_I64 $kw_sync
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+    .LEA_RDI_BP ~-64
+    .MOV_RSI_I64 $kw_gpu
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+
+    # Find basename pointer (after last '/' in [rbp-64]) -> rdx
+    .LEA_RSI_BP ~-64
+    48 89 F2                    # mov rdx, rsi
+:lfp_bn_lp
+    0F B6 06                    # al = [rsi]
+    .TEST_AL_AL
+    .JE %lfp_bn_done
+    .CMP_AL_I8 2F               # '/'
+    .JNE %lfp_bn_nxt
+    48 8D 56 01                 # lea rdx, [rsi+1]
+:lfp_bn_nxt
+    .INC_RSI
+    .JMP %lfp_bn_lp
+:lfp_bn_done
+
+    # Already loaded? (key = basename)
+    .PUSH_RDX
+    48 89 D7                    # mov rdi, rdx
+    .CALL %find_mod
+    .POP_RDX
+    .TEST_RAX_RAX
+    .JNE %lfp_next_line
+
+    # Register basename in loaded_mods[mod_cnt++] (R14 + 4608 + mod_cnt * 64)
+    .LD_RAX_ST ~920
+    .SHL_RAX_I8 06
+    49 8D BC 06 ~4608           # lea rdi, [r14 + rax + 4608]
+    48 89 D6                    # mov rsi, rdx
+:lfp_bn_cp
+    0F B6 06
+    88 07
+    .TEST_AL_AL
+    .JE %lfp_bn_cp_done
+    .INC_RSI
+    .INC_RDI
+    .JMP %lfp_bn_cp
+:lfp_bn_cp_done
+    .INC_ST ~920
+
+    # Build child path "<dir>/<mod>.lang" in [rbp-576]
+    .LEA_RDI_BP ~-576
+    .LD_RCX_ST ~928             # dir_len
+    .TEST_RCX_RCX
+    .JE %lfp_nodir
+    .LEA_RSI_ST ~4096
+    F3 A4
+    C6 07 2F                    # '/'
+    .INC_RDI
+:lfp_nodir
+    .LEA_RSI_BP ~-64
+:lfp_cp_nm
+    0F B6 06
+    .TEST_AL_AL
+    .JE %lfp_cp_ext
+    88 07
+    .INC_RSI
+    .INC_RDI
+    .JMP %lfp_cp_nm
+:lfp_cp_ext
+    C7 07 2E 6C 61 6E           # ".lan"
+    66 C7 47 04 67 00           # "g\0"
+
+    # Recurse
+    .LEA_RDI_BP ~-576
+    .CALL %load_file_postorder
+
+:lfp_next_line
+    .LD_RAX_BP ~-592
+    48 39 C3
+    .JAE %lfp_scan_done
+    .LD_RCX_BP ~-584
+    48 01 D9
+    41 0F B6 84 0F ~0x100000
+    .INC_RBX
+    .CMP_AL_I8 0A
+    .JNE %lfp_next_line
+    .JMP %lfp_scan_lp
+
+:lfp_scan_done
+    # Append [fstart .. fstart+flen) + '\n' to SRC[src_len..]
+    .LD_RCX_BP ~-584
+    49 8D B4 0F ~0x100000       # rsi = src bytes
+    .LD_RDX_ST ~904             # src_len
+    49 8D 3C 17                 # rdi = R15 + src_len
+    .LD_RCX_BP ~-592            # flen
+    .PUSH_RCX
+    F3 A4
+    C6 07 0A                    # '\n'
+    C6 47 01 00                 # '\0'
+    .POP_RCX
+    .INC_RCX
+    49 01 8E ~904               # src_len += flen + 1
+    .LD_RAX_BP ~-600
+    .ST_ST_RAX ~912             # restore tmp_top
+
+    .ADD_RSP_I32 ~600
+    .POP_RBX
+    .POP_R13
+    .POP_R12
+    .POP_RBP
+    .RET
+
+:fail_usage
+    .MOV_EAX_I32 ~1
+    .MOV_EDI_I32 ~2
+    .MOV_RSI_I64 $msg_usage
+    .MOV_EDX_I32 ~33
+    .SYSCALL
+    .JMP %fail_die
+:fail_io
+    .MOV_EAX_I32 ~1
+    .MOV_EDI_I32 ~2
+    .MOV_RSI_I64 $msg_io
+    .MOV_EDX_I32 ~16
+    .SYSCALL
+    .JMP %fail_die
+:fail_parse
+    .MOV_EAX_I32 ~1
+    .MOV_EDI_I32 ~2
+    .MOV_RSI_I64 $msg_err
+    .MOV_EDX_I32 ~20
+    .SYSCALL
+:fail_die
+    .MOV_EAX_I32 ~60
+    .MOV_EDI_I32 ~1
+    .SYSCALL
+
+:msg_usage "usage: lang0 <in.lang> <out_bin>\n"
+:msg_io    "lang0: io error\n"
+:msg_err   "lang0: syntax error\n"
+
+# ===== Emitter Helpers (CODE_BUF at R15+0x200000, RODATA at R15+0x600000) =====
+:em1
+    .LD_RCX_ST ~8               # code_len
+    41 88 84 0F ~0x200000       # mov [r15+rcx+0x200000], al
+    .INC_ST ~8
+    .RET
+
+:em2
+    .PUSH_RAX
+    .CALL %em1
+    .POP_RAX
+    48 C1 E8 08                 # shr rax, 8
+    .CALL %em1
+    .RET
+
+:em4
+    .LD_RCX_ST ~8
+    41 89 84 0F ~0x200000       # mov [r15+rcx+0x200000], eax
+    48 83 C1 04                 # add rcx, 4
+    .ST_ST_RCX ~8
+    .RET
+
+:em8
+    .LD_RCX_ST ~8
+    49 89 84 0F ~0x200000       # mov [r15+rcx+0x200000], rax
+    48 83 C1 08                 # add rcx, 8
+    .ST_ST_RCX ~8
+    .RET
+
+# patch_rel32(rdi=patch_off, rsi=target_off)
+:patch_rel32
+    .MOV_RAX_RSI
+    48 29 F8                    # sub rax, rdi
+    .SUB_RAX_I8 04
+    41 89 84 3F ~0x200000       # mov [r15+rdi+0x200000], eax
+    .RET
+
+# patch_i32(rdi=patch_off, rsi=val)
+:patch_i32
+    41 89 B4 3F ~0x200000       # mov [r15+rdi+0x200000], esi
+    .RET
+
+# em_mov_rax_i64(rdi=val): 48 B8 <val>
+:em_mov_rax_i64
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xB848
+    .CALL %em2
+    .POP_RAX
+    .CALL %em8
+    .RET
+
+# em_mov_rcx_i64(rdi=val): 48 B9 <val>
+:em_mov_rcx_i64
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xB948
+    .CALL %em2
+    .POP_RAX
+    .CALL %em8
+    .RET
+
+# em_mov_rdx_i64(rdi=val): 48 BA <val>
+:em_mov_rdx_i64
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xBA48
+    .CALL %em2
+    .POP_RAX
+    .CALL %em8
+    .RET
+
+# em_mov_rdi_i64(rdi=val): 48 BF <val>
+:em_mov_rdi_i64
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xBF48
+    .CALL %em2
+    .POP_RAX
+    .CALL %em8
+    .RET
+
+# em_mov_rsi_i64(rdi=val): 48 BE <val>
+:em_mov_rsi_i64
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xBE48
+    .CALL %em2
+    .POP_RAX
+    .CALL %em8
+    .RET
+
+# em_call_rel(rdi=target_off)
+:em_call_rel
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xE8
+    .CALL %em1
+    .LD_RDI_ST ~8               # patch_off
+    .XOR_EAX_EAX
+    .CALL %em4
+    .POP_RSI                    # target_off
+    .CALL %patch_rel32
+    .RET
+
+# em_jmp_ph() -> rax=patch_off
+:em_jmp_ph
+    .MOV_EAX_I32 ~0xE9
+    .CALL %em1
+    .LD_RAX_ST ~8
+    .PUSH_RAX
+    .XOR_EAX_EAX
+    .CALL %em4
+    .POP_RAX
+    .RET
+
+# em_jz_ph() -> rax=patch_off (test rax,rax; je rel32)
+:em_jz_ph
+    .MOV_EAX_I32 ~0x8548
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC0
+    .CALL %em1
+    .MOV_EAX_I32 ~0x840F
+    .CALL %em2
+    .LD_RAX_ST ~8
+    .PUSH_RAX
+    .XOR_EAX_EAX
+    .CALL %em4
+    .POP_RAX
+    .RET
+
+# em_jnz_ph() -> rax=patch_off (test rax,rax; jne rel32)
+:em_jnz_ph
+    .MOV_EAX_I32 ~0x8548
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC0
+    .CALL %em1
+    .MOV_EAX_I32 ~0x850F
+    .CALL %em2
+    .LD_RAX_ST ~8
+    .PUSH_RAX
+    .XOR_EAX_EAX
+    .CALL %em4
+    .POP_RAX
+    .RET
+
+# em_ld_bp(rdi=rbp_off): mov rax, [rbp + disp32] (48 8B 85 disp32)
+:em_ld_bp
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8B48
+    .CALL %em2
+    .MOV_EAX_I32 ~0x85
+    .CALL %em1
+    .POP_RAX
+    .CALL %em4
+    .RET
+
+# em_st_bp(rdi=rbp_off): mov [rbp + disp32], rax (48 89 85 disp32)
+:em_st_bp
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0x85
+    .CALL %em1
+    .POP_RAX
+    .CALL %em4
+    .RET
+
+# em_lea_bp(rdi=rbp_off): lea rax, [rbp + disp32] (48 8D 85 disp32)
+:em_lea_bp
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8D48
+    .CALL %em2
+    .MOV_EAX_I32 ~0x85
+    .CALL %em1
+    .POP_RAX
+    .CALL %em4
+    .RET
+
+# em_ro_addr(rdi=rodata_off): mov rax, imm64 + record rodata fixup
+:em_ro_addr
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0xB848
+    .CALL %em2
+    .LD_RAX_ST ~8               # patch_off
+    .LD_RCX_ST ~56              # ro_fix_cnt
+    .MOV_RDX_RCX
+    48 C1 E2 04                 # shl rdx, 4
+    49 89 84 17 ~0xB00000       # fix[i].patch_off = patch_off
+    .POP_RSI                    # rodata_off
+    49 89 B4 17 ~0xB00008       # fix[i].ro_off = rodata_off
+    .INC_ST ~56
+    .XOR_EAX_EAX
+    .CALL %em8
+    .RET
+
+# add_rodata(rdi=ptr, rsi=len) -> rax=rodata_off (also appends trailing NUL)
+:add_rodata
+    .LD_RAX_ST ~16              # rodata_len
+    .PUSH_RAX
+    49 8D 84 07 ~0x600000       # rdi_dst = RODATA + rodata_len
+    .PUSH_RSI                   # len
+    .MOV_RCX_RAX
+    # copy rsi bytes from rdi -> rcx
+    .MOV_RDX_RDI                # src
+    .MOV_RDI_RCX                # dst
+    .MOV_RSI_RDX                # src
+    .POP_RCX                    # len
+    .PUSH_RCX
+    F3 A4                       # rep movsb
+    C6 07 00                    # mov byte [rdi], 0
+    .POP_RCX
+    .INC_RCX
+    49 01 8E ~16                # rodata_len += len + 1
+    .POP_RAX
+    .RET
+
+# ===== String Compare & Table Lookups =====
+# streq_cstr(rdi=s1, rsi=s2) -> rax (1 if equal else 0)
+:streq_cstr
+    0F B6 07                    # movzx eax, byte [rdi]
+    0F B6 0E                    # movzx ecx, byte [rsi]
+    39 C8                       # cmp eax, ecx
+    .JNE %streq_no
+    .TEST_AL_AL
+    .JE %streq_yes
+    .INC_RDI
+    .INC_RSI
+    .JMP %streq_cstr
+:streq_yes
+    .MOV_EAX_I32 ~1
+    .RET
+:streq_no
+    .XOR_EAX_EAX
+    .RET
+
+# tok_is(rdi=cstr) -> rax (1 if tok_kind==1 and tok_buf==cstr)
+:tok_is
+    .CMP_ST_I32 ~64 ~1
+    .JNE %streq_no
+    .LEA_RSI_ST ~256
+    .JMP %streq_cstr
+
+# copy_tok_to(rdi=dst_64b)
+:copy_tok_to
+    .LEA_RSI_ST ~256
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .RET
+
+# find_const(rdi=name) -> rax = entry ptr or 0
+:find_const
+    .PUSH_R12
+    .PUSH_R13
+    .MOV_R12_RAX
+    49 89 FC                    # r12 = name
+    .XOR_R13_R13                # i = 0
+:fc_lp
+    .LD_RAX_ST ~32
+    4C 39 E8                    # cmp rax, r13 (const_cnt vs i)
+    .JBE %fc_nf
+    .MOV_RAX_R13
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0x800000       # entry ptr
+    .PUSH_RDI
+    4C 89 E6                    # rsi = name
+    .CALL %streq_cstr
+    .POP_RDX
+    .TEST_RAX_RAX
+    .JNE %fc_hit
+    .INC_R13
+    .JMP %fc_lp
+:fc_hit
+    .MOV_RAX_RDX
+    .POP_R13
+    .POP_R12
+    .RET
+:fc_nf
+    .XOR_EAX_EAX
+    .POP_R13
+    .POP_R12
+    .RET
+
+# find_local(rdi=name) -> rax = entry ptr or 0 (searches from newest to oldest)
+:find_local
+    .PUSH_R12
+    .PUSH_R13
+    49 89 FC                    # r12 = name
+    .LD_RAX_ST ~40              # local_cnt
+    .MOV_R13_RAX
+:floc_lp
+    4D 85 ED                    # test r13, r13
+    .JE %fc_nf
+    49 FF CD                    # dec r13
+    .MOV_RAX_R13
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0x900000
+    .PUSH_RDI
+    4C 89 E6
+    .CALL %streq_cstr
+    .POP_RDX
+    .TEST_RAX_RAX
+    .JNE %fc_hit
+    .JMP %floc_lp
+
+# find_mod(rdi=name) -> rax (1 if loaded user module, else 0)
+:find_mod
+    .PUSH_R12
+    .PUSH_R13
+    49 89 FC                    # r12 = name
+    .XOR_R13_R13
+:fm_lp
+    .LD_RAX_ST ~920
+    4C 39 E8
+    .JBE %fc_nf
+    .MOV_RAX_R13
+    .SHL_RAX_I8 06
+    49 8D BC 06 ~4608
+    4C 89 E6
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JNE %fm_yes
+    .INC_R13
+    .JMP %fm_lp
+:fm_yes
+    .MOV_EAX_I32 ~1
+    .POP_R13
+    .POP_R12
+    .RET
+
+# find_struct(rdi=name) -> rax = entry ptr in STRUCTS (R15+0xD80000) or 0
+:find_struct
+    .PUSH_R12
+    .PUSH_R13
+    49 89 FC
+    .XOR_R13_R13
+:fs_lp
+    .LD_RAX_ST ~936
+    4C 39 E8
+    .JBE %fc_nf
+    .MOV_RAX_R13
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0xD80000
+    .PUSH_RDI
+    4C 89 E6
+    .CALL %streq_cstr
+    .POP_RDX
+    .TEST_RAX_RAX
+    .JNE %fc_hit
+    .INC_R13
+    .JMP %fs_lp
+
+# find_field(rdi=name) -> rax = entry ptr in FIELDS (R15+0xD00000) or 0
+:find_field
+    .PUSH_R12
+    .PUSH_R13
+    49 89 FC
+    .XOR_R13_R13
+:ff_lp
+    .LD_RAX_ST ~944
+    4C 39 E8
+    .JBE %fc_nf
+    .MOV_RAX_R13
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0xD00000
+    .PUSH_RDI
+    4C 89 E6
+    .CALL %streq_cstr
+    .POP_RDX
+    .TEST_RAX_RAX
+    .JNE %fc_hit
+    .INC_R13
+    .JMP %ff_lp
+
+# add_local(rdi=name, rsi=kind) -> rax = rbp_off
+# kind: 0=scalar(8), 1=[]u8/ascii(16), 2=[]i64(16), 3=Arena(24), 4=*Struct(8), 5=Struct(struct_sz)
+:add_local
+    .PUSH_RSI                   # kind
+    .PUSH_RDI                   # name
+    .MOV_RAX_RSI
+    .CMP_RAX_I8 00
+    .JE %al_sz8
+    .CMP_RAX_I8 04
+    .JE %al_sz8
+    .CMP_RAX_I8 03
+    .JE %al_sz24
+    .CMP_RAX_I8 05
+    .JE %al_szst
+    .MOV_EAX_I32 ~16
+    .JMP %al_alloc
+:al_sz8
+    .MOV_EAX_I32 ~8
+    .JMP %al_alloc
+:al_sz24
+    .MOV_EAX_I32 ~24
+    .JMP %al_alloc
+:al_szst
+    .LD_RAX_ST ~952
+:al_alloc
+    .LD_RCX_ST ~88              # local_stack
+    .ADD_RAX_RCX
+    .ST_ST_RAX ~88              # local_stack += sz
+    .NEG_RAX                    # rbp_off = -local_stack
+    .PUSH_RAX                   # save rbp_off
+    .LD_RCX_ST ~40              # local_cnt
+    48 C1 E1 06                 # * 64
+    49 8D BC 0F ~0x900000       # dst entry
+    .MOV_RDX_RAX                # save rbp_off
+    48 8B 74 24 08              # rsi = name
+    .PUSH_RDI
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .POP_RDI
+    .POP_RAX                    # rbp_off
+    .POP_RCX                    # discard name
+    .POP_RSI                    # kind
+    48 89 47 30                 # entry.rbp_off = rbp_off
+    48 89 77 38                 # entry.kind = kind
+    .INC_ST ~40
+    .RET
+
+# add_call_fixup(rdi=name, rsi=patch_off)
+:add_call_fixup
+    .PUSH_RSI
+    .PUSH_RDI
+    .LD_RAX_ST ~48              # call_fix_cnt
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0xA00000
+    .POP_RSI                    # name
+    .PUSH_RDI
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .POP_RDI
+    .POP_RAX                    # patch_off
+    48 89 47 30
+    .INC_ST ~48
+    .RET
+
+# ===== Lexer (next_tok) =====
+:next_tok
+    # Zero tok_buf[0..511] and tok_nl (at state+896)
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~896
+    .LEA_RDI_ST ~256
+    .MOV_ECX_I32 ~512
+    F3 AA
+:lex_skip
+    .LD_RCX_ST ~0               # src_pos
+    41 0F B6 04 0F              # movzx eax, byte [r15 + rcx]
+    .TEST_AL_AL
+    .JE %lex_eof
+    .CMP_AL_I8 20
+    .JA %lex_chk_cmt
+    .CMP_AL_I8 0A
+    .JNE %lex_ws_inc
+    .MOV_EAX_I32 ~1
+    .ST_ST_RAX ~896             # tok_nl = 1
+:lex_ws_inc
+    .INC_ST ~0
+    .JMP %lex_skip
+:lex_chk_cmt
+    .CMP_AL_I8 2F               # '/'
+    .JNE %lex_start
+    41 80 7C 0F 01 2F           # cmp byte [r15+rcx+1], '/'
+    .JNE %lex_start
+:lex_cmt_lp
+    .INC_ST ~0
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F
+    .TEST_AL_AL
+    .JE %lex_eof
+    .CMP_AL_I8 0A
+    .JNE %lex_cmt_lp
+    .MOV_EAX_I32 ~1
+    .ST_ST_RAX ~896             # tok_nl = 1
+    .INC_ST ~0
+    .JMP %lex_skip
+:lex_eof
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~64
+    .RET
+
+:lex_start
+    # String literal "..."
+    .CMP_AL_I8 22
+    .JE %lex_str
+    # Number 0..9
+    .CMP_AL_I8 30
+    .JB %lex_not_num
+    .CMP_AL_I8 39
+    .JBE %lex_num
+:lex_not_num
+    # Identifier A-Z, a-z, _
+    .CMP_AL_I8 5F               # '_'
+    .JE %lex_ident
+    .CMP_AL_I8 41
+    .JB %lex_op
+    .CMP_AL_I8 5A
+    .JBE %lex_ident
+    .CMP_AL_I8 61
+    .JB %lex_op
+    .CMP_AL_I8 7A
+    .JBE %lex_ident
+    .JMP %lex_op
+
+:lex_ident
+    .LEA_RDI_ST ~256
+    .XOR_EDX_EDX                # len = 0
+:li_lp
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F
+    .CMP_AL_I8 5F               # '_'
+    .JE %li_ok
+    .CMP_AL_I8 30
+    .JB %li_done
+    .CMP_AL_I8 39
+    .JBE %li_ok
+    .CMP_AL_I8 41
+    .JB %li_done
+    .CMP_AL_I8 5A
+    .JBE %li_ok
+    .CMP_AL_I8 61
+    .JB %li_done
+    .CMP_AL_I8 7A
+    .JA %li_done
+:li_ok
+    .INC_ST ~0
+    48 83 FA 2E                 # cmp rdx, 46
+    .JAE %li_lp
+    88 04 17                    # mov [rdi + rdx], al
+    48 FF C2                    # inc rdx
+    .JMP %li_lp
+:li_done
+    .MOV_EAX_I32 ~1
+    .ST_ST_RAX ~64
+    .ST_ST_RDX ~80
+    .RET
+
+:lex_num
+    .XOR_EDX_EDX                # acc = 0
+    # Check 0x hex
+    .CMP_AL_I8 30
+    .JNE %ln_dec
+    .LD_RCX_ST ~0
+    41 80 7C 0F 01 78           # 'x'
+    .JE %ln_hex
+    41 80 7C 0F 01 58           # 'X'
+    .JNE %ln_dec
+:ln_hex
+    49 83 86 ~0 02              # src_pos += 2
+:lnh_lp
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F
+    .CMP_AL_I8 5F               # '_'
+    .JNE %lnh_d
+    .INC_ST ~0
+    .JMP %lnh_lp
+:lnh_d
+    .CMP_AL_I8 30
+    .JB %ln_done
+    .CMP_AL_I8 39
+    .JBE %lnh_09
+    .CMP_AL_I8 41
+    .JB %ln_done
+    .CMP_AL_I8 46
+    .JBE %lnh_AF
+    .CMP_AL_I8 61
+    .JB %ln_done
+    .CMP_AL_I8 66
+    .JA %ln_done
+    2C 57                       # sub al, 0x57
+    .JMP %lnh_add
+:lnh_09
+    2C 30
+    .JMP %lnh_add
+:lnh_AF
+    2C 37
+:lnh_add
+    .INC_ST ~0
+    48 C1 E2 04                 # shl rdx, 4
+    48 01 C2                    # add rdx, rax
+    .JMP %lnh_lp
+:ln_dec
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F
+    .CMP_AL_I8 5F
+    .JNE %lnd_d
+    .INC_ST ~0
+    .JMP %ln_dec
+:lnd_d
+    .CMP_AL_I8 30
+    .JB %ln_done
+    .CMP_AL_I8 39
+    .JA %ln_done
+    .INC_ST ~0
+    2C 30
+    48 6B D2 0A                 # imul rdx, rdx, 10
+    48 01 C2                    # add rdx, rax
+    .JMP %ln_dec
+:ln_done
+    .MOV_EAX_I32 ~2
+    .ST_ST_RAX ~64
+    .ST_ST_RDX ~72
+    .RET
+
+:lex_str
+    .INC_ST ~0                  # skip opening '"'
+    .LEA_RDI_ST ~256
+    .XOR_EDX_EDX
+:ls_lp
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F
+    .TEST_AL_AL
+    .JE %ls_done
+    .INC_ST ~0
+    .CMP_AL_I8 22               # '"'
+    .JE %ls_done
+    .CMP_AL_I8 5C               # '\\'
+    .JNE %ls_put
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F
+    .INC_ST ~0
+    .CMP_AL_I8 6E               # 'n'
+    .JNE %ls_et
+    B0 0A
+    .JMP %ls_put
+:ls_et
+    .CMP_AL_I8 74               # 't'
+    .JNE %ls_er
+    B0 09
+    .JMP %ls_put
+:ls_er
+    .CMP_AL_I8 72               # 'r'
+    .JNE %ls_e0
+    B0 0D
+    .JMP %ls_put
+:ls_e0
+    .CMP_AL_I8 30               # '0'
+    .JNE %ls_put
+    30 C0
+:ls_put
+    48 81 FA ~510
+    .JAE %ls_lp
+    88 04 17
+    48 FF C2
+    .JMP %ls_lp
+:ls_done
+    .MOV_EAX_I32 ~3
+    .ST_ST_RAX ~64
+    .ST_ST_RDX ~80
+    .RET
+
+:lex_op
+    .LD_RCX_ST ~0
+    41 0F B6 04 0F              # ch0
+    41 0F B6 54 0F 01           # ch1
+    .INC_ST ~0
+    .CMP_AL_I8 2B               # '+'
+    .JNE %lo_sub
+    80 FA 3D                    # cmp dl, '='
+    .JNE %lo_plus1
+    .INC_ST ~0
+    .MOV_EAX_I32 ~29            # +=
+    .JMP %lo_ret
+:lo_plus1
+    .MOV_EAX_I32 ~10
+    .JMP %lo_ret
+:lo_sub
+    .CMP_AL_I8 2D               # '-'
+    .JNE %lo_mul
+    80 FA 3D
+    .JNE %lo_sub1
+    .INC_ST ~0
+    .MOV_EAX_I32 ~30            # -=
+    .JMP %lo_ret
+:lo_sub1
+    .MOV_EAX_I32 ~11
+    .JMP %lo_ret
+:lo_mul
+    .CMP_AL_I8 2A
+    .JNE %lo_div
+    .MOV_EAX_I32 ~12
+    .JMP %lo_ret
+:lo_div
+    .CMP_AL_I8 2F
+    .JNE %lo_mod
+    .MOV_EAX_I32 ~13
+    .JMP %lo_ret
+:lo_mod
+    .CMP_AL_I8 25
+    .JNE %lo_amp
+    .MOV_EAX_I32 ~14
+    .JMP %lo_ret
+:lo_amp
+    .CMP_AL_I8 26
+    .JNE %lo_pipe
+    .MOV_EAX_I32 ~15
+    .JMP %lo_ret
+:lo_pipe
+    .CMP_AL_I8 7C
+    .JNE %lo_caret
+    .MOV_EAX_I32 ~16
+    .JMP %lo_ret
+:lo_caret
+    .CMP_AL_I8 5E
+    .JNE %lo_tilde
+    .MOV_EAX_I32 ~17
+    .JMP %lo_ret
+:lo_tilde
+    .CMP_AL_I8 7E
+    .JNE %lo_bang
+    .MOV_EAX_I32 ~18
+    .JMP %lo_ret
+:lo_bang
+    .CMP_AL_I8 21
+    .JNE %lo_eq
+    80 FA 3D
+    .JNE %lo_bang1
+    .INC_ST ~0
+    .MOV_EAX_I32 ~22            # !=
+    .JMP %lo_ret
+:lo_bang1
+    .MOV_EAX_I32 ~19
+    .JMP %lo_ret
+:lo_eq
+    .CMP_AL_I8 3D
+    .JNE %lo_lt
+    80 FA 3D
+    .JNE %lo_eq1
+    .INC_ST ~0
+    .MOV_EAX_I32 ~21            # ==
+    .JMP %lo_ret
+:lo_eq1
+    .MOV_EAX_I32 ~20
+    .JMP %lo_ret
+:lo_lt
+    .CMP_AL_I8 3C
+    .JNE %lo_gt
+    80 FA 3D
+    .JNE %lo_shl
+    .INC_ST ~0
+    .MOV_EAX_I32 ~24            # <=
+    .JMP %lo_ret
+:lo_shl
+    80 FA 3C
+    .JNE %lo_lt1
+    .INC_ST ~0
+    .MOV_EAX_I32 ~27            # <<
+    .JMP %lo_ret
+:lo_lt1
+    .MOV_EAX_I32 ~23
+    .JMP %lo_ret
+:lo_gt
+    .CMP_AL_I8 3E
+    .JNE %lo_dot
+    80 FA 3D
+    .JNE %lo_shr
+    .INC_ST ~0
+    .MOV_EAX_I32 ~26            # >=
+    .JMP %lo_ret
+:lo_shr
+    80 FA 3E
+    .JNE %lo_gt1
+    .INC_ST ~0
+    .MOV_EAX_I32 ~28            # >>
+    .JMP %lo_ret
+:lo_gt1
+    .MOV_EAX_I32 ~25
+    .JMP %lo_ret
+:lo_dot
+    .CMP_AL_I8 2E               # '.' or '..<'
+    .JNE %lo_comma
+    80 FA 2E
+    .JNE %lo_dot1
+    49 83 86 ~0 02              # skip '.<'
+    .MOV_EAX_I32 ~39            # ..<
+    .JMP %lo_ret
+:lo_dot1
+    .MOV_EAX_I32 ~31
+    .JMP %lo_ret
+:lo_comma
+    .CMP_AL_I8 2C
+    .JNE %lo_lp
+    .MOV_EAX_I32 ~32
+    .JMP %lo_ret
+:lo_lp
+    .CMP_AL_I8 28
+    .JNE %lo_rp
+    .MOV_EAX_I32 ~33
+    .JMP %lo_ret
+:lo_rp
+    .CMP_AL_I8 29
+    .JNE %lo_lb
+    .MOV_EAX_I32 ~34
+    .JMP %lo_ret
+:lo_lb
+    .CMP_AL_I8 7B
+    .JNE %lo_rb
+    .MOV_EAX_I32 ~35
+    .JMP %lo_ret
+:lo_rb
+    .CMP_AL_I8 7D
+    .JNE %lo_lbr
+    .MOV_EAX_I32 ~36
+    .JMP %lo_ret
+:lo_lbr
+    .CMP_AL_I8 5B
+    .JNE %lo_rbr
+    .MOV_EAX_I32 ~37
+    .JMP %lo_ret
+:lo_rbr
+    .CMP_AL_I8 5D
+    .JNE %fail_parse
+    .MOV_EAX_I32 ~38
+:lo_ret
+    .ST_ST_RAX ~64
+    .RET
+
+# ===== Emitted Runtime Blob (copied verbatim to CODE_BUF[0..]) =====
+# All internal calls/jumps are PC-relative; g_argc sits at 0x400078, g_argv at 0x400080.
+:emit_all_runtime
+    .MOV_RSI_I64 $rt_blob_start
+    49 8D BF ~0x200000          # lea rdi, [r15 + 0x200000]
+    .MOV_RAX_I64 $rt_blob_end
+    .MOV_RCX_I64 $rt_blob_start
+    .SUB_RAX_RCX
+    .ST_ST_RAX ~8               # code_len = rt_blob_len
+    .MOV_RCX_RAX
+    F3 A4                       # rep movsb
+    # Record runtime offsets relative to rt_blob_start
+    .MOV_RDX_I64 $rt_blob_start
+    .MOV_RAX_I64 $rt_b_arena_create
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~120
+    .MOV_RAX_I64 $rt_b_arena_alloc
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~128
+    .MOV_RAX_I64 $rt_b_fs_read
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~136
+    .MOV_RAX_I64 $rt_b_fs_wexec
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~144
+    .MOV_RAX_I64 $rt_b_os_argc
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~152
+    .MOV_RAX_I64 $rt_b_os_arg
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~160
+    .MOV_RAX_I64 $rt_b_os_exit
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~168
+    .MOV_RAX_I64 $rt_b_str_eq
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~176
+    .MOV_RAX_I64 $rt_b_panic
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~184
+    .MOV_RAX_I64 $rt_b_print_i64
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~192
+    .MOV_RAX_I64 $rt_b_write
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~200
+    .MOV_RAX_I64 $rt_b_start
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~208
+    .MOV_RAX_I64 $rt_b_arena_destroy
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~960
+    .MOV_RAX_I64 $rt_b_os_run
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~968
+    .MOV_RAX_I64 $rt_b_time_now_ns
+    .SUB_RAX_RDX
+    .ST_ST_RAX ~976
+    .RET
+
+:rt_blob_start
+:rt_b_start
+    48 8B 04 24                 # mov rax, [rsp]         ; argc
+    48 8D 4C 24 08              # lea rcx, [rsp+8]       ; argv
+    .MOV_RDX_I64 ^0x400078
+    48 89 02                    # mov [0x400078], rax
+    48 89 4A 08                 # mov [0x400080], rcx
+    48 83 E4 F0                 # and rsp, -16
+    E8                          # call main (patched at rt_b_main_patch - rt_blob_start)
+:rt_b_main_patch
+    ~0
+    .XOR_EDI_EDI
+:rt_b_os_exit
+    .MOV_EAX_I32 ~60
+    .SYSCALL
+
+:rt_b_panic
+    .MOV_EAX_I32 ~60
+    .MOV_EDI_I32 ~1
+    .SYSCALL
+
+# rt_b_write(rdi=ptr, rsi=len)
+:rt_b_write
+    .MOV_RDX_RSI
+    .MOV_RSI_RDI
+    .MOV_EDI_I32 ~1
+    .MOV_EAX_I32 ~1
+    .SYSCALL
+    .RET
+
+# rt_b_print_i64(rdi=val)
+:rt_b_print_i64
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .SUB_RSP_I8 20
+    .MOV_RAX_RDI
+    .TEST_RAX_RAX
+    .JGE %rt_pi_pos
+    .PUSH_RAX
+    C6 45 FF 2D                 # mov byte [rbp-1], '-'
+    48 8D 7D FF                 # lea rdi, [rbp-1]
+    .MOV_ESI_I32 ~1
+    .CALL %rt_b_write
+    .POP_RAX
+    .NEG_RAX
+:rt_pi_pos
+    48 8D 75 FE                 # lea rsi, [rbp-2]
+    .MOV_ECX_I32 ~10
+:rt_pi_lp
+    .XOR_EDX_EDX
+    48 F7 F1                    # div rcx
+    80 C2 30                    # add dl, '0'
+    48 FF CE                    # dec rsi
+    88 16                       # mov [rsi], dl
+    .TEST_RAX_RAX
+    .JNE %rt_pi_lp
+    .MOV_RDI_RSI
+    48 8D 75 FE
+    48 29 FE                    # sub rsi, rdi
+    .CALL %rt_b_write
+    .MOV_RSP_RBP
+    .POP_RBP
+    .RET
+
+# rt_b_str_eq(rdi=a_slice, rsi=b_slice) -> rax (1 or 0)
+:rt_b_str_eq
+    48 8B 47 08                 # rax = a.len
+    48 8B 4E 08                 # rcx = b.len
+    .CMP_RAX_RCX
+    .JNE %rt_se_no
+    48 8B 3F                    # rdi = a.ptr
+    48 8B 36                    # rsi = b.ptr
+:rt_se_lp
+    .TEST_RCX_RCX
+    .JE %rt_se_yes
+    0F B6 07
+    0F B6 16
+    39 D0
+    .JNE %rt_se_no
+    .INC_RDI
+    .INC_RSI
+    .DEC_RCX
+    .JMP %rt_se_lp
+:rt_se_yes
+    .MOV_EAX_I32 ~1
+    .RET
+:rt_se_no
+    .XOR_EAX_EAX
+    .RET
+
+# rt_b_arena_create(rdi=dst_arena, rsi=cap)
+:rt_b_arena_create
+    .PUSH_R12
+    .PUSH_R13
+    49 89 FC                    # r12 = dst
+    48 81 C6 ~4095
+    48 81 E6 ~0xFFFFF000
+    48 85 F6
+    .JNE %rt_ac_nz
+    .MOV_ESI_I32 ~4096
+:rt_ac_nz
+    49 89 F5                    # r13 = cap
+    .XOR_EDI_EDI
+    .MOV_EDX_I32 ~3
+    .MOV_R10_I64 ^0x22
+    .MOV_R8_I64 ^-1
+    .XOR_R9_R9
+    .MOV_EAX_I32 ~9
+    .SYSCALL
+    49 89 04 24                 # [r12+0] = base
+    49 C7 44 24 08 ~0           # [r12+8] = 0
+    4D 89 6C 24 10              # [r12+16] = cap
+    .POP_R13
+    .POP_R12
+    .RET
+
+# rt_b_arena_destroy(rdi=arena)
+:rt_b_arena_destroy
+    .PUSH_R12
+    49 89 FC                    # r12 = arena
+    49 8B 3C 24                 # rdi = [r12+0] (arena.base)
+    49 8B 74 24 10              # rsi = [r12+16] (arena.cap)
+    48 85 FF
+    .JE %rt_ad_skip
+    .MOV_EAX_I32 ~11            # SYS_munmap
+    .SYSCALL
+:rt_ad_skip
+    .XOR_EAX_EAX
+    49 89 04 24
+    49 89 44 24 08
+    49 89 44 24 10
+    .POP_R12
+    .RET
+
+# rt_b_arena_alloc(rdi=dst_slice, rsi=arena, rdx=count, rcx=elem_sz)
+:rt_b_arena_alloc
+    49 89 D0                    # r8 = count
+    4C 0F AF C1                 # imul r8, rcx (bytes)
+    4C 8B 4E 08                 # r9 = arena.used
+    49 83 C1 07
+    49 83 E1 F8                 # r9 = align8(used)
+    4D 89 CA                    # r10 = r9
+    4D 01 C2                    # r10 += bytes
+    4C 3B 56 10                 # cmp r10, arena.cap
+    .JBE %rt_aa_ok
+    .JMP %rt_b_panic
+:rt_aa_ok
+    4C 89 56 08                 # arena.used = r10
+    48 8B 06                    # rax = arena.base
+    4C 01 C8                    # rax += r9
+    48 89 07                    # dst.ptr = rax
+    48 89 57 08                 # dst.len = count
+    .PUSH_RDI
+    .MOV_RDI_RAX
+    4C 89 C1                    # rcx = bytes
+    .XOR_EAX_EAX
+    F3 AA                       # rep stosb (zero-init)
+    .POP_RDI
+    .RET
+
+# rt_b_fs_read(rdi=dst_ascii, rsi=arena, rdx=path_slice)
+:rt_b_fs_read
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .PUSH_R12
+    .PUSH_R13
+    .SUB_RSP_I32 ~544
+    49 89 FC                    # r12 = dst
+    49 89 F5                    # r13 = arena
+    48 8B 32                    # rsi = path.ptr
+    48 8B 4A 08                 # rcx = path.len
+    48 8D BD ~-544              # rdi = stack path buf
+    F3 A4
+    C6 07 00                    # NUL terminator
+    .MOV_RDI_I64 ^-100
+    48 8D B5 ~-544
+    .XOR_EDX_EDX
+    45 31 D2
+    .MOV_EAX_I32 ~257           # openat
+    .SYSCALL
+    .TEST_RAX_RAX
+    .JL %rt_fr_fail
+    .PUSH_RAX                   # save fd at [rsp]
+    .MOV_RDI_RAX
+    .XOR_ESI_ESI
+    .MOV_EDX_I32 ~2             # SEEK_END
+    .MOV_EAX_I32 ~8
+    .SYSCALL
+    .PUSH_RAX                   # save size at [rsp]
+    48 8B 7C 24 08              # fd
+    .XOR_ESI_ESI
+    .XOR_EDX_EDX
+    .MOV_EAX_I32 ~8             # SEEK_SET
+    .SYSCALL
+    4C 89 E7                    # rdi = dst
+    4C 89 EE                    # rsi = arena
+    48 8B 14 24                 # rdx = size
+    .MOV_ECX_I32 ~1
+    .CALL %rt_b_arena_alloc
+    48 8B 7C 24 08              # fd
+    49 8B 34 24                 # rsi = dst.ptr
+    48 8B 14 24                 # rdx = size
+    .XOR_EAX_EAX                # read
+    .SYSCALL
+    49 89 44 24 08              # dst.len = nread
+    .POP_RCX                    # discard size
+    .POP_RDI                    # fd
+    .MOV_EAX_I32 ~3             # close
+    .SYSCALL
+    .JMP %rt_fr_done
+:rt_fr_fail
+    .XOR_EAX_EAX
+    49 89 04 24
+    49 89 44 24 08
+:rt_fr_done
+    .ADD_RSP_I32 ~544
+    .POP_R13
+    .POP_R12
+    .POP_RBP
+    .RET
+
+# rt_b_fs_wexec(rdi=path_slice, rsi=data_slice) -> rax (bool)
+:rt_b_fs_wexec
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .PUSH_R12
+    .PUSH_R13
+    .SUB_RSP_I32 ~544
+    49 89 F4                    # r12 = data_slice
+    48 8B 37                    # rsi = path.ptr
+    48 8B 4F 08                 # rcx = path.len
+    48 8D BD ~-544
+    F3 A4
+    C6 07 00
+    .MOV_RDI_I64 ^-100
+    48 8D B5 ~-544
+    .MOV_EDX_I32 ~0x241         # O_WRONLY|O_CREAT|O_TRUNC
+    .MOV_R10_I64 ^0x1ED         # 0755
+    .MOV_EAX_I32 ~257
+    .SYSCALL
+    .TEST_RAX_RAX
+    .JL %rt_fw_fail
+    49 89 C5                    # r13 = fd
+    .MOV_RDI_RAX
+    49 8B 34 24                 # rsi = data.ptr
+    49 8B 54 24 08              # rdx = data.len
+    .MOV_EAX_I32 ~1             # write
+    .SYSCALL
+    4C 89 EF                    # rdi = fd
+    .MOV_EAX_I32 ~3             # close
+    .SYSCALL
+    .MOV_EAX_I32 ~1
+    .JMP %rt_fw_done
+:rt_fw_fail
+    .XOR_EAX_EAX
+:rt_fw_done
+    .ADD_RSP_I32 ~544
+    .POP_R13
+    .POP_R12
+    .POP_RBP
+    .RET
+
+# rt_b_os_argc() -> rax
+:rt_b_os_argc
+    .MOV_RAX_I64 ^0x400078
+    48 8B 00
+    .RET
+
+# rt_b_os_arg(rdi=dst_ascii, rsi=arena, rdx=idx)
+:rt_b_os_arg
+    .PUSH_R12
+    .PUSH_R13
+    .PUSH_RBX
+    49 89 FC                    # r12 = dst
+    49 89 F5                    # r13 = arena
+    .MOV_RAX_I64 ^0x400078
+    48 3B 10                    # cmp rdx, argc
+    .JAE %rt_oa_fail
+    48 8B 48 08                 # rcx = argv
+    48 8B 1C D1                 # rbx = argv[idx]
+    48 85 DB
+    .JE %rt_oa_fail
+    .XOR_ECX_ECX                # len = 0
+:rt_oa_sl
+    80 3C 0B 00                 # cmp byte [rbx+rcx], 0
+    .JE %rt_oa_sd
+    .INC_RCX
+    .JMP %rt_oa_sl
+:rt_oa_sd
+    .PUSH_RCX                   # save len
+    4C 89 E7                    # dst
+    4C 89 EE                    # arena
+    .MOV_RDX_RCX                # count = len
+    .MOV_ECX_I32 ~1
+    .CALL %rt_b_arena_alloc
+    .POP_RCX
+    49 8B 3C 24                 # rdi = dst.ptr
+    48 89 DE                    # rsi = rbx
+    F3 A4
+    .JMP %rt_oa_done
+:rt_oa_fail
+    .XOR_EAX_EAX
+    49 89 04 24
+    49 89 44 24 08
+:rt_oa_done
+    .POP_RBX
+    .POP_R13
+    .POP_R12
+    .RET
+
+# rt_b_os_run(rdi=cmd_slice) -> rax (exit status), position-independent
+:rt_b_os_run
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .PUSH_R12
+    .SUB_RSP_I32 ~2104          # [rbp-2096..rbp-49]: cmd_cstr, [rbp-48..rbp-17]: argv[4], [rbp-16]: "/bin/sh\0", [rbp-8]: "-c\0\0" & status
+    48 8B 37                    # rsi = cmd.ptr
+    48 8B 4F 08                 # rcx = cmd.len
+    48 81 F9 ~2000
+    .JBE %rt_or_lenok
+    .MOV_ECX_I32 ~2000
+:rt_or_lenok
+    48 8D BD ~-2096             # rdi = cmd_cstr
+    F3 A4                       # rep movsb
+    C6 07 00                    # NUL terminate
+    .MOV_EAX_I32 ~57            # fork
+    .SYSCALL
+    .TEST_RAX_RAX
+    .JL %rt_or_fail
+    .JNE %rt_or_parent
+    # Child: build "/bin/sh\0", "-c\0", argv[] on stack and execve
+    .MOV_RAX_I64 ^0x0068732F6E69622F
+    48 89 45 F0                 # [rbp-16] = "/bin/sh\0"
+    C7 45 F8 ~0x0000632D        # [rbp-8]  = "-c\0\0"
+    48 8D 7D F0                 # rdi = "/bin/sh"
+    48 89 7D D0                 # argv[0] = "/bin/sh"
+    48 8D 45 F8                 # rax = "-c"
+    48 89 45 D8                 # argv[1] = "-c"
+    48 8D 85 ~-2096             # rax = cmd_cstr
+    48 89 45 E0                 # argv[2] = cmd_cstr
+    .XOR_EAX_EAX
+    48 89 45 E8                 # argv[3] = NULL
+    48 8D 75 D0                 # rsi = argv
+    48 8D 55 E8                 # rdx = envp (NULL)
+    .MOV_EAX_I32 ~59            # execve
+    .SYSCALL
+    .MOV_EDI_I32 ~127
+    .MOV_EAX_I32 ~60
+    .SYSCALL
+:rt_or_parent
+    .MOV_RDI_RAX                # pid
+    48 8D 75 F8                 # rsi = &status
+    .XOR_EDX_EDX
+    4D 31 D2                    # r10 = 0
+    .MOV_EAX_I32 ~61            # wait4
+    .SYSCALL
+    8B 45 F8                    # eax = status
+    C1 E8 08                    # shr eax, 8
+    25 ~0xFF                    # and eax, 0xFF
+    .JMP %rt_or_done
+:rt_or_fail
+    .MOV_RAX_I64 ^-1
+:rt_or_done
+    .ADD_RSP_I32 ~2104
+    .POP_R12
+    .POP_RBP
+    .RET
+
+# rt_b_time_now_ns() -> rax (monotonic nanoseconds)
+:rt_b_time_now_ns
+    48 83 EC 18                 # sub rsp, 24
+    .MOV_EDI_I32 ~1             # CLOCK_MONOTONIC
+    48 89 E6                    # mov rsi, rsp
+    .MOV_EAX_I32 ~228           # clock_gettime
+    .SYSCALL
+    48 8B 04 24                 # rax = tv_sec
+    48 69 C0 ~1000000000        # imul rax, rax, 1000000000
+    48 03 44 24 08              # add rax, [rsp+8]
+    48 83 C4 18                 # add rsp, 24
+    .RET
+:rt_blob_end
+
+# ===== Patch Fixups & Write ELF64 Executable =====
+:patch_all_fixups
+    # 1. Patch _start -> main
+    .MOV_RDI_I64 $rt_b_main_patch
+    .MOV_RAX_I64 $rt_blob_start
+    48 29 C7                    # rdi = patch_off
+    .LD_RSI_ST ~112             # main_off
+    .CALL %patch_rel32
+
+    # 2. Patch all user function call fixups
+    .XOR_R12_R12                # i = 0
+:paf_call_lp
+    .LD_RAX_ST ~48              # call_fix_cnt
+    4C 39 E0
+    .JBE %paf_ro
+    .MOV_RAX_R12
+    .SHL_RAX_I8 06
+    49 8D B4 07 ~0xA00000       # rsi = &fix[i]
+    .PUSH_RSI
+    # Find func by name in FUNCS (R15+0x700000)
+    .XOR_R13_R13
+:paf_fn_lp
+    .LD_RAX_ST ~24              # func_cnt
+    4C 39 E8
+    .JBE %fail_parse
+    .MOV_RAX_R13
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0x700000       # rdi = &funcs[j]
+    48 8B 34 24                 # rsi = &fix[i]
+    .PUSH_RDI
+    .CALL %streq_cstr
+    .POP_RDX                    # &funcs[j]
+    .TEST_RAX_RAX
+    .JNE %paf_fn_hit
+    .INC_R13
+    .JMP %paf_fn_lp
+:paf_fn_hit
+    .POP_RSI                    # &fix[i]
+    48 8B 7E 30                 # rdi = fix.patch_off
+    48 8B 72 30                 # rsi = func.code_off
+    .CALL %patch_rel32
+    .INC_R12
+    .JMP %paf_call_lp
+
+:paf_ro
+    # 3. Patch all rodata address fixups: vaddr = 0x400088 + code_len + ro_off
+    .XOR_R12_R12
+:paf_ro_lp
+    .LD_RAX_ST ~56              # ro_fix_cnt
+    4C 39 E0
+    .JBE %paf_done
+    .MOV_RAX_R12
+    .SHL_RAX_I8 04
+    49 8B BC 07 ~0xB00000       # rdi = patch_off
+    49 8B 84 07 ~0xB00008       # rax = ro_off
+    .LD_RCX_ST ~8               # code_len
+    .ADD_RAX_RCX
+    .ADD_RAX_I32 ~0x400088
+    49 89 84 3F ~0x200000       # store 64-bit vaddr into CODE_BUF[patch_off]
+    .INC_R12
+    .JMP %paf_ro_lp
+:paf_done
+    .RET
+
+:write_elf_output
+    # Open argv[2] with O_WRONLY|O_CREAT|O_TRUNC (0x241), mode 0755 (0x1ED)
+    .MOV_RDI_I64 ^-100
+    .LD_RSI_ST ~224
+    .MOV_EDX_I32 ~0x241
+    .MOV_R10_I64 ^0x1ED
+    .MOV_EAX_I32 ~257
+    .SYSCALL
+    .TEST_RAX_RAX
+    .JL %fail_io
+    .MOV_R12_RAX                # fd
+
+    # Build 136-byte header (64B Ehdr + 56B Phdr + 16B g_argc/g_argv) at STATE+8192
+    .LEA_RDI_ST ~8192
+    .XOR_EAX_EAX
+    .MOV_ECX_I32 ~136
+    F3 AA
+    .LEA_RDI_ST ~8192
+    C7 07 7F 45 4C 46           # "\x7fELF"
+    C7 47 04 02 01 01 00        # 64-bit LE v1
+    C7 47 10 02 00 3E 00        # ET_EXEC, EM_X86_64
+    C7 47 14 01 00 00 00        # EV_CURRENT
+    .LD_RAX_ST ~208             # rt_start
+    .ADD_RAX_I32 ~0x400088
+    48 89 47 18                 # e_entry
+    48 C7 47 20 ~64             # e_phoff = 64
+    C7 47 34 40 00 38 00        # ehsize=64, phentsize=56
+    C7 47 38 01 00 00 00        # phnum=1
+    # PT_LOAD RWX (offset 64)
+    C7 47 40 01 00 00 00        # PT_LOAD
+    C7 47 44 07 00 00 00        # PF_R|PF_W|PF_X
+    48 C7 47 50 ~0x400000       # p_vaddr
+    48 C7 47 58 ~0x400000       # p_paddr
+    .LD_RAX_ST ~8               # code_len
+    .LD_RCX_ST ~16              # rodata_len
+    .ADD_RAX_RCX
+    .ADD_RAX_I32 ~136
+    48 89 47 60                 # p_filesz
+    48 89 47 68                 # p_memsz
+    48 C7 47 70 ~0x1000         # p_align
+
+    # write(fd, hdr, 136)
+    .MOV_EAX_I32 ~1
+    4C 89 E7
+    .LEA_RSI_ST ~8192
+    .MOV_EDX_I32 ~136
+    .SYSCALL
+    # write(fd, CODE_BUF, code_len)
+    .MOV_EAX_I32 ~1
+    4C 89 E7
+    49 8D B7 ~0x200000
+    .LD_RDX_ST ~8
+    .SYSCALL
+    # write(fd, RODATA_BUF, rodata_len)
+    .LD_RDX_ST ~16
+    .TEST_RDX_RDX
+    .JE %weo_close
+    .MOV_EAX_I32 ~1
+    4C 89 E7
+    49 8D B7 ~0x600000
+    .SYSCALL
+:weo_close
+    .MOV_EAX_I32 ~3
+    4C 89 E7
+    .SYSCALL
+    .RET
+
+# ===== Keyword Strings =====
+:kw_import   "import\0"
+:kw_const    "const\0"
+:kw_i64      "i64\0"
+:kw_u64      "u64\0"
+:kw_u8       "u8\0"
+:kw_bool     "bool\0"
+:kw_ascii    "ascii\0"
+:kw_mem      "mem\0"
+:kw_fs       "fs\0"
+:kw_os       "os\0"
+:kw_Arena    "Arena\0"
+:kw_if       "if\0"
+:kw_elif     "elif\0"
+:kw_else     "else\0"
+:kw_while    "while\0"
+:kw_break    "break\0"
+:kw_continue "continue\0"
+:kw_return   "return\0"
+:kw_and      "and\0"
+:kw_or       "or\0"
+:kw_true     "true\0"
+:kw_false    "false\0"
+:kw_main     "main\0"
+:kw_len      "len\0"
+:kw_assert   "assert\0"
+:kw_println  "println\0"
+:kw_acreate  "arena_create\0"
+:kw_abytes   "alloc_bytes\0"
+:kw_ai64     "alloc_i64\0"
+:kw_fread    "read_bytes\0"
+:kw_fwexec   "write_exec\0"
+:kw_fwfile   "write_file\0"
+:kw_oargc    "argc\0"
+:kw_oarg     "arg\0"
+:kw_oexit    "exit\0"
+:kw_orun     "run\0"
+:kw_now_ns   "now_ns\0"
+:kw_time     "time\0"
+:kw_sync     "sync\0"
+:kw_gpu      "gpu\0"
+:kw_private  "private\0"
+:kw_struct   "struct\0"
+:kw_for      "for\0"
+:kw_in       "in\0"
+:kw_adestroy "arena_destroy\0"
+
+# expect(rdi=tok_kind)
+:expect
+    .LD_RAX_ST ~64
+    48 39 F8                    # cmp rax, rdi
+    .JNE %fail_parse
+    .JMP %next_tok
+
+# is_type_tok() -> rax (1 if current token starts a type, else 0)
+:is_type_tok
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 25              # 37='['
+    .JE %itt_yes
+    .CMP_RAX_I8 0C              # 12='*'
+    .JE %itt_yes
+    .CMP_RAX_I8 01
+    .JNE %itt_no
+    .MOV_RDI_I64 $kw_i64
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .MOV_RDI_I64 $kw_u64
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .MOV_RDI_I64 $kw_u8
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .MOV_RDI_I64 $kw_bool
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .MOV_RDI_I64 $kw_ascii
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .MOV_RDI_I64 $kw_mem
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .LEA_RDI_ST ~256
+    .CALL %find_mod
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+    .LEA_RDI_ST ~256
+    .CALL %find_struct
+    .TEST_RAX_RAX
+    .JNE %itt_yes
+:itt_no
+    .XOR_EAX_EAX
+    .RET
+:itt_yes
+    .MOV_EAX_I32 ~1
+    .RET
+
+# parse_type() -> rax (kind: 0=scalar/ptr, 1=[]u8/ascii, 2=[]i64, 3=mem.Arena)
+:parse_type
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 25              # '[' (37)
+    .JNE %pt_ptr
+    .CALL %next_tok
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .MOV_RDI_I64 $kw_u8
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pt_sl1
+    .CALL %next_tok
+    .MOV_EAX_I32 ~2             # []i64
+    .RET
+:pt_sl1
+    .CALL %next_tok
+    .MOV_EAX_I32 ~1             # []u8
+    .RET
+:pt_ptr
+    .CMP_RAX_I8 0C              # '*' (12)
+    .JNE %pt_named
+    .CALL %next_tok
+    .CALL %parse_type
+    .CMP_RAX_I8 05              # *Struct -> kind 4
+    .JE %pt_ptr_st
+    .XOR_EAX_EAX                # other pointer is scalar (kind 0)
+    .RET
+:pt_ptr_st
+    .MOV_EAX_I32 ~4
+    .RET
+:pt_named
+    .MOV_RDI_I64 $kw_ascii
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pt_sl1
+    .MOV_RDI_I64 $kw_mem
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pt_mem
+    # Check user module prefix: mod.Struct
+    .LEA_RDI_ST ~256
+    .CALL %find_mod
+    .TEST_RAX_RAX
+    .JE %pt_chk_st
+    .CALL %next_tok             # skip mod
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+:pt_chk_st
+    .LEA_RDI_ST ~256
+    .CALL %find_struct
+    .TEST_RAX_RAX
+    .JE %pt_scalar
+    .CALL %next_tok
+    .MOV_EAX_I32 ~5             # Struct value
+    .RET
+:pt_mem
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+    .CALL %next_tok             # 'Arena'
+    .MOV_EAX_I32 ~3
+    .RET
+:pt_scalar
+    .CALL %next_tok
+    .XOR_EAX_EAX
+    .RET
+
+# ===== Program & Function Parser =====
+:parse_program
+:pp_loop
+    .LD_RAX_ST ~64
+    .TEST_RAX_RAX
+    .JE %pp_done
+
+    # import <mod> ('/' <seg>)*
+    .MOV_RDI_I64 $kw_import
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %pp_priv
+    .CALL %next_tok
+    .CALL %next_tok
+:pp_imp_more
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 0D              # '/'
+    .JNE %pp_loop
+    .CALL %next_tok
+    .CALL %next_tok
+    .JMP %pp_imp_more
+
+:pp_priv
+    # optional 'private' modifier
+    .MOV_RDI_I64 $kw_private
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %pp_struct
+    .CALL %next_tok
+    .JMP %pp_loop
+
+:pp_struct
+    # struct Name { field_type field_name ... }
+    .MOV_RDI_I64 $kw_struct
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %pp_const
+    .CALL %next_tok
+    .LEA_RDI_ST ~768
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    .MOV_EDI_I32 ~35            # '{'
+    .CALL %expect
+    .XOR_R12_R12                # cur_off = 0
+:pps_flp
+    .CMP_ST_I32 ~64 ~36         # '}'
+    .JE %pps_done
+    .CALL %parse_type           # rax = fkind (0=scalar, 1=[]u8, 2=[]i64)
+    .PUSH_RAX
+    .LEA_RDI_ST ~832
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    # Store field entry in FIELDS[field_cnt++] (R15 + 0xD00000)
+    .LD_RAX_ST ~944
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0xD00000
+    .PUSH_RDI
+    .LEA_RSI_ST ~832
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .POP_RDI
+    .POP_RCX                    # fkind
+    4C 89 67 30                 # field.byte_off = r12
+    48 89 4F 38                 # field.kind = fkind
+    .INC_ST ~944
+    .TEST_RCX_RCX
+    .JE %pps_f8
+    49 83 C4 10                 # cur_off += 16
+    .JMP %pps_flp
+:pps_f8
+    49 83 C4 08                 # cur_off += 8
+    .JMP %pps_flp
+:pps_done
+    .CALL %next_tok             # skip '}'
+    # Record struct in STRUCTS[struct_cnt++] (R15 + 0xD80000)
+    .LD_RAX_ST ~936
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0xD80000
+    .PUSH_RDI
+    .LEA_RSI_ST ~768
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .POP_RDI
+    4C 89 67 30                 # struct.size = r12
+    4D 89 A6 ~952               # STATE[952] = struct_sz (mov [r14+952], r12)
+    .INC_ST ~936
+    .JMP %pp_loop
+
+:pp_const
+    # const <type> <name> = [-]<int>
+    .MOV_RDI_I64 $kw_const
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %pp_func
+    .CALL %next_tok
+    .CALL %parse_type
+    .LEA_RDI_ST ~768
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    .MOV_EDI_I32 ~20            # '='
+    .CALL %expect
+    .XOR_R12_R12                # neg = 0
+    .CMP_ST_I32 ~64 ~11         # '-'
+    .JNE %ppc_val
+    .MOV_EAX_I32 ~1
+    .MOV_R12_RAX
+    .CALL %next_tok
+:ppc_val
+    .LD_RAX_ST ~72
+    4D 85 E4
+    .JE %ppc_store
+    .NEG_RAX
+:ppc_store
+    .PUSH_RAX
+    .LD_RAX_ST ~32              # const_cnt
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0x800000
+    .LEA_RSI_ST ~768
+    .PUSH_RDI
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .POP_RDI
+    .POP_RAX
+    48 89 47 30
+    .INC_ST ~32
+    .CALL %next_tok
+    .JMP %pp_loop
+
+:pp_func
+    # Optional return type
+    .CALL %is_type_tok
+    .TEST_RAX_RAX
+    .JE %ppf_name
+    .CALL %parse_type
+:ppf_name
+    # Record function in FUNCS[func_cnt]
+    .LEA_RDI_ST ~768
+    .CALL %copy_tok_to
+    .LD_RAX_ST ~24
+    .SHL_RAX_I8 06
+    49 8D BC 07 ~0x700000
+    .LEA_RSI_ST ~768
+    .PUSH_RDI
+    .MOV_ECX_I32 ~48
+    F3 A4
+    .POP_RDI
+    .LD_RAX_ST ~8               # code_len
+    48 89 47 30                 # func.code_off
+    .INC_ST ~24
+    # If name == "main", store main_off
+    .MOV_RDI_I64 $kw_main
+    .LEA_RSI_ST ~768
+    .CALL %streq_cstr
+    .TEST_RAX_RAX
+    .JE %ppf_not_main
+    .LD_RAX_ST ~8
+    .ST_ST_RAX ~112
+:ppf_not_main
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33            # '('
+    .CALL %expect
+
+    # Reset function local state
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~40              # local_cnt = 0
+    .ST_ST_RAX ~88              # local_stack = 0
+
+    # Emit prologue: push rbp (55); mov rbp, rsp (48 89 E5); sub rsp, imm32 (48 81 EC <patch>)
+    .MOV_EAX_I32 ~0x55
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xE5
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8148
+    .CALL %em2
+    .MOV_EAX_I32 ~0xEC
+    .CALL %em1
+    .LD_RAX_ST ~8
+    .ST_ST_RAX ~96              # sub_rsp_off
+    .XOR_EAX_EAX
+    .CALL %em4
+
+    # Parse params (reg index in r12 = 0..)
+    .XOR_R12_R12
+    .CMP_ST_I32 ~64 ~34         # ')'
+    .JE %ppf_params_done
+:ppf_param_lp
+    .CALL %parse_type
+    .PUSH_RAX                   # kind
+    .LEA_RDI_ST ~768
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    .LEA_RDI_ST ~768
+    .POP_RSI                    # kind
+    .PUSH_RSI
+    .CALL %add_local            # rax = rbp_off
+    .POP_RCX                    # kind
+    .PUSH_RCX
+    .PUSH_RAX                   # rbp_off
+    # Move incoming param r12 into RAX
+    .MOV_RAX_R12
+    .CMP_RAX_I8 06
+    .JAE %ppf_stk_param
+    # Map reg index 0..5 -> RDI, RSI, RDX, RCX, R8, R9 -> RAX
+    .CMP_RAX_I8 00
+    .JE %ppf_p0
+    .CMP_RAX_I8 01
+    .JE %ppf_p1
+    .CMP_RAX_I8 02
+    .JE %ppf_p2
+    .CMP_RAX_I8 03
+    .JE %ppf_p3
+    .CMP_RAX_I8 04
+    .JE %ppf_p4
+    # p5: mov rax, r9 (4C 89 C8)
+    .MOV_EAX_I32 ~0x894C
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %ppf_store_p
+:ppf_p0
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xF8
+    .CALL %em1
+    .JMP %ppf_store_p
+:ppf_p1
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xF0
+    .CALL %em1
+    .JMP %ppf_store_p
+:ppf_p2
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xD0
+    .CALL %em1
+    .JMP %ppf_store_p
+:ppf_p3
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %ppf_store_p
+:ppf_p4
+    .MOV_EAX_I32 ~0x894C
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC0
+    .CALL %em1
+    .JMP %ppf_store_p
+:ppf_stk_param
+    # [rbp + 16 + (r12 - 6) * 8]
+    .SUB_RAX_I8 06
+    .SHL_RAX_I8 03
+    .ADD_RAX_I8 10
+    .MOV_RDI_RAX
+    .CALL %em_ld_bp
+:ppf_store_p
+    .POP_RDI                    # rbp_off
+    .POP_RCX                    # kind
+    .TEST_RCX_RCX
+    .JE %ppf_store_sc
+    48 83 F9 04                 # kind == 4 (*Struct) is scalar pointer
+    .JNE %ppf_copy_slice
+:ppf_store_sc
+    .CALL %em_st_bp
+    .JMP %ppf_next_p
+:ppf_copy_slice
+    # RAX holds pointer to 16-byte slice {ptr, len}; copy via R10/R11 (never clobber arg regs)
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8B4C        # mov r10, [rax] (4C 8B 10)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x10
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8B4C        # mov r11, [rax+8] (4C 8B 58 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x0858
+    .CALL %em2
+    # mov [rbp+off], r10 (4C 89 95 disp32)
+    .MOV_EAX_I32 ~0x894C
+    .CALL %em2
+    .MOV_EAX_I32 ~0x95
+    .CALL %em1
+    48 8B 04 24                 # peek rbp_off
+    .CALL %em4
+    # mov [rbp+off+8], r11 (4C 89 9D disp32)
+    .MOV_EAX_I32 ~0x894C
+    .CALL %em2
+    .MOV_EAX_I32 ~0x9D
+    .CALL %em1
+    .POP_RAX
+    .ADD_RAX_I8 08
+    .CALL %em4
+:ppf_next_p
+    .INC_R12
+    .CMP_ST_I32 ~64 ~32         # ','
+    .JNE %ppf_params_done
+    .CALL %next_tok
+    .JMP %ppf_param_lp
+
+:ppf_params_done
+    .MOV_EDI_I32 ~34            # ')'
+    .CALL %expect
+    .CALL %parse_block
+
+    # Emit epilogue: mov rsp, rbp (48 89 EC); pop rbp (5D); ret (C3)
+    .CALL %em_epilogue
+    # Patch sub rsp, align16(local_stack + 32)
+    .LD_RAX_ST ~88
+    .ADD_RAX_I8 2F              # + 32 + 15
+    48 83 E0 F0                 # and rax, -16
+    .LD_RDI_ST ~96
+    .MOV_RSI_RAX
+    .CALL %patch_i32
+    .JMP %pp_loop
+
+:pp_done
+    .RET
+
+:em_epilogue
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xEC
+    .CALL %em1
+    .MOV_EAX_I32 ~0xC35D
+    .CALL %em2
+    .RET
+
+# ===== Block & Statement Parser =====
+:parse_block
+    .MOV_EDI_I32 ~35            # '{'
+    .CALL %expect
+    .LD_RAX_ST ~40              # save local_cnt for block scope
+    .PUSH_RAX
+:pb_lp
+    .CMP_ST_I32 ~64 ~36         # '}'
+    .JE %pb_done
+    .CMP_ST_I32 ~64 ~0
+    .JE %fail_parse
+    .CALL %parse_stmt
+    .JMP %pb_lp
+:pb_done
+    .POP_RAX
+    .ST_ST_RAX ~40              # restore local_cnt
+    .JMP %next_tok
+
+:parse_stmt
+    # 1. if
+    .MOV_RDI_I64 $kw_if
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_if
+    # 2. while
+    .MOV_RDI_I64 $kw_while
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_while
+    # 2b. for i in lo..<hi { ... }
+    .MOV_RDI_I64 $kw_for
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_for
+    # 3. break
+    .MOV_RDI_I64 $kw_break
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_break
+    # 4. continue
+    .MOV_RDI_I64 $kw_continue
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_continue
+    # 5. return
+    .MOV_RDI_I64 $kw_return
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_return
+    # 6. Deref store or pointer decl ('*' can start '*i64 p = ...' or '*p = ...')
+    .CMP_ST_I32 ~64 ~12         # '*'
+    .JE %ps_star_or_decl
+    # 7. Type declaration or user-module qualified stmt/decl
+    .MOV_RDI_I64 $kw_mem
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_mem_stmt
+    .CMP_ST_I32 ~64 ~1
+    .JNE %ps_chk_ty
+    .LEA_RDI_ST ~256
+    .CALL %find_mod
+    .TEST_RAX_RAX
+    .JNE %ps_mod_stmt
+:ps_chk_ty
+    .CALL %is_type_tok
+    .TEST_RAX_RAX
+    .JNE %ps_vardecl
+    # 8. Identifier statement: var assign / var[idx] assign / call
+    .CMP_ST_I32 ~64 ~1
+    .JE %ps_ident_stmt
+    # Fallback: expression statement
+    .JMP %parse_expr
+
+:ps_mod_stmt
+    # mod.Struct name = {} OR mod.func(...)
+    .CALL %next_tok             # skip mod
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+    .LEA_RDI_ST ~256
+    .CALL %find_struct
+    .TEST_RAX_RAX
+    .JE %ppr_call
+    .CALL %next_tok             # skip Struct name
+    .MOV_EAX_I32 ~5             # kind = 5 (Struct)
+    .JMP %ps_vardecl_with_kind
+
+:ps_star_or_decl
+    # Consume '*'; if next token is a type name (i64/u64/u8/bool/ascii/mem/[/*), it's a ptr var decl
+    .CALL %next_tok
+    .CALL %is_type_tok
+    .TEST_RAX_RAX
+    .JE %ps_deref_assign
+    .CALL %parse_type
+    .XOR_EAX_EAX
+    .JMP %ps_vardecl_with_kind
+:ps_deref_assign
+    .CALL %parse_unary          # ptr in rax
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1                  # push rax
+    .MOV_EDI_I32 ~20            # '='
+    .CALL %expect
+    .CALL %parse_expr           # val in rax
+    .MOV_EAX_I32 ~0x59          # pop rcx
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8948        # mov [rcx], rax (48 89 01)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x01
+    .CALL %em1
+    .RET
+
+:ps_mem_stmt
+    # mem.Arena name = ... OR mem.arena_destroy(&a)
+    .CALL %next_tok             # skip 'mem'
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+    .MOV_RDI_I64 $kw_Arena
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_mem_arena
+    .MOV_RDI_I64 $kw_adestroy
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr           # arena_ptr in rax
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~960             # rt_arena_destroy
+    .JMP %em_call_rel
+:ps_mem_arena
+    .CALL %next_tok
+    .MOV_EAX_I32 ~3             # kind = 3 (Arena)
+    .JMP %ps_vardecl_with_kind
+
+:ps_vardecl
+    .CALL %parse_type
+:ps_vardecl_with_kind
+    .PUSH_RAX                   # kind
+    .LEA_RDI_ST ~768
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    .LEA_RDI_ST ~768
+    .POP_RSI                    # kind
+    .PUSH_RSI
+    .CALL %add_local            # rax = rbp_off
+    .POP_RCX                    # kind
+    .PUSH_RCX
+    .PUSH_RAX                   # rbp_off
+    .MOV_EDI_I32 ~20            # '='
+    .CALL %expect
+    .POP_RDI                    # rbp_off
+    .POP_RSI                    # kind
+    .TEST_RSI_RSI
+    .JE %ps_vd_sc
+    48 83 FE 04                 # *Struct -> scalar
+    .JE %ps_vd_sc
+    48 83 FE 05                 # Struct -> zero-init {}
+    .JE %ps_vd_struct
+    .JMP %parse_agg_into
+:ps_vd_sc
+    .PUSH_RDI
+    .CALL %parse_expr
+    .POP_RDI
+    .JMP %em_st_bp
+:ps_vd_struct
+    .PUSH_RDI                   # rbp_off
+    .MOV_EDI_I32 ~35            # '{'
+    .CALL %expect
+    .MOV_EDI_I32 ~36            # '}'
+    .CALL %expect
+    .POP_RDI                    # rbp_off
+    .CALL %em_lea_bp            # rax = &struct
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~952             # struct_sz
+    .CALL %em_mov_rcx_i64
+    .MOV_EAX_I32 ~0xC031        # xor eax, eax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xAAF3        # rep stosb
+    .JMP %em2
+
+# --- if / elif / else ---
+:ps_if
+    # Use stack to store end-jump patch offsets (up to 32 elif branches)
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .SUB_RSP_I32 ~272           # [rbp-256..-8] end_patches, [rbp-264] cnt
+    .XOR_EAX_EAX
+    .ST_BP_RAX ~-264
+    .CALL %next_tok             # skip 'if'
+:ps_if_branch
+    .CALL %parse_expr
+    .CALL %em_jz_ph             # rax = jz_patch
+    .PUSH_RAX
+    .CALL %parse_block
+    .MOV_RDI_I64 $kw_elif
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_if_more
+    .MOV_RDI_I64 $kw_else
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ps_if_more
+    # No elif/else: just patch jz to here
+    .POP_RDI
+    .LD_RSI_ST ~8
+    .CALL %patch_rel32
+    .JMP %ps_if_end
+:ps_if_more
+    # Emit jmp to end and save in end_patches[cnt++]
+    .CALL %em_jmp_ph
+    .LD_RCX_BP ~-264
+    48 89 84 CD ~-256           # [rbp + rcx*8 - 256] = rax
+    .INC_RCX
+    .ST_BP_RCX ~-264
+    # Patch previous jz to here
+    .POP_RDI
+    .LD_RSI_ST ~8
+    .CALL %patch_rel32
+    .MOV_RDI_I64 $kw_elif
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %ps_if_else
+    .CALL %next_tok
+    .JMP %ps_if_branch
+:ps_if_else
+    .CALL %next_tok
+    .CALL %parse_block
+:ps_if_end
+    .LD_RCX_BP ~-264
+    .LD_RSI_ST ~8
+:ps_if_patch_lp
+    .TEST_RCX_RCX
+    .JE %ps_if_done
+    .DEC_RCX
+    48 8B BC CD ~-256           # rdi = end_patches[rcx]
+    .PUSH_RCX
+    .PUSH_RSI
+    .CALL %patch_rel32
+    .POP_RSI
+    .POP_RCX
+    .JMP %ps_if_patch_lp
+:ps_if_done
+    .MOV_RSP_RBP
+    .POP_RBP
+    .RET
+
+# --- while / break / continue ---
+:ps_while
+    .CALL %next_tok             # skip 'while'
+    # Save outer cont_lbl & brk_base on compiler stack
+    .LD_RAX_ST ~248
+    .PUSH_RAX
+    .LD_RAX_ST ~240
+    .PUSH_RAX
+    .LD_RAX_ST ~8               # loop_head
+    .ST_ST_RAX ~248
+    .PUSH_RAX                   # save loop_head
+    .CALL %parse_expr
+    .CALL %em_jz_ph             # push jz_patch onto brk_patches
+    .LD_RCX_ST ~240
+    49 89 84 CE ~2048           # [r14 + rcx*8 + 2048] = rax
+    .INC_RCX
+    .ST_ST_RCX ~240
+    .CALL %parse_block
+    # jmp loop_head
+    .CALL %em_jmp_ph
+    .MOV_RDI_RAX
+    .POP_RSI                    # loop_head
+    .CALL %patch_rel32
+    # Patch all breaks from brk_base .. brk_stack_sp to current code_len
+    .POP_RCX                    # brk_base
+    .LD_RDX_ST ~240             # brk_sp
+    .ST_ST_RCX ~240             # restore brk_sp = brk_base
+    .LD_RSI_ST ~8               # target = code_len
+:pw_brk_lp
+    48 39 D1                    # cmp rcx, rdx
+    .JAE %pw_done
+    49 8B BC CE ~2048
+    .PUSH_RCX
+    .PUSH_RDX
+    .PUSH_RSI
+    .CALL %patch_rel32
+    .POP_RSI
+    .POP_RDX
+    .POP_RCX
+    .INC_RCX
+    .JMP %pw_brk_lp
+:pw_done
+    .POP_RAX
+    .ST_ST_RAX ~248             # restore outer cont_lbl
+    .RET
+
+# --- for i in lo..<hi { ... } ---
+:ps_for
+    .CALL %next_tok             # skip 'for'
+    .LD_RAX_ST ~40              # save outer local_cnt
+    .PUSH_RAX
+    .LEA_RDI_ST ~768
+    .CALL %copy_tok_to
+    .CALL %next_tok             # skip var name
+    .MOV_RDI_I64 $kw_in
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok             # skip 'in'
+    .LEA_RDI_ST ~768
+    .XOR_ESI_ESI                # scalar i64
+    .CALL %add_local            # rax = var_rbp
+    .PUSH_RAX                   # [stk] var_rbp
+    .CALL %parse_expr           # lo in rax
+    48 8B 3C 24                 # peek var_rbp
+    .CALL %em_st_bp
+    .MOV_EDI_I32 ~39            # '..<'
+    .CALL %expect
+    .CALL %parse_expr           # hi in rax
+    .LD_RCX_ST ~88
+    48 83 C1 08
+    .ST_ST_RCX ~88
+    .MOV_RDI_RCX
+    48 F7 DF                    # neg rdi = end_rbp
+    .PUSH_RDI                   # [stk] end_rbp, var_rbp, saved_lc
+    .CALL %em_st_bp
+    # Save outer cont_lbl & brk_base
+    .LD_RAX_ST ~248
+    .PUSH_RAX
+    .LD_RAX_ST ~240
+    .PUSH_RAX
+    # jmp cond_lbl
+    .CALL %em_jmp_ph
+    .PUSH_RAX                   # jcond_patch
+    # step_lbl: add qword [rbp+var_rbp], 1 (48 83 85 disp32 01)
+    .LD_RAX_ST ~8               # step_lbl
+    .ST_ST_RAX ~248             # cur_cont_lbl = step_lbl
+    .PUSH_RAX                   # save step_lbl
+    .MOV_EAX_I32 ~0x8348
+    .CALL %em2
+    .MOV_EAX_I32 ~0x85
+    .CALL %em1
+    48 8B 44 24 28              # peek var_rbp (5 slots up: step_lbl, jcond, brk_base, outer_cont, end_rbp, var_rbp)
+    .CALL %em4
+    .MOV_EAX_I32 ~0x01
+    .CALL %em1
+    # cond_lbl: patch jcond_patch here
+    .LD_RSI_ST ~8               # cond_lbl
+    48 8B 7C 24 08              # jcond_patch
+    .CALL %patch_rel32
+    # mov rax, [rbp+var_rbp]; mov rcx, [rbp+end_rbp]; cmp rax, rcx; jge end_patch
+    48 8B 7C 24 28              # var_rbp
+    .CALL %em_ld_bp
+    .MOV_EAX_I32 ~0x8B48        # mov rcx, [rbp+end_rbp] (48 8B 8D disp32)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x8D
+    .CALL %em1
+    48 8B 44 24 20              # end_rbp
+    .CALL %em4
+    .MOV_EAX_I32 ~0x3948        # cmp rax, rcx (48 39 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8D0F        # jge rel32
+    .CALL %em2
+    .LD_RAX_ST ~8               # end_patch
+    .LD_RCX_ST ~240
+    49 89 84 CE ~2048           # brk_patches[sp++] = end_patch
+    .INC_RCX
+    .ST_ST_RCX ~240
+    .XOR_EAX_EAX
+    .CALL %em4
+    # Parse loop body
+    .CALL %parse_block
+    # jmp step_lbl
+    .CALL %em_jmp_ph
+    .MOV_RDI_RAX
+    .POP_RSI                    # step_lbl
+    .CALL %patch_rel32
+    .POP_RAX                    # discard jcond_patch
+    # Patch all breaks from brk_base..brk_sp to current code_len
+    .POP_RCX                    # brk_base
+    .LD_RDX_ST ~240
+    .ST_ST_RCX ~240
+    .LD_RSI_ST ~8
+:pf_brk_lp
+    48 39 D1
+    .JAE %pf_done
+    49 8B BC CE ~2048
+    .PUSH_RCX
+    .PUSH_RDX
+    .PUSH_RSI
+    .CALL %patch_rel32
+    .POP_RSI
+    .POP_RDX
+    .POP_RCX
+    .INC_RCX
+    .JMP %pf_brk_lp
+:pf_done
+    .POP_RAX
+    .ST_ST_RAX ~248             # restore outer cont_lbl
+    .POP_RAX                    # discard end_rbp
+    .POP_RAX                    # discard var_rbp
+    .POP_RAX
+    .ST_ST_RAX ~40              # restore outer local_cnt
+    .RET
+
+:ps_break
+    .CALL %next_tok
+    .CALL %em_jmp_ph
+    .LD_RCX_ST ~240
+    49 89 84 CE ~2048
+    .INC_RCX
+    .ST_ST_RCX ~240
+    .RET
+
+:ps_continue
+    .CALL %next_tok
+    .CALL %em_jmp_ph
+    .MOV_RDI_RAX
+    .LD_RSI_ST ~248
+    .JMP %patch_rel32
+
+:ps_return
+    .CALL %next_tok
+    .CMP_ST_I32 ~896 ~1         # newline right after 'return'?
+    .JE %ps_ret_void
+    .CMP_ST_I32 ~64 ~36         # '}'?
+    .JE %ps_ret_void
+    .CALL %parse_expr
+:ps_ret_void
+    .JMP %em_epilogue
+
+# --- Identifier statement: var = / += / -= / var[i] = / call ---
+:ps_ident_stmt
+    # Check if local variable (otherwise expression/call statement)
+    .LEA_RDI_ST ~256
+    .CALL %find_local
+    .TEST_RAX_RAX
+    .JE %parse_expr
+    .PUSH_RAX                   # save local entry ptr
+    .CALL %next_tok
+    # Check '=', '+=', '-=', '[', '.' (struct field assign)
+    .LD_RCX_ST ~64
+    48 83 F9 14                 # 20 '='
+    .JE %psi_assign
+    48 83 F9 1D                 # 29 '+='
+    .JE %psi_addeq
+    48 83 F9 1E                 # 30 '-='
+    .JE %psi_subeq
+    48 83 F9 25                 # 37 '['
+    .JE %psi_idx_assign
+    48 83 F9 1F                 # 31 '.'
+    .JE %psi_field_assign
+    .POP_RAX
+    .JMP %fail_parse
+
+# Helper: em_struct_base(rdi=rbp_off, rsi=kind) -> emits base ptr of struct into RAX
+:em_struct_base
+    48 83 FE 04                 # kind == 4 (*Struct) -> ld, else (5=Struct) -> lea
+    .JE %em_ld_bp
+    .JMP %em_lea_bp
+
+:psi_field_assign
+    .CALL %next_tok             # skip '.'
+    .LEA_RDI_ST ~256
+    .CALL %find_field
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .PUSH_RAX                   # [stk] field_entry, local_entry
+    .CALL %next_tok             # skip field name
+    .CMP_ST_I32 ~64 ~37         # '[' -> c.arr[idx] = / += / -= rhs
+    .JE %psfa_idx
+    # Check fkind: 0=scalar, 1/2=slice
+    48 8B 14 24                 # field_entry
+    48 8B 42 38                 # fkind
+    .TEST_RAX_RAX
+    .JNE %psfa_slice
+    # Scalar field: c.field = / += / -= rhs
+    .LD_RCX_ST ~64              # op (20/29/30)
+    .PUSH_RCX                   # [stk] op, field_entry, local_entry
+    .CALL %next_tok
+    .CALL %parse_expr           # rhs in rax
+    .MOV_EAX_I32 ~0x50          # push rhs
+    .CALL %em1
+    .POP_RBX                    # op
+    .POP_RDX                    # field_entry
+    .POP_RCX                    # local_entry
+    48 8B 7A 30                 # foff (in rdi)
+    .PUSH_RBX                   # op
+    .PUSH_RDI                   # foff
+    48 8B 79 30                 # rdi = loc.rbp_off
+    48 8B 71 38                 # rsi = loc.kind
+    .CALL %em_struct_base       # rax = struct_ptr
+    .MOV_EAX_I32 ~0x0548        # add rax, foff32 (48 05 imm32)
+    .CALL %em2
+    .POP_RAX                    # foff
+    .CALL %em4
+    .MOV_EAX_I32 ~0x59          # pop rcx (rhs)
+    .CALL %em1
+    .POP_RDX                    # op
+    48 83 FA 1D                 # '+='
+    .JE %psfa_sc_add
+    48 83 FA 1E                 # '-='
+    .JE %psfa_sc_sub
+    .MOV_EAX_I32 ~0x8948        # mov [rax], rcx (48 89 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x08
+    .JMP %em1
+:psfa_sc_add
+    .MOV_EAX_I32 ~0x0148        # add [rax], rcx (48 01 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x08
+    .JMP %em1
+:psfa_sc_sub
+    .MOV_EAX_I32 ~0x2948        # sub [rax], rcx (48 29 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x08
+    .JMP %em1
+
+:psfa_slice
+    # Slice field: c.arr = mem.alloc_... / fs.read_bytes(...)
+    .MOV_EDI_I32 ~20            # '='
+    .CALL %expect
+    # Allocate 16B temp slot
+    .LD_RAX_ST ~88
+    .ADD_RAX_I8 10
+    .ST_ST_RAX ~88
+    .NEG_RAX                    # tmp_off
+    .PUSH_RAX                   # [stk] tmp_off, field_entry, local_entry
+    .MOV_RDI_RAX
+    48 8B 54 24 08              # field_entry
+    48 8B 72 38                 # fkind
+    .CALL %parse_agg_into
+    # Copy [rbp+tmp_off..+15] -> struct_ptr + foff
+    .POP_RBX                    # tmp_off
+    .POP_RDX                    # field_entry
+    .POP_RCX                    # local_entry
+    48 8B 42 30                 # foff
+    .PUSH_RBX                   # tmp_off
+    .PUSH_RAX                   # foff
+    48 8B 79 30                 # loc.rbp_off
+    48 8B 71 38                 # loc.kind
+    .CALL %em_struct_base       # rax = struct_ptr
+    .MOV_EAX_I32 ~0x0548        # add rax, foff
+    .CALL %em2
+    .POP_RAX                    # foff
+    .CALL %em4
+    .MOV_EAX_I32 ~0x8948        # mov rcx, rax (48 89 C1)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC1
+    .CALL %em1
+    48 8B 3C 24                 # peek tmp_off
+    .CALL %em_ld_bp             # rax = tmp.ptr
+    .MOV_EAX_I32 ~0x8948        # mov [rcx], rax (48 89 01)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x01
+    .CALL %em1
+    .POP_RDI                    # tmp_off
+    48 83 C7 08
+    .CALL %em_ld_bp             # rax = tmp.len
+    .MOV_EAX_I32 ~0x8948        # mov [rcx+8], rax (48 89 41 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x0841
+    .JMP %em2
+
+:psfa_idx
+    # c.arr[idx] = / += / -= rhs
+    .CALL %next_tok             # skip '['
+    .CALL %parse_expr           # idx in rax
+    .MOV_EAX_I32 ~0x50          # push idx
+    .CALL %em1
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .LD_RCX_ST ~64              # op
+    .PUSH_RCX                   # [stk] op, field_entry, local_entry
+    .CALL %next_tok
+    .CALL %parse_expr           # rhs in rax
+    .MOV_EAX_I32 ~0x50          # push rhs
+    .CALL %em1
+    .POP_RBX                    # op
+    .POP_RDX                    # field_entry
+    .POP_RCX                    # local_entry
+    48 8B 42 30                 # foff
+    48 8B 72 38                 # fkind (1=u8, 2=i64)
+    .PUSH_RBX                   # op
+    .PUSH_RSI                   # fkind
+    .PUSH_RAX                   # foff
+    48 8B 79 30                 # loc.rbp_off
+    48 8B 71 38                 # loc.kind
+    .CALL %em_struct_base       # rax = struct_ptr
+    .MOV_EAX_I32 ~0x0548        # add rax, foff
+    .CALL %em2
+    .POP_RAX                    # foff
+    .CALL %em4
+    .MOV_EAX_I32 ~0x8B48        # mov rax, [rax] (48 8B 00) -> slice.ptr
+    .CALL %em2
+    .XOR_EAX_EAX
+    .CALL %em1
+    .MOV_EAX_I32 ~0x595A        # pop rdx (rhs); pop rcx (idx)
+    .CALL %em2
+    .POP_RSI                    # fkind
+    48 83 FE 01
+    .JE %psi_idx_u8             # pops op, emits add rax,rcx; mov [rax], dl
+    .MOV_EAX_I32 ~0xC8048D48    # lea rax, [rax + rcx*8]
+    .CALL %em4
+    .POP_RCX                    # op
+    48 83 F9 1D
+    .JE %psi_idx8_add
+    48 83 F9 1E
+    .JE %psi_idx8_sub
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0x10
+    .JMP %em1
+
+:psi_assign
+    .CALL %next_tok
+    .POP_RDX                    # local entry
+    48 8B 7A 30                 # rdi = rbp_off
+    48 8B 72 38                 # rsi = kind
+    .TEST_RSI_RSI
+    .JNE %parse_agg_into
+    .PUSH_RDI
+    .CALL %parse_expr
+    .POP_RDI
+    .JMP %em_st_bp
+
+:psi_addeq
+    .CALL %next_tok
+    .CALL %parse_expr           # rhs in rax
+    .POP_RDX                    # local entry
+    48 8B 7A 30                 # rdi = rbp_off
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x0148        # add [rbp+off], rax -> 48 01 85 disp32
+    .CALL %em2
+    .MOV_EAX_I32 ~0x85
+    .CALL %em1
+    .POP_RAX
+    .JMP %em4
+
+:psi_subeq
+    .CALL %next_tok
+    .CALL %parse_expr
+    .POP_RDX
+    48 8B 7A 30
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x2948        # sub [rbp+off], rax -> 48 29 85 disp32
+    .CALL %em2
+    .MOV_EAX_I32 ~0x85
+    .CALL %em1
+    .POP_RAX
+    .JMP %em4
+
+:psi_idx_assign
+    .CALL %next_tok             # skip '['
+    .CALL %parse_expr           # idx in rax
+    .MOV_EAX_I32 ~0x50          # push rax (idx)
+    .CALL %em1
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .LD_RCX_ST ~64              # op: 20='=', 29='+=', 30='-='
+    .PUSH_RCX
+    .CALL %next_tok
+    .CALL %parse_expr           # rhs in rax
+    .POP_RCX                    # op
+    .POP_RDX                    # local entry
+    48 8B 7A 30                 # rdi = rbp_off
+    48 8B 72 38                 # rsi = kind (1=u8, 2=i64)
+    .PUSH_RCX                   # op
+    .PUSH_RSI                   # kind
+    # Emit: mov rdx, rax (save rhs); pop rcx (idx); mov rax, [rbp+off] (ptr)
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948        # mov rdx, rax (48 89 C2)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x59C2        # C2 + pop rcx (59)
+    .CALL %em2
+    .POP_RDI
+    .CALL %em_ld_bp             # rax = ptr
+    .POP_RSI                    # kind
+    48 83 FE 01                 # kind == 1 (u8)?
+    .JE %psi_idx_u8
+    # []i64: lea rax, [rax + rcx*8] (48 8D 04 C8)
+    .MOV_EAX_I32 ~0xC8048D48
+    .CALL %em4
+    .POP_RCX                    # op (after em4)
+    48 83 F9 1D                 # '+='
+    .JE %psi_idx8_add
+    48 83 F9 1E                 # '-='
+    .JE %psi_idx8_sub
+    # mov [rax], rdx (48 89 10)
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0x10
+    .CALL %em1
+    .RET
+:psi_idx8_add
+    .MOV_EAX_I32 ~0x0148        # add [rax], rdx (48 01 10)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x10
+    .CALL %em1
+    .RET
+:psi_idx8_sub
+    .MOV_EAX_I32 ~0x2948        # sub [rax], rdx (48 29 10)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x10
+    .CALL %em1
+    .RET
+:psi_idx_u8
+    .POP_RCX                    # discard op
+    # []u8: add rax, rcx (48 01 C8); mov [rax], dl (88 10)
+    .MOV_EAX_I32 ~0xC80148
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .MOV_EAX_I32 ~0x1088
+    .CALL %em2
+    .RET
+
+# ===== Aggregate Initializer: parse_agg_into(rdi=dst_rbp_off, rsi=kind) =====
+:parse_agg_into
+    .PUSH_RSI                   # kind
+    .PUSH_RDI                   # dst_rbp_off
+    # 0. ascii(...) transparent slice cast
+    .MOV_RDI_I64 $kw_ascii
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_ascii_cast
+    # 1. String literal "..."
+    .CMP_ST_I32 ~64 ~3
+    .JE %pai_str
+    # 2. mem.arena_create / mem.alloc_bytes / mem.alloc_i64
+    .MOV_RDI_I64 $kw_mem
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_mem
+    # 3. fs.read_file
+    .MOV_RDI_I64 $kw_fs
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_fs
+    # 4. os.arg
+    .MOV_RDI_I64 $kw_os
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_os
+    # 5. Local slice variable (copy or subslice var[lo..<hi])
+    .LEA_RDI_ST ~256
+    .CALL %find_local
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .PUSH_RAX                   # src local entry
+    .CALL %next_tok
+    .CMP_ST_I32 ~64 ~31         # '.' -> struct field slice/subslice c.arr[lo..<hi]
+    .JE %pai_struct_field
+    .CMP_ST_I32 ~64 ~37         # '[' -> subslice var[lo..<hi]
+    .JE %pai_subslice
+    # Copy 16-byte slice [rbp+src_off] -> [rbp+dst_off]
+    .POP_RDX
+    48 8B 7A 30                 # src_off
+    .PUSH_RDI
+    .CALL %em_ld_bp             # rax = src.ptr
+    48 8B 7C 24 08              # dst_off
+    .CALL %em_st_bp
+    .POP_RDI
+    48 83 C7 08
+    .CALL %em_ld_bp             # rax = src.len
+    .POP_RDI                    # dst_off
+    .POP_RSI                    # discard kind
+    48 83 C7 08
+    .JMP %em_st_bp
+
+:pai_subslice
+    .CALL %next_tok             # skip '['
+    .CALL %parse_expr           # lo in rax
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1                  # push lo
+    .MOV_EDI_I32 ~39            # '..<'
+    .CALL %expect
+    .CALL %parse_expr           # hi in rax
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .POP_RDX                    # src local entry
+    48 8B 7A 30                 # src_off
+    48 8B 72 38                 # src_kind (1 or 2)
+    .POP_RBX                    # dst_off
+    .POP_RCX                    # discard dst_kind
+    .PUSH_RBX
+    .PUSH_RSI                   # src_kind
+    .PUSH_RDI                   # src_off
+    # Stack: [lo]; rax = hi. Compute len = hi - lo -> [rbp+dst_off+8], ptr = src.ptr + lo*esz -> [rbp+dst_off]
+    .MOV_EAX_I32 ~0x59          # pop rcx (lo)
+    .CALL %em1
+    .MOV_EAX_I32 ~0x2948        # sub rax, rcx (48 29 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .MOV_EAX_I32 ~0x51          # push rcx (lo)
+    .CALL %em1
+    48 8B 7C 24 10              # dst_off
+    48 83 C7 08
+    .CALL %em_st_bp             # dst.len = hi - lo
+    .POP_RDI                    # src_off
+    .CALL %em_ld_bp             # rax = src.ptr
+    .MOV_EAX_I32 ~0x59          # pop rcx (lo)
+    .CALL %em1
+    .POP_RSI                    # src_kind
+    48 83 FE 01
+    .JE %pais_u8
+    # shl rcx, 3 (48 C1 E1 03)
+    .MOV_EAX_I32 ~0x03E1C148
+    .CALL %em4
+:pais_u8
+    .MOV_EAX_I32 ~0x0148        # add rax, rcx (48 01 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .POP_RDI                    # dst_off
+    .JMP %em_st_bp
+
+:pai_struct_field
+    .CALL %next_tok             # skip '.'
+    .LEA_RDI_ST ~256
+    .CALL %find_field
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .PUSH_RAX                   # [stk] field_entry, local_entry, dst_off, dst_kind
+    .CALL %next_tok             # skip field name
+    .MOV_EDI_I32 ~37            # '['
+    .CALL %expect
+    .CALL %parse_expr           # lo in rax
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1                  # push lo
+    .MOV_EDI_I32 ~39            # '..<'
+    .CALL %expect
+    .CALL %parse_expr           # hi in rax
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .POP_RDX                    # field_entry
+    .POP_RCX                    # local_entry
+    .POP_RBX                    # dst_off
+    .POP_RSI                    # discard dst_kind
+    48 8B 42 30                 # foff
+    48 8B 72 38                 # fkind
+    .PUSH_RBX                   # dst_off
+    .PUSH_RSI                   # fkind
+    .PUSH_RAX                   # foff
+    .PUSH_RCX                   # local_entry
+    # Stack on target: [lo]; rax = hi -> len = hi - lo -> [rbp+dst_off+8]
+    .MOV_EAX_I32 ~0x59          # pop rcx (lo)
+    .CALL %em1
+    .MOV_EAX_I32 ~0x2948        # sub rax, rcx
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .MOV_EAX_I32 ~0x51          # push rcx (lo)
+    .CALL %em1
+    48 8B 7C 24 18              # dst_off
+    48 83 C7 08
+    .CALL %em_st_bp             # dst.len = hi - lo
+    .POP_RCX                    # local_entry
+    48 8B 79 30                 # loc.rbp_off
+    48 8B 71 38                 # loc.kind
+    .CALL %em_struct_base       # rax = struct_ptr
+    .MOV_EAX_I32 ~0x0548        # add rax, foff
+    .CALL %em2
+    .POP_RAX                    # foff
+    .CALL %em4
+    .MOV_EAX_I32 ~0x8B48        # mov rax, [rax] -> slice.ptr
+    .CALL %em2
+    .XOR_EAX_EAX
+    .CALL %em1
+    .MOV_EAX_I32 ~0x59          # pop rcx (lo)
+    .CALL %em1
+    .POP_RSI                    # fkind
+    48 83 FE 01
+    .JE %pais_u8
+    .MOV_EAX_I32 ~0x03E1C148    # shl rcx, 3
+    .CALL %em4
+    .JMP %pais_u8
+
+:pai_ascii_cast
+    .CALL %next_tok             # skip 'ascii'
+    .MOV_EDI_I32 ~33            # '('
+    .CALL %expect
+    .POP_RDI                    # dst_off
+    .POP_RSI                    # kind
+    .CALL %parse_agg_into
+    .MOV_EDI_I32 ~34            # ')'
+    .JMP %expect
+
+:pai_str
+    .LEA_RDI_ST ~256
+    .LD_RSI_ST ~80              # tok_len
+    .PUSH_RSI
+    .CALL %add_rodata           # rax = rodata_off
+    .MOV_RDI_RAX
+    .CALL %em_ro_addr           # rax = str vaddr
+    .POP_RDX                    # len
+    .POP_RDI                    # dst_off
+    .POP_RSI                    # discard kind
+    .PUSH_RDX
+    .PUSH_RDI
+    .CALL %em_st_bp             # dst.ptr = vaddr
+    .POP_RDI
+    .POP_RAX                    # len
+    .PUSH_RDI
+    .MOV_RDI_RAX
+    .CALL %em_mov_rax_i64
+    .POP_RDI
+    48 83 C7 08
+    .CALL %em_st_bp             # dst.len = len
+    .JMP %next_tok
+
+:pai_mem
+    .CALL %next_tok             # skip 'mem'
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+    .MOV_RDI_I64 $kw_acreate
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_mem_create
+    .MOV_RDI_I64 $kw_abytes
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_mem_bytes
+    .MOV_RDI_I64 $kw_ai64
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %pai_mem_i64
+    .JMP %fail_parse
+
+:pai_mem_create
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr           # cap in rax
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .POP_RDI                    # dst_off
+    .POP_RSI                    # discard kind
+    # rsi = cap (rax), rdi = &dst_arena
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948        # mov rsi, rax (48 89 C6)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC6
+    .CALL %em1
+    .POP_RDI
+    .CALL %em_lea_bp            # rax = &dst_arena
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax (48 89 C7)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~120             # rt_arena_create
+    .JMP %em_call_rel
+
+:pai_mem_bytes
+    .MOV_EAX_I32 ~1
+    .JMP %pai_mem_alloc
+:pai_mem_i64
+    .MOV_EAX_I32 ~8
+:pai_mem_alloc
+    .PUSH_RAX                   # elem_sz
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr           # arena_ptr in rax
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1                  # push arena_ptr
+    .MOV_EDI_I32 ~32            # ','
+    .CALL %expect
+    .CALL %parse_expr           # count in rax
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .POP_RBX                    # elem_sz
+    .POP_RDI                    # dst_off
+    .POP_RSI                    # discard kind
+    # Emit: mov rdx, rax; pop rsi; lea rax, [rbp+dst_off]; mov rdi, rax; mov rcx, elem_sz; call rt_arena_alloc
+    .PUSH_RBX
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948        # mov rdx, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0x5EC2        # C2 + pop rsi (5E)
+    .CALL %em2
+    .POP_RDI
+    .CALL %em_lea_bp
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .POP_RDI                    # elem_sz
+    .CALL %em_mov_rcx_i64
+    .LD_RDI_ST ~128             # rt_arena_alloc
+    .JMP %em_call_rel
+
+:pai_fs
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31
+    .CALL %expect
+    .MOV_RDI_I64 $kw_fread
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr           # arena_ptr
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .MOV_EDI_I32 ~32
+    .CALL %expect
+    .CALL %parse_slice_arg      # path_slice ptr in rax
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .POP_RDI                    # dst_off
+    .POP_RSI
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948        # mov rdx, rax; pop rsi
+    .CALL %em2
+    .MOV_EAX_I32 ~0x5EC2
+    .CALL %em2
+    .POP_RDI
+    .CALL %em_lea_bp
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~136             # rt_fs_read
+    .JMP %em_call_rel
+
+:pai_os
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31
+    .CALL %expect
+    .MOV_RDI_I64 $kw_oarg
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr           # arena_ptr
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .MOV_EDI_I32 ~32
+    .CALL %expect
+    .CALL %parse_expr           # idx
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .POP_RDI                    # dst_off
+    .POP_RSI
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948        # mov rdx, rax; pop rsi
+    .CALL %em2
+    .MOV_EAX_I32 ~0x5EC2
+    .CALL %em2
+    .POP_RDI
+    .CALL %em_lea_bp
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~160             # rt_os_arg
+    .JMP %em_call_rel
+
+# parse_slice_arg() -> emits code leaving pointer to a 16-byte slice in RAX
+# Allocates a temporary 16-byte stack slot if needed (string literal or var[lo..<hi])
+:parse_slice_arg
+    .LD_RAX_ST ~88
+    .ADD_RAX_I8 10
+    .ST_ST_RAX ~88
+    .NEG_RAX                    # temp slot rbp_off
+    .PUSH_RAX
+    .MOV_RDI_RAX
+    .MOV_ESI_I32 ~1
+    .CALL %parse_agg_into
+    .POP_RDI
+    .JMP %em_lea_bp
+
+# ===== Expression Parser (Precedence Climbing, result in RAX) =====
+:parse_expr
+:parse_or
+    .CALL %parse_and
+:por_lp
+    .MOV_RDI_I64 $kw_or
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %por_done
+    .CALL %next_tok
+    .CALL %em_jnz_ph            # if lhs != 0 -> short-circuit true
+    .PUSH_RAX
+    .CALL %parse_and
+    .CALL %em_jmp_ph
+    .PUSH_RAX                   # jmp done
+    .POP_RDX                    # jmp done
+    .POP_RDI                    # jnz
+    .PUSH_RDX
+    .LD_RSI_ST ~8
+    .CALL %patch_rel32
+    .MOV_EDI_I32 ~1
+    .CALL %em_mov_rax_i64
+    .POP_RDI                    # jmp done
+    .LD_RSI_ST ~8
+    .CALL %patch_rel32
+    .JMP %por_lp
+:por_done
+    .RET
+
+:parse_and
+    .CALL %parse_cmp
+:pand_lp
+    .MOV_RDI_I64 $kw_and
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %pand_done
+    .CALL %next_tok
+    .CALL %em_jz_ph             # if lhs == 0 -> short-circuit false
+    .PUSH_RAX
+    .CALL %parse_cmp
+    .CALL %em_jmp_ph
+    .PUSH_RAX
+    .POP_RDX
+    .POP_RDI
+    .PUSH_RDX
+    .LD_RSI_ST ~8
+    .CALL %patch_rel32
+    .XOR_EDI_EDI
+    .CALL %em_mov_rax_i64
+    .POP_RDI
+    .LD_RSI_ST ~8
+    .CALL %patch_rel32
+    .JMP %pand_lp
+:pand_done
+    .RET
+
+:parse_cmp
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232             # expr_kind = 0
+    .CALL %parse_bitor
+:pcmp_lp
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 15              # 21..26 == != < <= > >=
+    .JB %pcmp_done
+    .CMP_RAX_I8 1A
+    .JA %pcmp_done
+    .PUSH_RAX                   # op
+    .LD_RCX_ST ~232             # lhs expr_kind
+    .PUSH_RCX
+    .MOV_EAX_I32 ~0x50          # push lhs
+    .CALL %em1
+    .CALL %next_tok
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .CALL %parse_bitor          # rhs in rax
+    .POP_RCX                    # lhs expr_kind
+    .POP_RDX                    # op
+    48 83 F9 01                 # string equality?
+    .JE %pcmp_str
+    .PUSH_RDX
+    .MOV_EAX_I32 ~0x59          # pop rcx (lhs)
+    .CALL %em1
+    .MOV_EAX_I32 ~0x3948        # cmp rcx, rax (48 39 C1)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC1
+    .CALL %em1
+    .POP_RDX
+    # setCC al: 0F <cc> C0; movzx rax, al (48 0F B6 C0)
+    .MOV_EAX_I32 ~0x0F
+    .CALL %em1
+    .MOV_RAX_RDX
+    .CMP_RAX_I8 15              # ==
+    .JE %pcc_e
+    .CMP_RAX_I8 16              # !=
+    .JE %pcc_ne
+    .CMP_RAX_I8 17              # <
+    .JE %pcc_l
+    .CMP_RAX_I8 18              # <=
+    .JE %pcc_le
+    .CMP_RAX_I8 19              # >
+    .JE %pcc_g
+    .MOV_EAX_I32 ~0x9D          # >=
+    .JMP %pcc_em
+:pcc_e
+    .MOV_EAX_I32 ~0x94
+    .JMP %pcc_em
+:pcc_ne
+    .MOV_EAX_I32 ~0x95
+    .JMP %pcc_em
+:pcc_l
+    .MOV_EAX_I32 ~0x9C
+    .JMP %pcc_em
+:pcc_le
+    .MOV_EAX_I32 ~0x9E
+    .JMP %pcc_em
+:pcc_g
+    .MOV_EAX_I32 ~0x9F
+:pcc_em
+    .CALL %em1
+    .MOV_EAX_I32 ~0xC0
+    .CALL %em1
+    .MOV_EAX_I32 ~0xC0B60F48    # movzx rax, al
+    .CALL %em4
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .JMP %pcmp_lp
+:pcmp_str
+    .PUSH_RDX                   # op (21 or 22)
+    .MOV_EAX_I32 ~0x8948        # mov rsi, rax; pop rdi
+    .CALL %em2
+    .MOV_EAX_I32 ~0x5FC6
+    .CALL %em2
+    .LD_RDI_ST ~176             # rt_str_eq
+    .CALL %em_call_rel
+    .POP_RDX
+    48 83 FA 16                 # != ?
+    .JNE %pcmp_str_done
+    .MOV_EAX_I32 ~0x01F08348    # xor rax, 1
+    .CALL %em4
+:pcmp_str_done
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .JMP %pcmp_lp
+:pcmp_done
+    .RET
+
+:parse_bitor
+    .CALL %parse_bitxor
+:pbo_lp
+    .CMP_ST_I32 ~64 ~16         # '|'
+    .JNE %pbo_done
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .CALL %next_tok
+    .CALL %parse_bitxor
+    .MOV_EAX_I32 ~0x59
+    .CALL %em1
+    .MOV_EAX_I32 ~0x0948        # or rax, rcx (48 09 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %pbo_lp
+:pbo_done
+    .RET
+
+:parse_bitxor
+    .CALL %parse_bitand
+:pbx_lp
+    .CMP_ST_I32 ~64 ~17         # '^'
+    .JNE %pbx_done
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .CALL %next_tok
+    .CALL %parse_bitand
+    .MOV_EAX_I32 ~0x59
+    .CALL %em1
+    .MOV_EAX_I32 ~0x3148        # xor rax, rcx (48 31 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %pbx_lp
+:pbx_done
+    .RET
+
+:parse_bitand
+    .CALL %parse_shift
+:pba_lp
+    .CMP_ST_I32 ~64 ~15         # '&'
+    .JNE %pba_done
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .CALL %next_tok
+    .CALL %parse_shift
+    .MOV_EAX_I32 ~0x59
+    .CALL %em1
+    .MOV_EAX_I32 ~0x2148        # and rax, rcx (48 21 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %pba_lp
+:pba_done
+    .RET
+
+:parse_shift
+    .CALL %parse_add
+:psh_lp
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 1B              # 27='<<'
+    .JE %psh_go
+    .CMP_RAX_I8 1C              # 28='>>'
+    .JNE %psh_done
+:psh_go
+    .PUSH_RAX
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .CALL %next_tok
+    .CALL %parse_add
+    .MOV_EAX_I32 ~0x8948        # mov rcx, rax; pop rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0x58C1
+    .CALL %em2
+    .POP_RDX
+    48 83 FA 1B
+    .JNE %psh_r
+    .MOV_EAX_I32 ~0xD348        # shl rax, cl (48 D3 E0)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xE0
+    .CALL %em1
+    .JMP %psh_lp
+:psh_r
+    .MOV_EAX_I32 ~0xD348        # shr rax, cl (48 D3 E8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xE8
+    .CALL %em1
+    .JMP %psh_lp
+:psh_done
+    .RET
+
+:parse_add
+    .CALL %parse_mul
+:padd_lp
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 0A              # 10='+'
+    .JE %padd_go
+    .CMP_RAX_I8 0B              # 11='-'
+    .JNE %padd_done
+:padd_go
+    .PUSH_RAX
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .CALL %next_tok
+    .CALL %parse_mul
+    .MOV_EAX_I32 ~0x59          # pop rcx (lhs)
+    .CALL %em1
+    .POP_RDX
+    48 83 FA 0A
+    .JNE %padd_sub
+    .MOV_EAX_I32 ~0x0148        # add rax, rcx
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %padd_lp
+:padd_sub
+    .MOV_EAX_I32 ~0x2948        # sub rcx, rax (48 29 C1)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC1
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8948        # mov rax, rcx (48 89 C8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC8
+    .CALL %em1
+    .JMP %padd_lp
+:padd_done
+    .RET
+
+:parse_mul
+    .CALL %parse_unary
+:pmul_lp
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 0C              # 12='*'
+    .JE %pmul_go
+    .CMP_RAX_I8 0D              # 13='/'
+    .JE %pmul_go
+    .CMP_RAX_I8 0E              # 14='%'
+    .JNE %pmul_done
+:pmul_go
+    .PUSH_RAX
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .CALL %next_tok
+    .CALL %parse_unary
+    .POP_RDX
+    48 83 FA 0C
+    .JNE %pmul_div
+    .MOV_EAX_I32 ~0x59
+    .CALL %em1
+    .MOV_EAX_I32 ~0xC1AF0F48    # imul rax, rcx
+    .CALL %em4
+    .JMP %pmul_lp
+:pmul_div
+    .PUSH_RDX
+    .MOV_EAX_I32 ~0x8948        # mov rcx, rax; pop rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0x58C1
+    .CALL %em2
+    .MOV_EAX_I32 ~0x9948        # cqo
+    .CALL %em2
+    .MOV_EAX_I32 ~0xF748        # idiv rcx (48 F7 F9)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xF9
+    .CALL %em1
+    .POP_RDX
+    48 83 FA 0E                 # '%' ?
+    .JNE %pmul_lp
+    .MOV_EAX_I32 ~0x8948        # mov rax, rdx (48 89 D0)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xD0
+    .CALL %em1
+    .JMP %pmul_lp
+:pmul_done
+    .RET
+
+:parse_unary
+    .LD_RAX_ST ~64
+    .CMP_RAX_I8 0B              # '-'
+    .JE %pu_neg
+    .CMP_RAX_I8 13              # '!' (19)
+    .JE %pu_not
+    .CMP_RAX_I8 12              # '~' (18)
+    .JE %pu_bnot
+    .CMP_RAX_I8 0F              # '&' (15)
+    .JE %pu_amp
+    .CMP_RAX_I8 0C              # '*' (12)
+    .JE %pu_deref
+    .JMP %parse_primary
+
+:pu_neg
+    .CALL %next_tok
+    .CALL %parse_unary
+    .MOV_EAX_I32 ~0xF748        # neg rax (48 F7 D8)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xD8
+    .CALL %em1
+    .RET
+:pu_not
+    .CALL %next_tok
+    .CALL %parse_unary
+    .MOV_EAX_I32 ~0x01F08348    # xor rax, 1
+    .JMP %em4
+:pu_bnot
+    .CALL %next_tok
+    .CALL %parse_unary
+    .MOV_EAX_I32 ~0xF748        # not rax (48 F7 D0)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xD0
+    .CALL %em1
+    .RET
+:pu_amp
+    .CALL %next_tok
+    .LEA_RDI_ST ~256
+    .CALL %find_local
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    48 8B 78 30                 # rdi = rbp_off
+    .CALL %em_lea_bp
+    .JMP %next_tok
+:pu_deref
+    .CALL %next_tok
+    .CALL %parse_unary
+    .MOV_EAX_I32 ~0x8B48        # mov rax, [rax] (48 8B 00)
+    .CALL %em2
+    .XOR_EAX_EAX
+    .JMP %em1
+
+:parse_primary
+    .LD_RAX_ST ~64
+    # INT
+    .CMP_RAX_I8 02
+    .JE %ppr_int
+    # STR (allocates temp 16B slice, leaves ptr in RAX, sets expr_kind=1)
+    .CMP_RAX_I8 03
+    .JE %ppr_str
+    # '(' expr ')'
+    .CMP_RAX_I8 21              # 33='('
+    .JE %ppr_paren
+    # IDENT
+    .CMP_RAX_I8 01
+    .JNE %fail_parse
+
+    # true / false
+    .MOV_RDI_I64 $kw_true
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_true
+    .MOV_RDI_I64 $kw_false
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_false
+    # casts: u8(...), i64(...), u64(...)
+    .MOV_RDI_I64 $kw_u8
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_cast_u8
+    .MOV_RDI_I64 $kw_i64
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_cast_64
+    .MOV_RDI_I64 $kw_u64
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_cast_64
+    .MOV_RDI_I64 $kw_ascii
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_str
+    # assert(...)
+    .MOV_RDI_I64 $kw_assert
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_assert
+    # println(...)
+    .MOV_RDI_I64 $kw_println
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_println
+    # os.argc / os.exit
+    .MOV_RDI_I64 $kw_os
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_os
+    # fs.write_exec / fs.write_file
+    .MOV_RDI_I64 $kw_fs
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_fs
+    # time.now_ns
+    .MOV_RDI_I64 $kw_time
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_time
+
+    # User module prefix: mod.CONST or mod.func(...)
+    .LEA_RDI_ST ~256
+    .CALL %find_mod
+    .TEST_RAX_RAX
+    .JE %ppr_chk_loc
+    .CALL %next_tok             # skip mod
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+    .LEA_RDI_ST ~256
+    .CALL %find_const
+    .TEST_RAX_RAX
+    .JNE %ppr_const
+    .JMP %ppr_call
+
+:ppr_chk_loc
+    # Local variable?
+    .LEA_RDI_ST ~256
+    .CALL %find_local
+    .TEST_RAX_RAX
+    .JNE %ppr_local
+
+    # Const?
+    .LEA_RDI_ST ~256
+    .CALL %find_const
+    .TEST_RAX_RAX
+    .JNE %ppr_const
+
+    # Otherwise: user function call
+    .JMP %ppr_call
+
+:ppr_int
+    .LD_RDI_ST ~72
+    .CALL %em_mov_rax_i64
+    .JMP %next_tok
+
+:ppr_str
+    .CALL %parse_slice_arg
+    .MOV_EAX_I32 ~1
+    .ST_ST_RAX ~232
+    .RET
+
+:ppr_paren
+    .CALL %next_tok
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34
+    .JMP %expect
+
+:ppr_true
+    .MOV_EDI_I32 ~1
+    .CALL %em_mov_rax_i64
+    .JMP %next_tok
+
+:ppr_false
+    .XOR_EDI_EDI
+    .CALL %em_mov_rax_i64
+    .JMP %next_tok
+
+:ppr_cast_u8
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_EAX_I32 ~0x2548        # and rax, 0xFF (48 25 FF 00 00 00)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xFF
+    .CALL %em4
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .RET
+
+:ppr_cast_64
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .RET
+
+:ppr_assert
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .CALL %em_jnz_ph
+    .PUSH_RAX
+    .LD_RDI_ST ~184             # rt_panic
+    .CALL %em_call_rel
+    .POP_RDI
+    .LD_RSI_ST ~8
+    .JMP %patch_rel32
+
+:ppr_println
+    .PUSH_R12
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .XOR_R12_R12                # arg count
+    .CMP_ST_I32 ~64 ~34
+    .JE %ppr_pl_nl
+:ppr_pl_lp
+    4D 85 E4
+    .JE %ppr_pl_nosp
+    # Print space " "
+    .MOV_RDI_I64 $str_sp
+    .MOV_ESI_I32 ~1
+    .CALL %add_rodata
+    .MOV_RDI_RAX
+    .CALL %em_ro_addr
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .MOV_EDI_I32 ~1
+    .CALL %em_mov_rsi_i64
+    .LD_RDI_ST ~200             # rt_write
+    .CALL %em_call_rel
+:ppr_pl_nosp
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .CALL %parse_expr
+    .LD_RCX_ST ~232
+    48 83 F9 01                 # ascii slice?
+    .JE %ppr_pl_str
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~192             # rt_print_i64
+    .CALL %em_call_rel
+    .JMP %ppr_pl_next
+:ppr_pl_str
+    # rax = &slice -> rdi=[rax], rsi=[rax+8], call rt_write
+    .MOV_EAX_I32 ~0x8B48        # mov rdi, [rax] (48 8B 38)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x38
+    .CALL %em1
+    .MOV_EAX_I32 ~0x8B48        # mov rsi, [rax+8] (48 8B 70 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x0870
+    .CALL %em2
+    .LD_RDI_ST ~200
+    .CALL %em_call_rel
+:ppr_pl_next
+    .INC_R12
+    .CMP_ST_I32 ~64 ~32
+    .JNE %ppr_pl_nl
+    .CALL %next_tok
+    .JMP %ppr_pl_lp
+:ppr_pl_nl
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_RDI_I64 $str_nl
+    .MOV_ESI_I32 ~1
+    .CALL %add_rodata
+    .MOV_RDI_RAX
+    .CALL %em_ro_addr
+    .MOV_EAX_I32 ~0x8948
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .MOV_EDI_I32 ~1
+    .CALL %em_mov_rsi_i64
+    .LD_RDI_ST ~200
+    .CALL %em_call_rel
+    .POP_R12
+    .RET
+
+:str_sp " "
+:str_nl "\n"
+
+:ppr_os
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31
+    .CALL %expect
+    .MOV_RDI_I64 $kw_oargc
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_oargc
+    .MOV_RDI_I64 $kw_orun
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_orun
+    .MOV_RDI_I64 $kw_oexit
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~168             # rt_os_exit
+    .JMP %em_call_rel
+:ppr_orun
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_slice_arg      # cmd_slice ptr in rax
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .LD_RDI_ST ~968             # rt_os_run
+    .JMP %em_call_rel
+:ppr_oargc
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .LD_RDI_ST ~152             # rt_os_argc
+    .JMP %em_call_rel
+
+:ppr_time
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31
+    .CALL %expect
+    .MOV_RDI_I64 $kw_now_ns
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .LD_RDI_ST ~976             # rt_time_now_ns
+    .JMP %em_call_rel
+
+:ppr_fs
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31
+    .CALL %expect
+    .MOV_RDI_I64 $kw_fwexec
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_fs_do
+    .MOV_RDI_I64 $kw_fwfile
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+:ppr_fs_do
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_slice_arg      # path_slice ptr in rax
+    .MOV_EAX_I32 ~0x50
+    .CALL %em1
+    .MOV_EDI_I32 ~32
+    .CALL %expect
+    .CALL %parse_slice_arg      # data_slice ptr in rax
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_EAX_I32 ~0x8948        # mov rsi, rax; pop rdi
+    .CALL %em2
+    .MOV_EAX_I32 ~0x5FC6
+    .CALL %em2
+    .LD_RDI_ST ~144             # rt_fs_wexec
+    .JMP %em_call_rel
+
+:ppr_const
+    48 8B 78 30                 # rdi = const.val
+    .CALL %em_mov_rax_i64
+    .JMP %next_tok
+
+:ppr_local
+    .PUSH_RAX                   # local entry ptr
+    .CALL %next_tok
+    .CMP_ST_I32 ~64 ~31         # '.' ('.len' OR '.field')
+    .JE %ppr_loc_dot
+    .CMP_ST_I32 ~64 ~37         # '[idx]' ?
+    .JE %ppr_loc_idx
+    .POP_RDX
+    48 8B 7A 30                 # rbp_off
+    48 8B 4A 38                 # kind
+    .ST_ST_RCX ~232             # expr_kind = kind
+    .TEST_RCX_RCX
+    .JE %em_ld_bp
+    48 83 F9 04                 # *Struct -> scalar load
+    .JE %ppr_loc_ptr_st
+    .JMP %em_lea_bp             # slice/arena/struct -> &slot
+:ppr_loc_ptr_st
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .JMP %em_ld_bp
+
+:ppr_loc_dot
+    48 8B 14 24                 # peek local entry
+    48 8B 42 38                 # kind
+    48 83 F8 04                 # kind >= 4 (Struct or *Struct)?
+    .JAE %ppr_loc_field
+    .CALL %next_tok             # skip '.'
+    .CALL %next_tok             # skip 'len'
+    .POP_RDX
+    48 8B 7A 30
+    48 83 C7 08                 # [rbp + off + 8]
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .JMP %em_ld_bp
+
+:ppr_loc_field
+    .CALL %next_tok             # skip '.'
+    .LEA_RDI_ST ~256
+    .CALL %find_field
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .PUSH_RAX                   # [stk] field_entry, local_entry
+    .CALL %next_tok             # skip field name
+    .POP_RDX                    # field_entry
+    .POP_RCX                    # local_entry
+    48 8B 42 30                 # foff
+    48 8B 72 38                 # fkind
+    .PUSH_RSI                   # fkind
+    .PUSH_RAX                   # foff
+    48 8B 79 30                 # loc.rbp_off
+    48 8B 71 38                 # loc.kind
+    .CALL %em_struct_base       # rax = struct_ptr
+    .MOV_EAX_I32 ~0x0548        # add rax, foff
+    .CALL %em2
+    .POP_RAX                    # foff
+    .CALL %em4
+    .POP_RSI                    # fkind
+    .TEST_RSI_RSI
+    .JNE %ppr_lf_slice
+    # Scalar field: mov rax, [rax]
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .MOV_EAX_I32 ~0x8B48
+    .CALL %em2
+    .XOR_EAX_EAX
+    .JMP %em1
+:ppr_lf_slice
+    # Slice field: rax = &slice; check '.len' or '[idx]'
+    .CMP_ST_I32 ~64 ~31         # '.len'
+    .JE %ppr_lf_len
+    .CMP_ST_I32 ~64 ~37         # '[idx]'
+    .JE %ppr_lf_idx
+    .ST_ST_RSI ~232             # expr_kind = fkind
+    .RET
+:ppr_lf_len
+    .CALL %next_tok             # skip '.'
+    .CALL %next_tok             # skip 'len'
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .MOV_EAX_I32 ~0x8B48        # mov rax, [rax+8] (48 8B 40 08)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x0840
+    .JMP %em2
+:ppr_lf_idx
+    .PUSH_RSI                   # fkind
+    .MOV_EAX_I32 ~0x50          # push &slice
+    .CALL %em1
+    .CALL %next_tok             # skip '['
+    .CALL %parse_expr           # idx in rax
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .MOV_EAX_I32 ~0x8948        # mov rcx, rax (48 89 C1)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x58C1        # C1 + pop rax (&slice)
+    .CALL %em2
+    .MOV_EAX_I32 ~0x8B48        # mov rax, [rax] -> slice.ptr
+    .CALL %em2
+    .XOR_EAX_EAX
+    .CALL %em1
+    .POP_RSI                    # fkind
+    .XOR_EDX_EDX
+    .ST_ST_RDX ~232
+    48 83 FE 01
+    .JE %ppr_idx_u8
+    .MOV_EAX_I32 ~0xC8048B48    # mov rax, [rax + rcx*8]
+    .JMP %em4
+
+:ppr_loc_idx
+    .CALL %next_tok             # skip '['
+    .CALL %parse_expr           # idx in rax
+    .MOV_EDI_I32 ~38            # ']'
+    .CALL %expect
+    .POP_RDX                    # local entry
+    48 8B 7A 30                 # rbp_off
+    48 8B 72 38                 # kind (1=u8/ascii, 2=i64)
+    .PUSH_RSI
+    .PUSH_RDI
+    .MOV_EAX_I32 ~0x8948        # mov rcx, rax (idx)
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC1
+    .CALL %em1
+    .POP_RDI
+    .CALL %em_ld_bp             # rax = slice.ptr
+    .POP_RSI
+    .XOR_EDX_EDX
+    .ST_ST_RDX ~232
+    48 83 FE 01
+    .JE %ppr_idx_u8
+    # mov rax, [rax + rcx*8] (48 8B 04 C8)
+    .MOV_EAX_I32 ~0xC8048B48
+    .JMP %em4
+:ppr_idx_u8
+    # movzx rax, byte [rax + rcx] (48 0F B6 04 08)
+    .MOV_EAX_I32 ~0x04B60F48
+    .CALL %em4
+    .MOV_EAX_I32 ~0x08
+    .JMP %em1
+
+# User function call: name(arg0, arg1, ...)
+:ppr_call
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .SUB_RSP_I8 40              # [rbp-48..rbp-1] callee name, [rbp-56] argc
+    .LEA_RDI_BP ~-48
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33            # '('
+    .CALL %expect
+    .XOR_EAX_EAX
+    .ST_BP_RAX ~-56             # argc = 0
+    .CMP_ST_I32 ~64 ~34         # ')'
+    .JE %pprc_do_call
+:pprc_arg_lp
+    .CALL %parse_expr           # evaluates arg into rax (slices return &slot)
+    .MOV_EAX_I32 ~0x50          # push rax
+    .CALL %em1
+    .LD_RAX_BP ~-56
+    .INC_RAX
+    .ST_BP_RAX ~-56
+    .CMP_ST_I32 ~64 ~32         # ','
+    .JNE %pprc_do_call
+    .CALL %next_tok
+    .JMP %pprc_arg_lp
+
+:pprc_do_call
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    # Pop up to 6 register args (argc-1 down to 0) into ARG_REGS[k]; extra args stay on stack.
+    .LD_RCX_BP ~-56             # argc
+    # For argc <= 6: pop arg[argc-1]..arg[0] into ARG_REGS[k]
+    48 83 F9 06
+    .JBE %pprc_pop_regs
+    # Bootstrap compiler supports at most 6 arguments per call.
+    .JMP %fail_parse
+:pprc_pop_regs
+    .TEST_RCX_RCX
+    .JE %pprc_emit_call
+    .DEC_RCX
+    .PUSH_RCX
+    .MOV_RAX_RCX
+    .CMP_RAX_I8 00
+    .JE %pr_0
+    .CMP_RAX_I8 01
+    .JE %pr_1
+    .CMP_RAX_I8 02
+    .JE %pr_2
+    .CMP_RAX_I8 03
+    .JE %pr_3
+    .CMP_RAX_I8 04
+    .JE %pr_4
+    .MOV_EAX_I32 ~0x5941        # pop r9
+    .CALL %em2
+    .JMP %pr_nxt
+:pr_0
+    .MOV_EAX_I32 ~0x5F          # pop rdi
+    .CALL %em1
+    .JMP %pr_nxt
+:pr_1
+    .MOV_EAX_I32 ~0x5E          # pop rsi
+    .CALL %em1
+    .JMP %pr_nxt
+:pr_2
+    .MOV_EAX_I32 ~0x5A          # pop rdx
+    .CALL %em1
+    .JMP %pr_nxt
+:pr_3
+    .MOV_EAX_I32 ~0x59          # pop rcx
+    .CALL %em1
+    .JMP %pr_nxt
+:pr_4
+    .MOV_EAX_I32 ~0x5841        # pop r8
+    .CALL %em2
+:pr_nxt
+    .POP_RCX
+    .JMP %pprc_pop_regs
+
+:pprc_emit_call
+    .MOV_EAX_I32 ~0xE8
+    .CALL %em1
+    .LD_RSI_ST ~8               # patch_off
+    .LEA_RDI_BP ~-48            # callee name
+    .CALL %add_call_fixup
+    .XOR_EAX_EAX
+    .CALL %em4
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .MOV_RSP_RBP
+    .POP_RBP
+    .RET
+
+:_eof
