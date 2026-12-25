@@ -38,7 +38,7 @@ After one self-recompilation, all three produce bit-for-bit identical binaries (
 | `*-freestanding` | Minimal | Flat binary or import-free `.wasm`, no OS runtime |
 | GPU (`spirv`, `msl`, `ptx`, `wgsl`) | Codegen only | Emits compute shaders, no host dispatch |
 
-Not done yet: `lang run` outside `x86_64-linux`, growable compiler buffers.
+Not done yet: `lang run` on Windows, growable compiler buffers.
 
 ## Donations
 

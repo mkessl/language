@@ -129,6 +129,20 @@ private bool parse_target(*ctx.Ctx c, ascii ts) {
     return false
 }
 
+private detect_host_target(*ctx.Ctx c, *mem.Arena arena) {
+    []u8 hdr = fs.read_bytes(arena, "/proc/self/exe")
+    if i64(hdr.len) >= 20 and i64(hdr[0]) == 127 and i64(hdr[1]) == 69 {
+        i64 em = i64(hdr[18]) + i64(hdr[19]) * 256
+        c.target_os = ctx.OS_LINUX
+        if em == 183   { c.target_arch = ctx.ARCH_ARM64 }
+        elif em == 243 { c.target_arch = ctx.ARCH_RISCV64 }
+        else           { c.target_arch = ctx.ARCH_X86_64 }
+    } elif i64(hdr.len) == 0 {
+        c.target_arch = ctx.ARCH_X86_64
+        c.target_os   = ctx.OS_WINDOWS
+    }
+}
+
 private print_usage() {
     println("Usage: lang <command> [options]")
     println("  lang run   <file.lang> [--asm f.asm] [--ir] [--time] [--no-checks]")
@@ -161,6 +175,7 @@ main() {
 
     ctx.Ctx c = {}
     init_ctx(&c, &arena)
+    detect_host_target(&c, &arena)
 
     // Modes: 0=build, 1=run, 2=check, 3=gpu, 4=asm, 5=doc
     i64 mode = 0
@@ -275,9 +290,15 @@ main() {
     }
 
     if mode == 1 {
-        x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
         ascii run_bin = "/tmp/lang_run"
-        format.fmt_emit_binary(&c, &arena, run_bin)
+        if c.target_arch == ctx.ARCH_ARM64 {
+            arm64.arm64_compile_and_emit(&c, &arena, run_bin)
+        } elif c.target_arch == ctx.ARCH_RISCV64 {
+            riscv64.rv64_compile_and_emit(&c, &arena, run_bin)
+        } else {
+            x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+            format.fmt_emit_binary(&c, &arena, run_bin)
+        }
         if c.show_time != 0 {
             u64 dt_us = (time.now_ns() - t0) / 1000
             println("compile time (us):", dt_us)

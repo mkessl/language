@@ -248,6 +248,171 @@ private rv_lea_bss(*ctx.Ctx c, i64 rd, i64 boff) {
     rv_addi(c, rd, rd, 0)
 }
 
+private rv_emit_print_utf32(*ctx.Ctx c) {
+    // __rt_print_utf32(a0=ptr_u32, a1=cp_count)
+    c.g_pool[99501] = c.code_len
+    rv_addi(c, RV_SP, RV_SP, -48)
+    rv_store(c, RV_SP, 40, RV_RA, 8)
+    rv_store(c, RV_SP, 32, RV_S1, 8)
+    rv_store(c, RV_SP, 24, RV_S2, 8)
+    rv_mv(c, RV_S1, RV_A0)
+    rv_mv(c, RV_S2, RV_A1)
+    i64 lp = c.code_len
+    i64 dn = c.code_len
+    rv_w(c, 0) // beq s2, zero, dn
+    rv_load(c, RV_T0, RV_S1, 0, 4, false)
+    rv_addi(c, RV_S1, RV_S1, 4)
+    rv_addi(c, RV_S2, RV_S2, -1)
+    rv_li(c, RV_T1, 128)
+    i64 n1 = c.code_len
+    rv_w(c, 0) // bgeu t0, t1, n1
+    rv_store(c, RV_SP, 0, RV_T0, 1)
+    rv_li(c, RV_A1, 1)
+    i64 e1 = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, n1, rv_encode_b(7, RV_T0, RV_T1, c.code_len - n1))
+    rv_li(c, RV_T1, 2048)
+    i64 n2 = c.code_len
+    rv_w(c, 0) // bgeu t0, t1, n2
+    rv_srli(c, RV_T4, RV_T0, 6)
+    rv_ori(c, RV_T4, RV_T4, 192)
+    rv_store(c, RV_SP, 0, RV_T4, 1)
+    rv_andi(c, RV_T4, RV_T0, 63)
+    rv_ori(c, RV_T4, RV_T4, 128)
+    rv_store(c, RV_SP, 1, RV_T4, 1)
+    rv_li(c, RV_A1, 2)
+    i64 e2 = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, n2, rv_encode_b(7, RV_T0, RV_T1, c.code_len - n2))
+    rv_li(c, RV_T1, 65536)
+    i64 n3 = c.code_len
+    rv_w(c, 0) // bgeu t0, t1, n3
+    rv_srli(c, RV_T4, RV_T0, 12)
+    rv_ori(c, RV_T4, RV_T4, 224)
+    rv_store(c, RV_SP, 0, RV_T4, 1)
+    rv_srli(c, RV_T4, RV_T0, 6)
+    rv_andi(c, RV_T4, RV_T4, 63)
+    rv_ori(c, RV_T4, RV_T4, 128)
+    rv_store(c, RV_SP, 1, RV_T4, 1)
+    rv_andi(c, RV_T4, RV_T0, 63)
+    rv_ori(c, RV_T4, RV_T4, 128)
+    rv_store(c, RV_SP, 2, RV_T4, 1)
+    rv_li(c, RV_A1, 3)
+    i64 e3 = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, n3, rv_encode_b(7, RV_T0, RV_T1, c.code_len - n3))
+    rv_srli(c, RV_T4, RV_T0, 18)
+    rv_ori(c, RV_T4, RV_T4, 240)
+    rv_store(c, RV_SP, 0, RV_T4, 1)
+    rv_srli(c, RV_T4, RV_T0, 12)
+    rv_andi(c, RV_T4, RV_T4, 63)
+    rv_ori(c, RV_T4, RV_T4, 128)
+    rv_store(c, RV_SP, 1, RV_T4, 1)
+    rv_srli(c, RV_T4, RV_T0, 6)
+    rv_andi(c, RV_T4, RV_T4, 63)
+    rv_ori(c, RV_T4, RV_T4, 128)
+    rv_store(c, RV_SP, 2, RV_T4, 1)
+    rv_andi(c, RV_T4, RV_T0, 63)
+    rv_ori(c, RV_T4, RV_T4, 128)
+    rv_store(c, RV_SP, 3, RV_T4, 1)
+    rv_li(c, RV_A1, 4)
+    rv_patch_jal(c, e1, RV_ZERO, c.code_len)
+    rv_patch_jal(c, e2, RV_ZERO, c.code_len)
+    rv_patch_jal(c, e3, RV_ZERO, c.code_len)
+    rv_mv(c, RV_A0, RV_SP)
+    rv_call_at(c, c.rt_write)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, lp)
+    ctx.patch32(c, dn, rv_encode_b(0, RV_S2, RV_ZERO, c.code_len - dn))
+    rv_load(c, RV_S2, RV_SP, 24, 8, false)
+    rv_load(c, RV_S1, RV_SP, 32, 8, false)
+    rv_load(c, RV_RA, RV_SP, 40, 8, false)
+    rv_addi(c, RV_SP, RV_SP, 48)
+    rv_ret(c)
+}
+
+private rv_emit_os_run(*ctx.Ctx c) {
+    i64 ro_sh = ctx.ro_add_cstr(c, "/bin/sh")
+    i64 ro_mc = ctx.ro_add_cstr(c, "-c")
+    c.rt_os_run = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        rv_li(c, RV_A0, -1)
+        rv_ret(c)
+        return
+    }
+    rv_addi(c, RV_SP, RV_SP, -2032)
+    rv_store(c, RV_SP, 2016, RV_RA, 8)
+    rv_load(c, RV_T0, RV_A0, 0, 8, false)
+    rv_load(c, RV_T1, RV_A0, 8, 8, false)
+    rv_li(c, RV_T4, 1960)
+    i64 cok = c.code_len
+    rv_w(c, 0) // bgeu t4, t1, cok
+    rv_mv(c, RV_T1, RV_T4)
+    ctx.patch32(c, cok, rv_encode_b(7, RV_T4, RV_T1, c.code_len - cok))
+    rv_addi(c, RV_T4, RV_SP, 48)
+    i64 clp = c.code_len
+    i64 cdone = c.code_len
+    rv_w(c, 0) // beq t1, zero, cdone
+    rv_load(c, RV_T5, RV_T0, 0, 1, false)
+    rv_store(c, RV_T4, 0, RV_T5, 1)
+    rv_addi(c, RV_T0, RV_T0, 1)
+    rv_addi(c, RV_T4, RV_T4, 1)
+    rv_addi(c, RV_T1, RV_T1, -1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, clp)
+    ctx.patch32(c, cdone, rv_encode_b(0, RV_T1, RV_ZERO, c.code_len - cdone))
+    rv_store(c, RV_T4, 0, RV_ZERO, 1)
+    // clone(SIGCHLD=17, 0, 0, 0, 0)
+    rv_li(c, RV_A0, 17)
+    rv_li(c, RV_A1, 0)
+    rv_li(c, RV_A2, 0)
+    rv_li(c, RV_A3, 0)
+    rv_li(c, RV_A4, 0)
+    rv_ecall(c, 220)
+    i64 or_fail = c.code_len
+    rv_w(c, 0) // blt a0, zero, or_fail
+    i64 or_par = c.code_len
+    rv_w(c, 0) // bne a0, zero, or_par
+    // child: execve("/bin/sh", ["/bin/sh", "-c", cmd, NULL], envp)
+    rv_lea_ro(c, RV_A0, ro_sh)
+    rv_store(c, RV_SP, 16, RV_A0, 8)
+    rv_lea_ro(c, RV_T0, ro_mc)
+    rv_store(c, RV_SP, 24, RV_T0, 8)
+    rv_addi(c, RV_T0, RV_SP, 48)
+    rv_store(c, RV_SP, 32, RV_T0, 8)
+    rv_store(c, RV_SP, 40, RV_ZERO, 8)
+    rv_store(c, RV_SP, 8, RV_ZERO, 8)
+    rv_addi(c, RV_A1, RV_SP, 16)
+    rv_lea_bss(c, RV_T0, 0)
+    rv_load(c, RV_A2, RV_T0, 16, 8, false)
+    i64 env_ok = c.code_len
+    rv_w(c, 0) // bne a2, zero, env_ok
+    rv_addi(c, RV_A2, RV_SP, 8)
+    ctx.patch32(c, env_ok, rv_encode_b(1, RV_A2, RV_ZERO, c.code_len - env_ok))
+    rv_ecall(c, 221)
+    rv_li(c, RV_A0, 127)
+    rv_ecall(c, 93)
+    // parent: wait4(pid, &status, 0, 0)
+    ctx.patch32(c, or_par, rv_encode_b(1, RV_A0, RV_ZERO, c.code_len - or_par))
+    rv_store(c, RV_SP, 0, RV_ZERO, 8)
+    rv_mv(c, RV_A1, RV_SP)
+    rv_li(c, RV_A2, 0)
+    rv_li(c, RV_A3, 0)
+    rv_ecall(c, 260)
+    rv_load(c, RV_A0, RV_SP, 0, 4, false)
+    rv_andi(c, RV_T0, RV_A0, 127)
+    i64 or_sig = c.code_len
+    rv_w(c, 0) // bne t0, zero, or_sig
+    rv_srli(c, RV_A0, RV_A0, 8)
+    rv_andi(c, RV_A0, RV_A0, 255)
+    i64 or_d1 = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, or_sig, rv_encode_b(1, RV_T0, RV_ZERO, c.code_len - or_sig))
+    rv_addi(c, RV_A0, RV_T0, 128)
+    i64 or_d2 = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, or_fail, rv_encode_b(4, RV_A0, RV_ZERO, c.code_len - or_fail))
+    rv_li(c, RV_A0, -1)
+    rv_patch_jal(c, or_d1, RV_ZERO, c.code_len)
+    rv_patch_jal(c, or_d2, RV_ZERO, c.code_len)
+    rv_load(c, RV_RA, RV_SP, 2016, 8, false)
+    rv_addi(c, RV_SP, RV_SP, 2032)
+    rv_ret(c)
+}
+
 // ===== RISC-V 64 Multi-OS Runtime =====
 
 private rv_emit_runtime(*ctx.Ctx c) {
@@ -778,6 +943,9 @@ private rv_emit_runtime(*ctx.Ctx c) {
         rv_ret(c)
     }
 
+    rv_emit_print_utf32(c)
+    rv_emit_os_run(c)
+
     // _start
     c.rt_start = c.code_len
     if c.target_os != ctx.OS_FREESTANDING {
@@ -786,6 +954,10 @@ private rv_emit_runtime(*ctx.Ctx c) {
         rv_lea_bss(c, RV_T0, 0)
         rv_store(c, RV_T0, 0, RV_T1, 8)
         rv_store(c, RV_T0, 8, RV_T4, 8)
+        rv_addi(c, RV_T5, RV_T1, 1)
+        rv_slli(c, RV_T5, RV_T5, 3)
+        rv_add(c, RV_T5, RV_T4, RV_T5)
+        rv_store(c, RV_T0, 16, RV_T5, 8)
     }
     i64 cm = rv_call_ph(c)
     c.cf_patch[c.cf_cnt] = cm
@@ -917,7 +1089,9 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_SYNC_FENCE {
         rv_w(c, 0x0330000F) // fence rw, rw
     } elif bop == ir.BI_OS_RUN {
-        rv_call_at(c, c.rt_panic)
+        rv_load_v(c, RV_A0, a)
+        rv_call_at(c, c.rt_os_run)
+        rv_store_v(c, dst, RV_A0)
     } elif bop == ir.BI_OS_CSTR {
         ctx.fail("os.cstr is not supported on riscv64 yet")
     } elif bop == ir.BI_SYNC_JOIN {
@@ -1398,6 +1572,11 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
                 rv_load(c, RV_A0, RV_T0, 0, 8, false)
                 rv_load(c, RV_A1, RV_T0, 8, 8, false)
                 rv_call_at(c, c.rt_write)
+            } elif uty == types.T_UTF32 {
+                rv_load_v(c, RV_T0, a)
+                rv_load(c, RV_A0, RV_T0, 0, 8, false)
+                rv_load(c, RV_A1, RV_T0, 8, 8, false)
+                rv_call_at(c, c.g_pool[99501])
             } elif uty == types.T_BOOL {
                 rv_load_v(c, RV_A0, a)
                 rv_call_at(c, c.rt_print_bool)

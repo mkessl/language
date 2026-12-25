@@ -197,9 +197,17 @@ for tgt_f in arm64-linux wasm64-wasi x86_64-windows; do
     if [ "$rc_u" -ne 0 ] && [ "$rc_u" -lt 128 ]; then ok "rejected unsupported FFI on $tgt_f"; else bad "FFI not rejected on $tgt_f"; fi
 done
 
+printf 'import os\nmain() {\n    assert(os.run("exit 0") == 0)\n    assert(os.run("exit 42") == 42)\n}\n' > "$TMP/osrun_t.lang"
+
 if command -v qemu-aarch64 >/dev/null 2>&1; then
     qemu-aarch64 "$TMP/core_arm64-linux" > "$TMP/core_a64.out"
     if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_a64.out"; then ok "ARM64 QEMU exact match: tests/core.lang"; else bad "ARM64 QEMU mismatch"; fi
+    "$LANG" build "$ROOT/examples/hello.lang" --target arm64-linux -o "$TMP/hello_a64" >/dev/null
+    qemu-aarch64 "$TMP/hello_a64" > "$TMP/hello_a64.out"
+    if cmp -s "$TMP/examples_hello_lang.c.out" "$TMP/hello_a64.out"; then ok "ARM64 QEMU exact match: examples/hello.lang (utf32)"; else bad "ARM64 hello utf32 mismatch"; fi
+    "$LANG" build "$TMP/osrun_t.lang" --target arm64-linux -o "$TMP/osrun_a64" >/dev/null
+    qemu-aarch64 "$TMP/osrun_a64"
+    ok "ARM64 QEMU os.run (exit 0 / 42)"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
         set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
@@ -210,6 +218,12 @@ fi
 if command -v qemu-riscv64 >/dev/null 2>&1; then
     qemu-riscv64 "$TMP/core_riscv64-linux" > "$TMP/core_rv64.out"
     if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_rv64.out"; then ok "RISC-V 64 QEMU exact match: tests/core.lang"; else bad "RV64 QEMU mismatch"; fi
+    "$LANG" build "$ROOT/examples/hello.lang" --target riscv64-linux -o "$TMP/hello_rv64" >/dev/null
+    qemu-riscv64 "$TMP/hello_rv64" > "$TMP/hello_rv64.out"
+    if cmp -s "$TMP/examples_hello_lang.c.out" "$TMP/hello_rv64.out"; then ok "RISC-V 64 QEMU exact match: examples/hello.lang (utf32)"; else bad "RV64 hello utf32 mismatch"; fi
+    "$LANG" build "$TMP/osrun_t.lang" --target riscv64-linux -o "$TMP/osrun_rv64" >/dev/null
+    qemu-riscv64 "$TMP/osrun_rv64"
+    ok "RISC-V 64 QEMU os.run (exit 0 / 42)"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target riscv64-linux -o "$TMP/${tc}_rv64" >/dev/null
         set +e; qemu-riscv64 "$TMP/${tc}_rv64" >/dev/null 2>"$TMP/${tc}_rv64.err"; rc=$?; set -e
