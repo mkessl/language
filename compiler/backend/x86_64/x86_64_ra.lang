@@ -83,7 +83,10 @@ private bool ra_fits_i32(i64 v) {
 }
 
 private bool ra_is_call_clobber(i64 op, i64 aux1) {
-    if op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_PRINT or op == ir.OP_STR_EQ or op == ir.OP_MEMCPY or op == ir.OP_MEMZERO or op == ir.OP_SPAWN {
+    if op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_PRINT or op == ir.OP_STR_EQ or op == ir.OP_SPAWN {
+        return true
+    }
+    if (op == ir.OP_MEMCPY or op == ir.OP_MEMZERO) and aux1 > 64 {
         return true
     }
     if op == ir.OP_BUILTIN {
