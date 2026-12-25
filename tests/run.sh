@@ -152,6 +152,11 @@ main() {}'
 expect_fail "res_ignored"   'enum E { A }
 !E f() { return E.A }
 main() { f() }'
+expect_fail "char_empty"    "main() { u8 c = '' }"
+expect_fail "char_multi"    "main() { u8 c = 'ab' }"
+expect_fail "char_unclosed" "main() { u8 c = 'a }"
+expect_fail "char_bad_esc"  "main() { u8 c = '\q' }"
+expect_fail "char_no_impl"  "main() { i64 x = 'a' }"
 
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"

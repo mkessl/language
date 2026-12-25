@@ -9,6 +9,7 @@ const i64 TK_IDENT     = 2
 const i64 TK_INT       = 3
 const i64 TK_STR       = 4
 const i64 TK_FLOAT     = 5
+const i64 TK_CHAR      = 6
 const i64 TK_IMPORT    = 10
 const i64 TK_CONST     = 11
 const i64 TK_STRUCT    = 12

@@ -3,6 +3,7 @@
 import mem
 
 const i64 LIMIT = 10
+const u8 NL_CHAR = '\n'
 
 type Meters = i64
 
@@ -228,6 +229,12 @@ main() {
     assert(hello[0..<5] == "Hello")
     assert(hello[0] == "H")
     assert(u8(hello[0]) == 72)
+    assert(u8(hello[0]) == 'H')
+    u8 ch_a = 'a'
+    assert(ch_a == u8(97) and ch_a + u8(1) == 'b')
+    assert('\n' == NL_CHAR and '\t' == u8(9) and '\r' == u8(13))
+    assert('\\' == u8(92) and '\'' == u8(39) and '\0' == u8(0))
+    assert(' ' == u8(32) and '"' == '\"')
 
     utf32 de = "Straße"
     utf32 fr = "café"

@@ -13,7 +13,7 @@ struct Counts {
 }
 
 private bool is_space(u8 ch) {
-    return ch == u8(32) or ch == u8(9) or ch == u8(10) or ch == u8(13)
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r'
 }
 
 Counts!IoErr count_file(*mem.Arena arena, ascii path) {
@@ -25,7 +25,7 @@ Counts!IoErr count_file(*mem.Arena arena, ascii path) {
     bool in_word = false
     for i in 0..<i64(data.len) {
         u8 ch = u8(data[i])
-        if ch == u8(10) {
+        if ch == '\n' {
             c.lines += 1
         }
         if is_space(ch) {

@@ -252,7 +252,7 @@ private i64 gpu_parse_primary(*ctx.Ctx c, i64 hint) {
         gpu_expect(c, ctx.TK_RPAREN)
         return e
     }
-    if k == ctx.TK_INT {
+    if k == ctx.TK_INT or k == ctx.TK_CHAR {
         c.g_pool[7] = tk + 1
         i64 ty = hint
         if ty == GS_VOID or ty == GS_BOOL { ty = GS_U32 }

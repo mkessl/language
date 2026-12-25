@@ -169,7 +169,7 @@ private i64 ld_eval_const_atom(*ctx.Ctx c) {
         c.pos += 1
         return 0 - ld_eval_const_atom(c)
     }
-    if k == ctx.TK_INT {
+    if k == ctx.TK_INT or k == ctx.TK_CHAR {
         i64 v = c.tk_val[c.pos]
         c.pos += 1
         return v

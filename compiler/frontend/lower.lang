@@ -796,6 +796,12 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
         c.g_pool[decl.LS_EXPR_TY] = ty
         return ir.ir_const_i(c, ty, v)
     }
+    if k == ctx.TK_CHAR {
+        i64 v = c.tk_val[c.pos]
+        c.pos += 1
+        c.g_pool[decl.LS_EXPR_TY] = types.T_U8
+        return ir.ir_const_i(c, types.T_U8, v)
+    }
     if k == ctx.TK_FLOAT {
         i64 bits = c.tk_val[c.pos]
         c.pos += 1

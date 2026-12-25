@@ -50,6 +50,37 @@ private add_tok(*ctx.Ctx c, i64 kind, i64 off, i64 len, i64 val, i64 mod_id) {
     c.tk_cnt = idx + 1
 }
 
+private i64 lex_char(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
+    i64 i = start_off + 1
+    if i >= end_off { ctx.fail_off(c, mod_id, start_off, "unterminated character literal") }
+    i64 ch = i64(c.src[i])
+    if ch == 39 { ctx.fail_off(c, mod_id, start_off, "empty character literal") }
+    if ch == 10 or ch == 13 { ctx.fail_off(c, mod_id, start_off, "unterminated character literal") }
+    i64 val = ch
+    if ch == 92 {
+        i += 1
+        if i >= end_off { ctx.fail_off(c, mod_id, start_off, "unterminated character escape") }
+        i64 esc = i64(c.src[i])
+        if esc == 110      { val = 10 }
+        elif esc == 114    { val = 13 }
+        elif esc == 116    { val = 9 }
+        elif esc == 48     { val = 0 }
+        elif esc == 92     { val = 92 }
+        elif esc == 39     { val = 39 }
+        elif esc == 34     { val = 34 }
+        else { ctx.fail_off(c, mod_id, start_off, "unknown escape sequence in character literal") }
+    } elif ch >= 128 {
+        ctx.fail_off(c, mod_id, start_off, "character literal must be ASCII")
+    }
+    i += 1
+    if i >= end_off or i64(c.src[i]) != 39 {
+        ctx.fail_off(c, mod_id, start_off, "unterminated or multi-character literal")
+    }
+    i += 1
+    add_tok(c, ctx.TK_CHAR, start_off, i - start_off, val, mod_id)
+    return i
+}
+
 private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
     i64 i = start_off
     while i < end_off {
@@ -78,6 +109,10 @@ private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
             }
             if i < end_off { i += 1 }
             add_tok(c, ctx.TK_STR, so, i - so, 0, mod_id)
+            continue
+        }
+        if ch == 39 {
+            i = lex_char(c, i, end_off, mod_id)
             continue
         }
         if ch >= 48 and ch <= 57 {
