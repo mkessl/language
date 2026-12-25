@@ -150,7 +150,7 @@ if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ]; then ok "compile-fail 'private_access' 
 
 printf "main() {\n    i64 x = 1;\n}\n" > "$TMP/loc_main.lang"
 set +e; loc_out="$("$LANG" check "$TMP/loc_main.lang" 2>&1)"; rc=$?; set -e
-if [ "$rc" -ne 0 ] && echo "$loc_out" | grep -qF "$TMP/loc_main.lang:2:14: error:"; then ok "error location: entry file:line:col"; else bad "error location entry: $loc_out"; fi
+if [ "$rc" -ne 0 ] && echo "$loc_out" | grep -qF "$TMP/loc_main.lang:2:14: error:" && echo "$loc_out" | grep -qF "               ^"; then ok "error location: entry file:line:col + caret"; else bad "error location entry: $loc_out"; fi
 
 printf "i64 f() {\n    i64 x = true\n    return x\n}\n" > "$TMP/loc_mod.lang"
 printf "import loc_mod\nmain() { println(loc_mod.f()) }\n" > "$TMP/loc_imp.lang"

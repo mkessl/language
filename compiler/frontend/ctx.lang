@@ -404,6 +404,33 @@ fail_file(*Ctx c, i64 mod_id, ascii msg) {
     os.exit(1)
 }
 
+private out_error_snippet(*Ctx c, i64 line_start, i64 col) {
+    i64 le = line_start
+    while le < c.src_len and i64(c.src[le]) != 10 and i64(c.src[le]) != 13 {
+        le += 1
+    }
+    i64 llen = le - line_start
+    if llen <= 0 { return }
+    if llen > 240 { llen = 240 }
+    out_u8(c, 10)
+    out_str(c, "  ")
+    for i in 0..<llen {
+        out_u8(c, i64(c.src[line_start + i]))
+    }
+    out_u8(c, 10)
+    out_str(c, "  ")
+    i64 caret = col - 1
+    if caret > llen { caret = llen }
+    for i in 0..<caret {
+        if i < llen and i64(c.src[line_start + i]) == 9 {
+            out_u8(c, 9)
+        } else {
+            out_u8(c, 32)
+        }
+    }
+    out_u8(c, 94)
+}
+
 fail_off(*Ctx c, i64 mod_id, i64 off, ascii msg) {
     if mod_id < 0 or mod_id >= c.mod_cnt {
         fail(msg)
@@ -411,11 +438,13 @@ fail_off(*Ctx c, i64 mod_id, i64 off, ascii msg) {
     i64 base = c.mod_soff[mod_id]
     i64 line = 1
     i64 col  = 1
+    i64 line_start = base
     i64 p = base
     while p < off and p < c.src_len {
         if i64(c.src[p]) == 10 {
             line += 1
             col = 1
+            line_start = p + 1
         } else {
             col += 1
         }
@@ -433,6 +462,7 @@ fail_off(*Ctx c, i64 mod_id, i64 off, ascii msg) {
     out_i64(c, col)
     out_str(c, ": error: ")
     out_str(c, msg)
+    out_error_snippet(c, line_start, col)
     ascii out = ascii(c.g_out[0..<c.g_out_len])
     println(out)
     os.exit(1)
