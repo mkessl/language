@@ -45,6 +45,38 @@ private low_pop_scope(*ctx.Ctx c, i64 saved_cnt) {
 
 // ===== Coercion & Value Wrapping (?T, T!E, integer/float literals) =====
 
+private low_store_err_val(*ctx.Ctx c, i64 dst_res_ptr, i64 dst_err_ty, i64 src_err_ty, i64 src_val, bool src_is_ptr) {
+    i64 one = ir.ir_const_i(c, types.T_I64, 1)
+    ir.ir_store(c, types.T_I64, dst_res_ptr, one, 0)
+    if src_err_ty == dst_err_ty {
+        if types.ty_is_agg(c, dst_err_ty) {
+            i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, dst_err_ty), dst_res_ptr, 8)
+            ir.ir_memcpy(c, dp, src_val, types.ty_size(c, dst_err_ty))
+        } else {
+            i64 ev = src_val
+            if src_is_ptr { ev = ir.ir_load(c, src_err_ty, src_val, 0) }
+            ir.ir_store(c, dst_err_ty, dst_res_ptr, ev, 8)
+        }
+        return
+    }
+    i64 utag = types.ty_union_unique_tag(c, dst_err_ty, src_err_ty)
+    if utag < 0 {
+        ctx.fail_cur(c, "type error: incompatible error type")
+    }
+    i64 up = ir.ir_ptr_off(c, types.ty_ptr(c, dst_err_ty), dst_res_ptr, 8)
+    ir.ir_memzero(c, up, types.ty_size(c, dst_err_ty))
+    i64 tv = ir.ir_const_i(c, types.T_I64, utag)
+    ir.ir_store(c, types.T_I64, up, tv, 0)
+    if types.ty_is_agg(c, src_err_ty) {
+        i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, src_err_ty), up, 8)
+        ir.ir_memcpy(c, dp, src_val, types.ty_size(c, src_err_ty))
+    } else {
+        i64 ev = src_val
+        if src_is_ptr { ev = ir.ir_load(c, src_err_ty, src_val, 0) }
+        ir.ir_store(c, src_err_ty, up, ev, 8)
+    }
+}
+
 private i64 low_coerce(*ctx.Ctx c, i64 val, i64 src_ty, i64 dst_ty) {
     if dst_ty < 0 or src_ty == dst_ty { return val }
 
@@ -77,15 +109,8 @@ private i64 low_coerce(*ctx.Ctx c, i64 val, i64 src_ty, i64 dst_ty) {
         i64 ok_ty  = types.ty_elem(c, dst_ty)
         i64 err_ty = types.ty_ext1(c, dst_ty)
         i64 ptr = ir.ir_alloca(c, dst_ty)
-        if src_ty == err_ty {
-            i64 one = ir.ir_const_i(c, types.T_I64, 1)
-            ir.ir_store(c, types.T_I64, ptr, one, 0)
-            if types.ty_is_agg(c, err_ty) {
-                i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), ptr, 8)
-                ir.ir_memcpy(c, dp, val, types.ty_size(c, err_ty))
-            } else {
-                ir.ir_store(c, err_ty, ptr, val, 8)
-            }
+        if src_ty == err_ty or (src_ty != ok_ty and types.ty_union_unique_tag(c, err_ty, src_ty) >= 0) {
+            low_store_err_val(c, ptr, err_ty, src_ty, val, false)
             return ptr
         }
         if ok_ty != types.T_VOID {
@@ -100,6 +125,7 @@ private i64 low_coerce(*ctx.Ctx c, i64 val, i64 src_ty, i64 dst_ty) {
             }
             return ptr
         }
+        ctx.fail_cur(c, "type error: incompatible error type")
         return val
     }
 
@@ -1204,6 +1230,11 @@ private i64 low_postfix(*ctx.Ctx c, i64 exp_ty) {
             }
             if tk == types.TYK_RESULT {
                 if types.ty_kind(c, fn_ret) != types.TYK_RESULT { ctx.fail_cur(c, "'?' on T!E requires enclosing U!E function") }
+                i64 err_ty = types.ty_ext1(c, ty)
+                i64 fn_err_ty = types.ty_ext1(c, fn_ret)
+                if err_ty != fn_err_ty and types.ty_union_unique_tag(c, fn_err_ty, err_ty) < 0 {
+                    ctx.fail_cur(c, "type error: incompatible error types in '?' propagation")
+                }
                 i64 tag = ir.ir_load(c, types.T_I64, val, 0)
                 i64 z = ir.ir_const_i(c, types.T_I64, 0)
                 i64 is_err = ir.ir_new_val(c)
@@ -1213,17 +1244,8 @@ private i64 low_postfix(*ctx.Ctx c, i64 exp_ty) {
                 i64 l_ok  = ir.ir_new_lbl(c)
                 ir.ir_br(c, is_err, l_ret, l_ok)
                 ir.ir_label(c, l_ret)
-                i64 one = ir.ir_const_i(c, types.T_I64, 1)
-                ir.ir_store(c, types.T_I64, sret, one, 0)
-                i64 err_ty = types.ty_ext1(c, ty)
-                if types.ty_is_agg(c, err_ty) {
-                    i64 sp = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), val, 8)
-                    i64 dp = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), sret, 8)
-                    ir.ir_memcpy(c, dp, sp, types.ty_size(c, err_ty))
-                } else {
-                    i64 ev = ir.ir_load(c, err_ty, val, 8)
-                    ir.ir_store(c, err_ty, sret, ev, 8)
-                }
+                i64 ep = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), val, 8)
+                low_store_err_val(c, sret, fn_err_ty, err_ty, ep, true)
                 ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
                 ir.ir_label(c, l_ok)
                 i64 ok_ty = types.ty_elem(c, ty)
@@ -2018,6 +2040,10 @@ private low_stmt(*ctx.Ctx c) {
             i64 dst = ir.ir_new_val(c)
             ir.ir_emit(c, op, dst, lty, lhs, rhs)
             ir.ir_store(c, lty, lv_ptr, dst, 0)
+        }
+    } else {
+        if types.ty_kind(c, lty) == types.TYK_RESULT {
+            ctx.fail_cur(c, "unhandled error result (use '?', '??', 'switch', or assign it)")
         }
     }
 }

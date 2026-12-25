@@ -223,6 +223,9 @@ i64 ty_opt(*ctx.Ctx c, i64 elem) {
 }
 
 i64 ty_result(*ctx.Ctx c, i64 ok_ty, i64 err_ty) {
+    if ok_ty == err_ty {
+        ctx.fail_cur(c, "result ok and error types cannot be identical")
+    }
     i64 n = c.ty_buf[TB_TY_CNT]
     i64 i = 16
     while i < n {
@@ -402,6 +405,25 @@ i64 ty_find_union_var(*ctx.Ctx c, i64 un_id, i64 noff, i64 nlen) {
             return vs + i
         }
     }
+    return -1
+}
+
+i64 ty_union_unique_tag(*ctx.Ctx c, i64 un_ty, i64 src_ty) {
+    if ty_kind(c, un_ty) != TYK_UNION { return -1 }
+    i64 un_id = ty_elem(c, un_ty)
+    i64 ub = TB_UN_BASE + un_id * 16
+    i64 vs = c.ty_buf[ub + 4]
+    i64 vc = c.ty_buf[ub + 5]
+    i64 match_tag = -1
+    i64 match_cnt = 0
+    for j in 0..<vc {
+        i64 vb = TB_UV_BASE + (vs + j) * 4
+        if c.ty_buf[vb + 2] == src_ty {
+            match_tag = c.ty_buf[vb + 3]
+            match_cnt += 1
+        }
+    }
+    if match_cnt == 1 { return match_tag }
     return -1
 }
 

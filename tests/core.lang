@@ -182,6 +182,26 @@ i64!MathErr compute_ratio(i64 a, i64 b) {
     return q + 10
 }
 
+enum ParseErr {
+    Empty
+}
+
+union AppErr {
+    Math MathErr
+    Parse ParseErr
+}
+
+i64!ParseErr parse_nonzero(i64 x) {
+    if x == 0 { return ParseErr.Empty }
+    return x
+}
+
+i64!AppErr run_pipeline(i64 a, i64 b) {
+    i64 x = parse_nonzero(a)?
+    i64 y = safe_div(x, b)?
+    return y
+}
+
 i64 mode_score(Mode m) {
     switch m {
         Mode.Fast   { return 10 }
@@ -296,6 +316,30 @@ main() {
     }
     assert((compute_ratio(50, 5) ?? 0) == 20)
     assert((compute_ratio(50, 0) ?? -99) == -99)
+
+    // Auto-lifting distinct error types into a union via '?'
+    switch run_pipeline(20, 4) {
+        ok(v)  { assert(v == 5) }
+        err(_) { assert(false) }
+    }
+    switch run_pipeline(0, 4) {
+        ok(_)  { assert(false) }
+        err(e) {
+            switch e {
+                AppErr.Parse(pe) { assert(pe == ParseErr.Empty) }
+                AppErr.Math(_)   { assert(false) }
+            }
+        }
+    }
+    switch run_pipeline(20, 0) {
+        ok(_)  { assert(false) }
+        err(e) {
+            switch e {
+                AppErr.Math(me)  { assert(me == MathErr.DivZero) }
+                AppErr.Parse(_)  { assert(false) }
+            }
+        }
+    }
 
     // Generics: functions, pointers, nested Box<Box<T>>, Pair, Maybe, Array<T>
     assert(pick_max(10, 42) == 42)

@@ -142,6 +142,16 @@ i64 f(E e) { switch e { E.A { return 1 } } }
 main() { println(f(E.A)) }'
 expect_fail "gpu_host_io"   'gpu bad([]f32 x) { println(1) }
 main() {}'
+expect_fail "res_same_ty"   'i64!i64 f() { return 1 }
+main() {}'
+expect_fail "res_err_mism"  'enum E1 { A }
+enum E2 { B }
+i64!E1 f1() { return E1.A }
+i64!E2 f2() { return f1()? }
+main() {}'
+expect_fail "res_ignored"   'enum E { A }
+!E f() { return E.A }
+main() { f() }'
 
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
