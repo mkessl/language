@@ -1706,10 +1706,92 @@ private low_block(*ctx.Ctx c) {
     low_pop_scope(c, saved)
 }
 
+private low_switch_int_pat(*ctx.Ctx c, i64 scrut, i64 sty, i64 cmp_ty, i64 l_arm) {
+    while true {
+        i64 lo = low_expr(c, sty)
+        i64 loty = c.g_pool[decl.LS_EXPR_TY]
+        if loty != sty {
+            ctx.fail_cur(c, "type error: switch case type mismatch")
+        }
+        i64 rk = decl.ld_peek(c)
+        i64 l_next_pat = ir.ir_new_lbl(c)
+        if rk == ctx.TK_DOTDOT or rk == ctx.TK_DOTDOT_LT {
+            c.pos += 1
+            i64 hi = low_expr(c, sty)
+            i64 hity = c.g_pool[decl.LS_EXPR_TY]
+            if hity != sty {
+                ctx.fail_cur(c, "type error: switch range type mismatch")
+            }
+            i64 ge = ir.ir_new_val(c)
+            i64 ci1 = ir.ir_emit(c, ir.OP_CMP, ge, cmp_ty, scrut, lo)
+            c.ir_buf[ir.IB_IN_BASE + ci1 * 8 + 6] = ir.CMP_GE
+            i64 l_hi = ir.ir_new_lbl(c)
+            ir.ir_br(c, ge, l_hi, l_next_pat)
+            ir.ir_label(c, l_hi)
+            i64 le = ir.ir_new_val(c)
+            i64 ci2 = ir.ir_emit(c, ir.OP_CMP, le, cmp_ty, scrut, hi)
+            if rk == ctx.TK_DOTDOT { c.ir_buf[ir.IB_IN_BASE + ci2 * 8 + 6] = ir.CMP_LE }
+            else                   { c.ir_buf[ir.IB_IN_BASE + ci2 * 8 + 6] = ir.CMP_LT }
+            ir.ir_br(c, le, l_arm, l_next_pat)
+        } else {
+            i64 eq = ir.ir_new_val(c)
+            i64 ci = ir.ir_emit(c, ir.OP_CMP, eq, cmp_ty, scrut, lo)
+            c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_EQ
+            ir.ir_br(c, eq, l_arm, l_next_pat)
+        }
+        ir.ir_label(c, l_next_pat)
+        if decl.ld_peek(c) != ctx.TK_COMMA { break }
+        c.pos += 1
+        decl.ld_skip_nl(c)
+    }
+}
+
+private low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
+    i64 cmp_ty = types.ty_unwrap(c, sty)
+    decl.ld_skip_nl(c)
+    decl.ld_expect(c, ctx.TK_LBRACE)
+    i64 l_end = ir.ir_new_lbl(c)
+    bool has_default = false
+    while c.pos < c.tk_cnt {
+        decl.ld_skip_nl(c)
+        if decl.ld_peek(c) == ctx.TK_RBRACE { break }
+        if decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "_") {
+            if has_default { ctx.fail_cur(c, "duplicate '_' arm in switch") }
+            has_default = true
+            c.pos += 1
+            decl.ld_skip_nl(c)
+            low_block(c)
+            ir.ir_jmp(c, l_end)
+            continue
+        }
+        if has_default {
+            ctx.fail_cur(c, "switch arm after '_' default is unreachable")
+        }
+        i64 l_arm = ir.ir_new_lbl(c)
+        low_switch_int_pat(c, scrut, sty, cmp_ty, l_arm)
+        i64 l_nxt = ir.ir_new_lbl(c)
+        ir.ir_jmp(c, l_nxt)
+        ir.ir_label(c, l_arm)
+        decl.ld_skip_nl(c)
+        low_block(c)
+        ir.ir_jmp(c, l_end)
+        ir.ir_label(c, l_nxt)
+    }
+    decl.ld_expect(c, ctx.TK_RBRACE)
+    if !has_default {
+        ctx.fail_cur(c, "integer switch requires a '_' default arm")
+    }
+    ir.ir_label(c, l_end)
+}
+
 private low_switch(*ctx.Ctx c) {
     c.pos += 1
     i64 scrut = low_expr(c, -1)
     i64 sty = c.g_pool[decl.LS_EXPR_TY]
+    if types.ty_is_int(c, types.ty_unwrap(c, sty)) {
+        low_switch_int(c, scrut, sty)
+        return
+    }
     i64 sk = types.ty_kind(c, sty)
     decl.ld_skip_nl(c)
     decl.ld_expect(c, ctx.TK_LBRACE)
@@ -1794,7 +1876,7 @@ private low_switch(*ctx.Ctx c) {
                 bind_ty = c.ty_buf[vb + 2]
             }
         } else {
-            ctx.fail_cur(c, "switch requires enum, union, ?T, or T!E")
+            ctx.fail_cur(c, "switch requires integer, enum, union, ?T, or T!E")
         }
 
         i64 wt = ir.ir_const_i(c, types.T_I64, want_tag)

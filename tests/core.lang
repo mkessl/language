@@ -233,6 +233,25 @@ i64 defer_loop_ctrl() {
     return sum
 }
 
+i64 classify_char(u8 ch) {
+    switch ch {
+        '0'..'9'              { return 1 }
+        'a'..'z', 'A'..'Z'    { return 2 }
+        ' ', '\t', '\n', '\r' { return 3 }
+        _                     { return 0 }
+    }
+}
+
+i64 classify_int(i64 x) {
+    switch x {
+        -10..-1   { return -1 }
+        0         { return 0 }
+        1..<10    { return 1 }
+        10, 20    { return 2 }
+        _         { return 9 }
+    }
+}
+
 i64 mode_score(Mode m) {
     switch m {
         Mode.Fast   { return 10 }
@@ -325,6 +344,15 @@ main() {
     assert(payload_val(Payload.Empty) == 0)
     assert(payload_val(Payload.Num(99)) == 99)
     assert(payload_val(Payload.Flag(true)) == 1 and payload_val(Payload.Flag(false)) == -1)
+
+    // Integer and character switch (lists, ranges, default '_')
+    assert(classify_char('0') == 1 and classify_char('5') == 1 and classify_char('9') == 1)
+    assert(classify_char('a') == 2 and classify_char('Z') == 2)
+    assert(classify_char(' ') == 3 and classify_char('\n') == 3 and classify_char('\t') == 3)
+    assert(classify_char('!') == 0)
+    assert(classify_int(-10) == -1 and classify_int(-1) == -1 and classify_int(-11) == 9)
+    assert(classify_int(0) == 0 and classify_int(1) == 1 and classify_int(9) == 1)
+    assert(classify_int(10) == 2 and classify_int(20) == 2 and classify_int(15) == 9)
 
     // Optionals (?T) and error unions (T!E, !E, ?, ??)
     [5]i64 nums = [3, 7, 11, 42, 99]

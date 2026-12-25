@@ -13,7 +13,10 @@ struct Counts {
 }
 
 private bool is_space(u8 ch) {
-    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r'
+    switch ch {
+        ' ', '\t', '\n', '\r' { return true }
+        _                     { return false }
+    }
 }
 
 Counts!IoErr count_file(*mem.Arena arena, ascii path) {

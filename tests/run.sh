@@ -161,6 +161,14 @@ expect_fail "defer_ret"     'main() { defer { return } }'
 expect_fail "defer_brk"     'main() { for i in 0..<3 { defer break } }'
 expect_fail "defer_nested"  'main() { defer { defer println(1) } }'
 expect_fail "defer_empty"   'main() { defer }'
+expect_fail "sw_int_nodef"  'main() { i64 x = 1
+switch x { 1 { println(1) } } }'
+expect_fail "sw_int_after"  'main() { i64 x = 1
+switch x { _ { println(0) }
+1 { println(1) } } }'
+expect_fail "sw_int_tymis"  "main() { i64 x = 1
+switch x { 'a' { println(1) }
+_ { println(0) } } }"
 
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
