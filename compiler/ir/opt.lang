@@ -588,6 +588,26 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
             if aux1 == ty and dst >= 0 and a >= 0 {
                 c.g_pool[OPT_A2 + dst] = a
                 c.ir_buf[b] = ir.OP_NOP
+            } elif types.ty_is_int(c, ty) and types.ty_is_int(c, aux1) and a >= 0 and a < vc and c.g_pool[OPT_A0 + a] == 1 and dst >= 0 and dst < vc {
+                i64 res = c.g_pool[OPT_A1 + a]
+                i64 dsz = types.ty_size(c, ty)
+                bool ds = types.ty_is_signed(c, ty)
+                if dsz == 1 {
+                    res = res & 255
+                    if ds and res >= 128 { res = res - 256 }
+                } elif dsz == 2 {
+                    res = res & 65535
+                    if ds and res >= 32768 { res = res - 65536 }
+                } elif dsz == 4 {
+                    res = res & 0xFFFFFFFF
+                    if ds and res >= 2147483648 { res = res - 4294967296 }
+                }
+                c.ir_buf[b]     = ir.OP_CONST_I
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = res
+                c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = res
             } elif types.ty_is_int(c, ty) and types.ty_is_int(c, aux1) and types.ty_size(c, ty) == 8 and types.ty_size(c, aux1) == 8 and dst >= 0 and a >= 0 {
                 // i64 <-> u64 cast is a bit-level no-op on 64-bit registers
                 c.g_pool[OPT_A2 + dst] = a
