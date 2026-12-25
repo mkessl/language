@@ -71,6 +71,7 @@ const i64 TK_SLASH_EQ   = 67
 const i64 TK_DOTDOT     = 68
 const i64 TK_QUESTION   = 69
 const i64 TK_QQ         = 70
+const i64 TK_DEFER      = 71
 
 // Target architectures & OSes
 const i64 ARCH_X86_64       = 0

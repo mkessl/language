@@ -43,6 +43,78 @@ private low_pop_scope(*ctx.Ctx c, i64 saved_cnt) {
     c.g_pool[decl.LS_SCOPE] = c.g_pool[decl.LS_SCOPE] - 1
 }
 
+private low_emit_defers(*ctx.Ctx c, i64 target_cnt) {
+    i64 cur = c.g_pool[decl.LS_DEFER_CNT]
+    if cur <= target_cnt { return }
+    i64 s_pos   = c.pos
+    i64 s_loc   = c.g_pool[decl.LS_LOC_CNT]
+    i64 s_indef = c.g_pool[decl.LS_IN_DEFER]
+    i64 s_lsp   = c.g_pool[decl.LS_LOOP_SP]
+    c.g_pool[decl.LS_DEFER_CNT] = target_cnt
+    c.g_pool[decl.LS_IN_DEFER]  = 1
+    c.g_pool[decl.LS_LOOP_SP]   = 0
+    i64 i = cur - 1
+    while i >= target_cnt {
+        i64 db = decl.LP_DEFER_BASE + i * 4
+        c.pos = c.g_pool[db]
+        c.g_pool[decl.LS_LOC_CNT] = c.g_pool[db + 2]
+        if c.g_pool[db + 1] != 0 {
+            low_block(c)
+        } else {
+            low_stmt(c)
+        }
+        i -= 1
+    }
+    c.pos = s_pos
+    c.g_pool[decl.LS_LOC_CNT]   = s_loc
+    c.g_pool[decl.LS_DEFER_CNT] = cur
+    c.g_pool[decl.LS_IN_DEFER]  = s_indef
+    c.g_pool[decl.LS_LOOP_SP]   = s_lsp
+}
+
+private low_loop_jump(*ctx.Ctx c, i64 slot_off) {
+    i64 lsp = c.g_pool[decl.LS_LOOP_SP]
+    if lsp <= 0 {
+        if slot_off == 0 { ctx.fail_cur(c, "'break' outside loop") }
+        ctx.fail_cur(c, "'continue' outside loop")
+    }
+    i64 lb = decl.LP_LOOP_BASE + (lsp - 1) * 4
+    low_emit_defers(c, c.g_pool[lb + 2])
+    ir.ir_jmp(c, c.g_pool[lb + slot_off])
+}
+
+private low_defer_stmt(*ctx.Ctx c) {
+    if c.g_pool[decl.LS_IN_DEFER] != 0 {
+        ctx.fail_cur(c, "nested 'defer' is not allowed")
+    }
+    c.pos += 1
+    i64 nk = decl.ld_peek(c)
+    if nk == ctx.TK_NL or nk == ctx.TK_RBRACE or nk == ctx.TK_EOF {
+        ctx.fail_cur(c, "expected statement or block after 'defer'")
+    }
+    i64 cnt = c.g_pool[decl.LS_DEFER_CNT]
+    i64 db = decl.LP_DEFER_BASE + cnt * 4
+    c.g_pool[db]     = c.pos
+    c.g_pool[db + 1] = 0
+    c.g_pool[db + 2] = c.g_pool[decl.LS_LOC_CNT]
+    if nk == ctx.TK_LBRACE {
+        c.g_pool[db + 1] = 1
+        decl.ld_skip_braces(c)
+    } else {
+        i64 depth = 0
+        while c.pos < c.tk_cnt {
+            i64 tk = c.tk_kind[c.pos]
+            if depth == 0 and (tk == ctx.TK_NL or tk == ctx.TK_RBRACE or tk == ctx.TK_EOF) {
+                break
+            }
+            if tk == ctx.TK_LPAREN or tk == ctx.TK_LBRACKET or tk == ctx.TK_LBRACE { depth += 1 }
+            elif tk == ctx.TK_RPAREN or tk == ctx.TK_RBRACKET or tk == ctx.TK_RBRACE { depth -= 1 }
+            c.pos += 1
+        }
+    }
+    c.g_pool[decl.LS_DEFER_CNT] = cnt + 1
+}
+
 // ===== Coercion & Value Wrapping (?T, T!E, integer/float literals) =====
 
 private low_store_err_val(*ctx.Ctx c, i64 dst_res_ptr, i64 dst_err_ty, i64 src_err_ty, i64 src_val, bool src_is_ptr) {
@@ -1206,6 +1278,9 @@ private i64 low_postfix(*ctx.Ctx c, i64 exp_ty) {
 
         // Postfix '?' propagation for ?T or T!E / !E
         if k == ctx.TK_QUESTION {
+            if c.g_pool[decl.LS_IN_DEFER] != 0 {
+                ctx.fail_cur(c, "'?' is not allowed inside defer")
+            }
             c.pos += 1
             i64 tk = types.ty_kind(c, ty)
             i64 fn_ret = c.g_pool[decl.LS_RET_TY]
@@ -1222,6 +1297,7 @@ private i64 low_postfix(*ctx.Ctx c, i64 exp_ty) {
                 ir.ir_br(c, is_none, l_ret, l_ok)
                 ir.ir_label(c, l_ret)
                 ir.ir_store(c, types.T_I64, sret, z, 0)
+                low_emit_defers(c, 0)
                 ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
                 ir.ir_label(c, l_ok)
                 i64 elem = types.ty_elem(c, ty)
@@ -1252,6 +1328,7 @@ private i64 low_postfix(*ctx.Ctx c, i64 exp_ty) {
                 ir.ir_label(c, l_ret)
                 i64 ep = ir.ir_ptr_off(c, types.ty_ptr(c, err_ty), val, 8)
                 low_store_err_val(c, sret, fn_err_ty, err_ty, ep, true)
+                low_emit_defers(c, 0)
                 ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
                 ir.ir_label(c, l_ok)
                 i64 ok_ty = types.ty_elem(c, ty)
@@ -1610,12 +1687,22 @@ i64 low_expr(*ctx.Ctx c, i64 exp_ty) {
 private low_block(*ctx.Ctx c) {
     decl.ld_expect(c, ctx.TK_LBRACE)
     i64 saved = low_push_scope(c)
+    i64 saved_def = c.g_pool[decl.LS_DEFER_CNT]
     while c.pos < c.tk_cnt {
         decl.ld_skip_nl(c)
         if decl.ld_peek(c) == ctx.TK_RBRACE { break }
         low_stmt(c)
     }
     decl.ld_expect(c, ctx.TK_RBRACE)
+    if c.g_pool[decl.LS_DEFER_CNT] > saved_def {
+        i64 icnt = c.ir_buf[ir.IB_INST_CNT]
+        i64 last_op = -1
+        if icnt > 0 { last_op = c.ir_buf[ir.IB_IN_BASE + (icnt - 1) * 8] }
+        if last_op != ir.OP_RET and last_op != ir.OP_JMP {
+            low_emit_defers(c, saved_def)
+        }
+        c.g_pool[decl.LS_DEFER_CNT] = saved_def
+    }
     low_pop_scope(c, saved)
 }
 
@@ -1777,8 +1864,9 @@ private low_for(*ctx.Ctx c) {
     i64 l_end = ir.ir_new_lbl(c)
 
     i64 lsp = c.g_pool[decl.LS_LOOP_SP]
-    c.g_pool[decl.LP_LOOP_BASE + lsp * 2]     = l_end
-    c.g_pool[decl.LP_LOOP_BASE + lsp * 2 + 1] = l_step
+    c.g_pool[decl.LP_LOOP_BASE + lsp * 4]     = l_end
+    c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 1] = l_step
+    c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 2] = c.g_pool[decl.LS_DEFER_CNT]
     c.g_pool[decl.LS_LOOP_SP] = lsp + 1
 
     if nk == ctx.TK_DOTDOT or nk == ctx.TK_DOTDOT_LT {
@@ -1928,8 +2016,9 @@ private low_stmt(*ctx.Ctx c) {
         i64 l_body = ir.ir_new_lbl(c)
         i64 l_end = ir.ir_new_lbl(c)
         i64 lsp = c.g_pool[decl.LS_LOOP_SP]
-        c.g_pool[decl.LP_LOOP_BASE + lsp * 2]     = l_end
-        c.g_pool[decl.LP_LOOP_BASE + lsp * 2 + 1] = l_hdr
+        c.g_pool[decl.LP_LOOP_BASE + lsp * 4]     = l_end
+        c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 1] = l_hdr
+        c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 2] = c.g_pool[decl.LS_DEFER_CNT]
         c.g_pool[decl.LS_LOOP_SP] = lsp + 1
 
         ir.ir_label(c, l_hdr)
@@ -1952,21 +2041,24 @@ private low_stmt(*ctx.Ctx c) {
         low_switch(c)
         return
     }
+    if k == ctx.TK_DEFER {
+        low_defer_stmt(c)
+        return
+    }
     if k == ctx.TK_BREAK {
         c.pos += 1
-        i64 lsp = c.g_pool[decl.LS_LOOP_SP]
-        if lsp <= 0 { ctx.fail_cur(c, "'break' outside loop") }
-        ir.ir_jmp(c, c.g_pool[decl.LP_LOOP_BASE + (lsp - 1) * 2])
+        low_loop_jump(c, 0)
         return
     }
     if k == ctx.TK_CONTINUE {
         c.pos += 1
-        i64 lsp = c.g_pool[decl.LS_LOOP_SP]
-        if lsp <= 0 { ctx.fail_cur(c, "'continue' outside loop") }
-        ir.ir_jmp(c, c.g_pool[decl.LP_LOOP_BASE + (lsp - 1) * 2 + 1])
+        low_loop_jump(c, 1)
         return
     }
     if k == ctx.TK_RETURN {
+        if c.g_pool[decl.LS_IN_DEFER] != 0 {
+            ctx.fail_cur(c, "'return' is not allowed inside defer")
+        }
         c.pos += 1
         i64 rty = c.g_pool[decl.LS_RET_TY]
         i64 sret = c.g_pool[decl.LS_SRET_VAL]
@@ -1977,6 +2069,7 @@ private low_stmt(*ctx.Ctx c) {
                 i64 z = ir.ir_const_i(c, types.T_I64, 0)
                 ir.ir_store(c, types.T_I64, sret, z, 0)
             }
+            low_emit_defers(c, 0)
             ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
             return
         }
@@ -1992,8 +2085,10 @@ private low_stmt(*ctx.Ctx c) {
         rv = low_coerce(c, rv, sty, rty)
         if types.ty_is_agg(c, rty) {
             ir.ir_memcpy(c, sret, rv, types.ty_size(c, rty))
+            low_emit_defers(c, 0)
             ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
         } else {
+            low_emit_defers(c, 0)
             ir.ir_emit(c, ir.OP_RET, -1, rty, rv, -1)
         }
         return
@@ -2085,12 +2180,14 @@ private low_one_func(*ctx.Ctx c, i64 fid) {
     c.ir_buf[ir.IB_CUR_VCNT] = 0
     c.ir_buf[ir.IB_CUR_LCNT] = 0
     c.ir_buf[ir.IB_CUR_SCNT] = 0
-    c.g_pool[decl.LS_LOC_CNT] = 0
-    c.g_pool[decl.LS_SCOPE]   = 0
-    c.g_pool[decl.LS_LOOP_SP] = 0
-    c.g_pool[decl.LS_ARG_SP]  = 0
-    c.g_pool[decl.LS_RET_TY]  = ret_ty
-    c.g_pool[decl.LS_SRET_VAL] = -1
+    c.g_pool[decl.LS_LOC_CNT]   = 0
+    c.g_pool[decl.LS_SCOPE]     = 0
+    c.g_pool[decl.LS_LOOP_SP]   = 0
+    c.g_pool[decl.LS_ARG_SP]    = 0
+    c.g_pool[decl.LS_DEFER_CNT] = 0
+    c.g_pool[decl.LS_IN_DEFER]  = 0
+    c.g_pool[decl.LS_RET_TY]    = ret_ty
+    c.g_pool[decl.LS_SRET_VAL]  = -1
 
     i64 istart = c.ir_buf[ir.IB_INST_CNT]
 

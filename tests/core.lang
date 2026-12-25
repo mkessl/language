@@ -203,6 +203,36 @@ i64!AppErr run_pipeline(i64 a, i64 b) {
     return y
 }
 
+i64 defer_ret_eval(*i64 out) {
+    i64 x = 10
+    defer *out = *out * 10 + 1
+    defer {
+        *out = *out * 10 + 2
+        x = 99
+    }
+    return x
+}
+
+i64!MathErr defer_on_try(i64 a, i64 b, *i64 cleaned) {
+    mem.Arena tmp = mem.arena_create(4096)
+    defer mem.arena_destroy(&tmp)
+    defer *cleaned += 1
+    []i64 buf = mem.alloc<i64>(&tmp, 4)
+    buf[0] = safe_div(a, b)?
+    return buf[0] + 1
+}
+
+i64 defer_loop_ctrl() {
+    i64 sum = 0
+    for i in 0..<5 {
+        defer sum += 10
+        if i == 2 { continue }
+        if i == 3 { break }
+        sum += 1
+    }
+    return sum
+}
+
 i64 mode_score(Mode m) {
     switch m {
         Mode.Fast   { return 10 }
@@ -425,6 +455,27 @@ main() {
     mem.arena_reset(&a)
     []Vec2 fresh = mem.alloc<Vec2>(&a, 4)
     assert(fresh[0].x == 0 and fresh[0].y == 0 and fresh[3].y == 0)
+
+    // defer: LIFO order, return-value capture before defer, '?' early exit, block scope, loop break/continue
+    i64 dlog = 0
+    assert(defer_ret_eval(&dlog) == 10)
+    assert(dlog == 21)
+
+    i64 cleaned = 0
+    assert((defer_on_try(20, 4, &cleaned) ?? -1) == 6)
+    assert(cleaned == 1)
+    assert((defer_on_try(20, 0, &cleaned) ?? -1) == -1)
+    assert(cleaned == 2)
+
+    assert(defer_loop_ctrl() == 42)
+
+    i64 bseq = 0
+    if true {
+        defer bseq = bseq * 10 + 1
+        defer bseq = bseq * 10 + 2
+        bseq = 5
+    }
+    assert(bseq == 521)
 
     mem.arena_destroy(&a)
     println("core_ok")

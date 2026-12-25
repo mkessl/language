@@ -157,6 +157,10 @@ expect_fail "char_multi"    "main() { u8 c = 'ab' }"
 expect_fail "char_unclosed" "main() { u8 c = 'a }"
 expect_fail "char_bad_esc"  "main() { u8 c = '\q' }"
 expect_fail "char_no_impl"  "main() { i64 x = 'a' }"
+expect_fail "defer_ret"     'main() { defer { return } }'
+expect_fail "defer_brk"     'main() { for i in 0..<3 { defer break } }'
+expect_fail "defer_nested"  'main() { defer { defer println(1) } }'
+expect_fail "defer_empty"   'main() { defer }'
 
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"

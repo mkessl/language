@@ -225,6 +225,7 @@ private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
             elif ctx.span_eq_str(c, so, ln, "union")        { kind = ctx.TK_UNION }
             elif ctx.span_eq_str(c, so, ln, "switch")       { kind = ctx.TK_SWITCH }
             elif ctx.span_eq_str(c, so, ln, "none")         { kind = ctx.TK_NONE }
+            elif ctx.span_eq_str(c, so, ln, "defer")        { kind = ctx.TK_DEFER }
             add_tok(c, kind, so, ln, 0, mod_id)
             continue
         }

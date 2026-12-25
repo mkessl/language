@@ -5,10 +5,11 @@ import frontend/lexer
 import frontend/types
 import ir/ir
 
-// Lowerer scratch offsets inside c.g_pool[70000..81999] (disjoint from opt 0..65535 & ASM 90000+)
-const i64 LP_LOC_BASE  = 70000
-const i64 LP_LOOP_BASE = 78000
-const i64 LP_ARG_BASE  = 79000
+// Lowerer scratch offsets inside c.g_pool[70000..85999] (disjoint from opt 0..65535 & ASM 90000+)
+const i64 LP_LOC_BASE   = 70000
+const i64 LP_LOOP_BASE  = 78000
+const i64 LP_ARG_BASE   = 79000
+const i64 LP_DEFER_BASE = 82000
 
 const i64 LS_EXPR_TY   = 80000
 const i64 LS_IS_LVAL   = 80001
@@ -22,6 +23,8 @@ const i64 LS_LOOP_SP   = 80008
 const i64 LS_RET_TY    = 80009
 const i64 LS_ARG_SP    = 80010
 const i64 LS_CUR_MOD   = 80011
+const i64 LS_DEFER_CNT = 80012
+const i64 LS_IN_DEFER  = 80013
 
 ld_skip_nl(*ctx.Ctx c) {
     while c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_NL { c.pos += 1 }
