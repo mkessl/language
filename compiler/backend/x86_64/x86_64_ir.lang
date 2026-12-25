@@ -968,14 +968,194 @@ private xg_emit_epilogue(*ctx.Ctx c) {
     x86_64.x_ret(c)
 }
 
-// Return label id if the next non-NOP instruction after k is OP_LABEL, else -1
-private i64 xg_next_label(*ctx.Ctx c, i64 is, i64 ic, i64 k) {
+// True if target label appears among immediately following OP_LABELs (ignoring OP_NOPs)
+private bool xg_is_fallthrough_lbl(*ctx.Ctx c, i64 is, i64 ic, i64 k, i64 target) {
     i64 nk = k + 1
-    while nk < ic and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8] == ir.OP_NOP { nk += 1 }
-    if nk < ic and c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8] == ir.OP_LABEL {
-        return c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8 + 6]
+    while nk < ic {
+        i64 nop = c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8]
+        if nop == ir.OP_NOP {
+            nk += 1
+        } elif nop == ir.OP_LABEL {
+            if c.ir_buf[ir.IB_IN_BASE + (is + nk) * 8 + 6] == target { return true }
+            nk += 1
+        } else {
+            break
+        }
+    }
+    return false
+}
+
+// True if label at k is the target of any backward branch/jump (loop header)
+private bool xg_is_loop_hdr(*ctx.Ctx c, i64 is, i64 ic, i64 k, i64 lbl) {
+    i64 j = k + 1
+    while j < ic {
+        i64 jb = ir.IB_IN_BASE + (is + j) * 8
+        i64 jop = c.ir_buf[jb]
+        if jop == ir.OP_JMP and c.ir_buf[jb + 6] == lbl { return true }
+        if jop == ir.OP_BR and (c.ir_buf[jb + 6] == lbl or c.ir_buf[jb + 7] == lbl) { return true }
+        j += 1
+    }
+    return false
+}
+
+// Align loop header to 16-byte boundary using multi-byte x86-64 NOPs
+private xg_align16(*ctx.Ctx c) {
+    i64 rem = c.code_len & 15
+    if rem == 0 { return }
+    i64 pad = 16 - rem
+    while pad > 0 {
+        if pad >= 4 {
+            ctx.e8(c, 0x0F)
+            ctx.e8(c, 0x1F)
+            ctx.e8(c, 0x40)
+            ctx.e8(c, 0x00)
+            pad -= 4
+        } elif pad == 3 {
+            ctx.e8(c, 0x0F)
+            ctx.e8(c, 0x1F)
+            ctx.e8(c, 0x00)
+            pad -= 3
+        } elif pad == 2 {
+            ctx.e8(c, 0x66)
+            ctx.e8(c, 0x90)
+            pad -= 2
+        } else {
+            ctx.e8(c, 0x90)
+            pad -= 1
+        }
+    }
+}
+
+private i64 xg_find_cmov_end(*ctx.Ctx c, i64 is, i64 ic, i64 k) {
+    i64 brb   = ir.IB_IN_BASE + (is + k) * 8
+    i64 t_lbl = c.ir_buf[brb + 6]
+    i64 f_lbl = c.ir_buf[brb + 7]
+
+    i64 ts = k + 1
+    while ts < ic and c.ir_buf[ir.IB_IN_BASE + (is + ts) * 8] == ir.OP_NOP { ts += 1 }
+    if ts >= ic or c.ir_buf[ir.IB_IN_BASE + (is + ts) * 8] != ir.OP_LABEL or c.ir_buf[ir.IB_IN_BASE + (is + ts) * 8 + 6] != t_lbl {
+        return -1
+    }
+    for j in 0..<ic {
+        if j == k { continue }
+        i64 jb  = ir.IB_IN_BASE + (is + j) * 8
+        i64 jop = c.ir_buf[jb]
+        if jop == ir.OP_JMP and c.ir_buf[jb + 6] == t_lbl { return -1 }
+        if jop == ir.OP_BR and (c.ir_buf[jb + 6] == t_lbl or c.ir_buf[jb + 7] == t_lbl) { return -1 }
+    }
+
+    i64 scan = ts + 1
+    while scan < ic and scan <= ts + 12 {
+        i64 sb  = ir.IB_IN_BASE + (is + scan) * 8
+        i64 sop = c.ir_buf[sb]
+        if sop == ir.OP_NOP {
+            scan += 1
+            continue
+        }
+        if sop == ir.OP_LABEL {
+            if c.ir_buf[sb + 6] == f_lbl { return scan }
+            return -1
+        }
+        if sop == ir.OP_JMP {
+            if xg_is_fallthrough_lbl(c, is, ic, scan, f_lbl) and xg_is_fallthrough_lbl(c, is, ic, scan, c.ir_buf[sb + 6]) {
+                i64 nl = scan + 1
+                while nl < ic and c.ir_buf[ir.IB_IN_BASE + (is + nl) * 8] == ir.OP_NOP { nl += 1 }
+                if nl < ic and c.ir_buf[ir.IB_IN_BASE + (is + nl) * 8] == ir.OP_LABEL and c.ir_buf[ir.IB_IN_BASE + (is + nl) * 8 + 6] == f_lbl {
+                    return nl
+                }
+            }
+            return -1
+        }
+        scan += 1
     }
     return -1
+}
+
+// Branchless if-conversion (cmovcc / setcc+add) for tiny single-sided `if cond { ... }` diamonds
+// whose body only updates register-promoted 64-bit GP slots via copies or +1 increments.
+// Returns the index of the join OP_LABEL if converted, or -1 to fall back to normal branch.
+private i64 xg_try_cmov_if(*ctx.Ctx c, i64 is, i64 ic, i64 k, i64 cc) {
+    i64 je = xg_find_cmov_end(c, is, ic, k)
+    if je < 0 { return -1 }
+    i64 ts = k + 1
+    while ts < je and c.ir_buf[ir.IB_IN_BASE + (is + ts) * 8] == ir.OP_NOP { ts += 1 }
+
+    i64 cmov_d0 = -1
+    i64 cmov_s0 = -1
+    i64 inc_d0  = -1
+    i64 inc_ty  = -1
+    i64 inc_wr  = 0
+    i64 p = ts + 1
+    while p < je {
+        i64 pb  = ir.IB_IN_BASE + (is + p) * 8
+        i64 pop = c.ir_buf[pb]
+        if pop == ir.OP_NOP or pop == ir.OP_JMP {
+            p += 1
+            continue
+        }
+        i64 pdst = c.ir_buf[pb + 1]
+        if pdst >= 0 and c.g_pool[x86_64_ra.RA_LAST + pdst] > je { return -1 }
+        if pop == ir.OP_CONST_I {
+            if pdst < 0 or c.g_pool[x86_64_ra.RA_VIMM + pdst] == 0 { return -1 }
+            p += 1
+            continue
+        }
+        if pop == ir.OP_SLOT_LOAD {
+            i64 lsr = c.g_pool[x86_64_ra.RA_SREG + c.ir_buf[pb + 6]]
+            if pdst < 0 or lsr < 0 or c.g_pool[x86_64_ra.RA_VREG + pdst] != lsr { return -1 }
+            p += 1
+            continue
+        }
+        if pop == ir.OP_ADD {
+            if c.ir_buf[pb + 2] != types.T_I64 and c.ir_buf[pb + 2] != types.T_U64 { return -1 }
+            if pdst < 0 or c.g_pool[x86_64_ra.RA_UCNT + pdst] != 1 { return -1 }
+            if c.ir_buf[pb + 3] < 0 or c.ir_buf[pb + 4] < 0 { return -1 }
+            if c.g_pool[x86_64_ra.RA_VIMM + c.ir_buf[pb + 4]] == 0 or c.g_pool[x86_64_ra.RA_VIVAL + c.ir_buf[pb + 4]] != 1 { return -1 }
+            i64 da = c.g_pool[x86_64_ra.RA_DEF + c.ir_buf[pb + 3]]
+            if da <= ts or da >= p or c.ir_buf[ir.IB_IN_BASE + (is + da) * 8] != ir.OP_SLOT_LOAD { return -1 }
+            p += 1
+            continue
+        }
+        if pop == ir.OP_SLOT_STORE {
+            i64 sl = c.ir_buf[pb + 6]
+            i64 sv = c.ir_buf[pb + 3]
+            i64 dr = c.g_pool[x86_64_ra.RA_SREG + sl]
+            if dr < 0 or sv < 0 or types.ty_size(c, c.ir_buf[pb + 2]) != 8 or types.ty_is_float(c, c.ir_buf[pb + 2]) { return -1 }
+            i64 ds = c.g_pool[x86_64_ra.RA_DEF + sv]
+            if ds > ts and ds < p and c.ir_buf[ir.IB_IN_BASE + (is + ds) * 8] == ir.OP_ADD {
+                i64 dsa = c.g_pool[x86_64_ra.RA_DEF + c.ir_buf[ir.IB_IN_BASE + (is + ds) * 8 + 3]]
+                if c.ir_buf[ir.IB_IN_BASE + (is + dsa) * 8 + 6] != sl or inc_d0 >= 0 { return -1 }
+                inc_d0 = dr
+                inc_ty = c.ir_buf[ir.IB_IN_BASE + (is + ds) * 8 + 2]
+                inc_wr = c.ir_buf[ir.IB_IN_BASE + (is + ds) * 8 + 6]
+            } else {
+                i64 vr = c.g_pool[x86_64_ra.RA_VREG + sv]
+                if vr < 0 or cmov_d0 >= 0 { return -1 }
+                cmov_d0 = dr
+                cmov_s0 = vr
+            }
+            p += 1
+            continue
+        }
+        return -1
+    }
+    if cmov_d0 < 0 and inc_d0 < 0 { return -1 }
+    if cmov_d0 >= 0 and inc_d0 >= 0 and (cmov_d0 == inc_d0 or cmov_s0 == inc_d0 or cmov_d0 == cmov_s0) {
+        return -1
+    }
+
+    if cmov_d0 >= 0 and cmov_d0 != cmov_s0 {
+        x86_64.x_cmovcc(c, cc, cmov_d0, cmov_s0)
+    }
+    if inc_d0 >= 0 {
+        x86_64.x_setcc(c, cc, ctx.RAX)
+        x86_64.x_add_rr(c, inc_d0, ctx.RAX)
+        if c.no_checks == 0 and inc_wr == 0 {
+            if types.ty_is_signed(c, inc_ty) { xg_add_ovf(c, x86_64.CC_O) }
+            else                             { xg_add_ovf(c, ctx.CC_B) }
+        }
+    }
+    return je
 }
 
 // Strict IEEE-754 4x SSE2 SIMD vectorizer (2x movupd + 2x mulpd + strict left-to-right addsd)
@@ -1242,6 +1422,7 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
 
         if op == ir.OP_LABEL {
             xg_try_simd_dot(c, is, ic, k, aux)
+            if xg_is_loop_hdr(c, is, ic, k, aux) { xg_align16(c) }
             c.g_pool[XG_LBLOFF + aux]  = c.code_len
             c.g_pool[XG_LBLSEEN + aux] = 1
             k += 1
@@ -1519,29 +1700,38 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_JMP {
-            i64 nl = xg_next_label(c, is, ic, k)
-            if aux != nl { xg_emit_jmp_lbl(c, aux) }
+            if !xg_is_fallthrough_lbl(c, is, ic, k, aux) { xg_emit_jmp_lbl(c, aux) }
             k += 1
             continue
         }
         if op == ir.OP_BR {
             i64 t_lbl = aux
             i64 f_lbl = c.ir_buf[b + 7]
-            i64 nl = xg_next_label(c, is, ic, k)
             i64 cc = ctx.CC_NE
-            bool is_flt_cmp = false
+            bool is_flt = false
+            bool can_inv = true
             if a == fcmp_dst {
                 xg_emit_cmp_flags(c, fcmp_ty, fcmp_a, fcmp_b)
                 cc = xg_cmp_cc(c, fcmp_ty, fcmp_op)
-                is_flt_cmp = types.ty_is_float(c, fcmp_ty)
+                is_flt = types.ty_is_float(c, fcmp_ty)
+                if is_flt and fcmp_op != ir.CMP_GT and fcmp_op != ir.CMP_GE {
+                    can_inv = false
+                }
                 fcmp_dst = -1
             } else {
                 i64 ra = xg_as_reg(c, a, ctx.RAX)
                 x86_64.x_test_rr(c, ra, ra)
             }
-            if f_lbl == nl {
+            if !is_flt {
+                i64 cmov_end = xg_try_cmov_if(c, is, ic, k, cc)
+                if cmov_end > k {
+                    k = cmov_end
+                    continue
+                }
+            }
+            if xg_is_fallthrough_lbl(c, is, ic, k, f_lbl) {
                 xg_emit_jcc_lbl(c, cc, t_lbl)
-            } elif t_lbl == nl and !is_flt_cmp {
+            } elif can_inv and xg_is_fallthrough_lbl(c, is, ic, k, t_lbl) {
                 xg_emit_jcc_lbl(c, cc ^ 1, f_lbl)
             } else {
                 xg_emit_jcc_lbl(c, cc, t_lbl)

@@ -85,6 +85,45 @@ private bool opt_is_pure_op(i64 op) {
     return op == ir.OP_CONST_I or op == ir.OP_CONST_F or op == ir.OP_LOAD or op == ir.OP_PTR_OFF or op == ir.OP_PTR_ADD or op == ir.OP_AND or op == ir.OP_OR or op == ir.OP_XOR or op == ir.OP_SHL or op == ir.OP_SHR or op == ir.OP_NOT or op == ir.OP_BITNOT or op == ir.OP_CMP or op == ir.OP_CAST or op == ir.OP_NEG or op == ir.OP_SLOT_LOAD
 }
 
+// ===== Pass 0: Fold OP_PTR_OFF(base, off1) into OP_LOAD / OP_STORE offsets =====
+private opt_fold_ptr_off(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    if ic <= 0 or vc >= 15000 { return }
+    for v in 0..<vc {
+        c.g_pool[OPT_A0 + v] = -1
+        c.g_pool[OPT_A1 + v] = 0
+    }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_NOP { continue }
+        i64 dst = c.ir_buf[b + 1]
+        i64 a   = c.ir_buf[b + 3]
+        i64 aux = c.ir_buf[b + 6]
+        if op == ir.OP_PTR_OFF and dst >= 0 and dst < vc and a >= 0 and a < vc {
+            i64 base = a
+            i64 off  = aux
+            if c.g_pool[OPT_A0 + a] >= 0 {
+                base = c.g_pool[OPT_A0 + a]
+                off  = c.g_pool[OPT_A1 + a] + aux
+            }
+            if off >= 0 and off <= 2040 {
+                c.g_pool[OPT_A0 + dst] = base
+                c.g_pool[OPT_A1 + dst] = off
+            }
+        } elif (op == ir.OP_LOAD or op == ir.OP_STORE) and a >= 0 and a < vc and c.g_pool[OPT_A0 + a] >= 0 {
+            i64 noff = c.g_pool[OPT_A1 + a] + aux
+            if noff >= 0 and noff <= 2040 {
+                c.ir_buf[b + 3] = c.g_pool[OPT_A0 + a]
+                c.ir_buf[b + 6] = noff
+            }
+        }
+    }
+}
+
 // ===== Pass 1: Read-Only 16-Byte Slice/Struct Alloca Scalarization =====
 // Eliminates repeated stack loads of slice {ptr, len} (from OP_MEMCPY params or BI_ARENA_ALLOC)
 // so a.ptr, a.len, b.ptr, b.len, is_comp.ptr, is_comp.len live in pure SSA GP registers
@@ -165,7 +204,7 @@ private opt_scalarize_16b(*ctx.Ctx c, i64 fid) {
         } elif op == ir.OP_LOAD {
             if a >= 0 and a < vc and c.g_pool[OPT_A0 + a] == 1 {
                 i64 widx = c.g_pool[OPT_A1 + a]
-                if widx < 0 or k <= widx or types.ty_size(c, ty) != 8 or types.ty_is_float(c, ty) {
+                if widx < 0 or k <= widx or types.ty_size(c, ty) != 8 {
                     c.g_pool[OPT_A0 + a] = -1
                 } elif aux == 0 {
                     if c.g_pool[OPT_A5 + a * 2] < 0 { c.g_pool[OPT_A5 + a * 2] = ty }
@@ -538,6 +577,39 @@ private opt_inline_all(*ctx.Ctx c) {
     }
 }
 
+private bool opt_fold_float_op(*ctx.Ctx c, i64 b, i64 vc) {
+    i64 op  = c.ir_buf[b]
+    i64 dst = c.ir_buf[b + 1]
+    i64 ty  = c.ir_buf[b + 2]
+    i64 a   = c.ir_buf[b + 3]
+    i64 bv  = c.ir_buf[b + 4]
+    if !types.ty_is_float(c, ty) { return false }
+    if op == ir.OP_NEG and a >= 0 and a < vc and c.g_pool[OPT_A0 + a] == 2 {
+        i64 fbits = c.g_pool[OPT_A1 + a] ^ (1 << 63)
+        c.ir_buf[b] = ir.OP_CONST_F
+        c.ir_buf[b + 3] = -1
+        c.ir_buf[b + 6] = fbits
+        c.g_pool[OPT_A0 + dst] = 2
+        c.g_pool[OPT_A1 + dst] = fbits
+        return true
+    }
+    if op == ir.OP_MUL and a >= 0 and bv >= 0 and a < vc and bv < vc {
+        if c.g_pool[OPT_A0 + a] == 2 and c.g_pool[OPT_A1 + a] == 4611686018427387904 {
+            c.ir_buf[b] = ir.OP_ADD
+            c.ir_buf[b + 3] = bv
+            c.ir_buf[b + 4] = bv
+            return true
+        }
+        if c.g_pool[OPT_A0 + bv] == 2 and c.g_pool[OPT_A1 + bv] == 4611686018427387904 {
+            c.ir_buf[b] = ir.OP_ADD
+            c.ir_buf[b + 3] = a
+            c.ir_buf[b + 4] = a
+            return true
+        }
+    }
+    return false
+}
+
 // ===== Pass 4: Constant Folding, Copy Prop, Algebraic Identities & Strength Reduction =====
 private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
     i64 fb = ir.IB_FN_BASE + fid * 16
@@ -580,6 +652,13 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
         if op == ir.OP_CONST_I {
             if dst >= 0 and dst < vc {
                 c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = aux1
+            }
+            continue
+        }
+        if op == ir.OP_CONST_F {
+            if dst >= 0 and dst < vc {
+                c.g_pool[OPT_A0 + dst] = 2
                 c.g_pool[OPT_A1 + dst] = aux1
             }
             continue
@@ -640,6 +719,9 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
                 c.g_pool[OPT_A0 + dst] = 1
                 c.g_pool[OPT_A1 + dst] = res
             }
+            continue
+        }
+        if (op == ir.OP_NEG or op == ir.OP_MUL) and opt_fold_float_op(c, b, vc) {
             continue
         }
         if op == ir.OP_BR and a >= 0 and a < vc and c.g_pool[OPT_A0 + a] == 1 {
@@ -945,12 +1027,23 @@ private bool opt_licm_once(*ctx.Ctx c, i64 fid) {
             if op == ir.OP_SLOT_LOAD {
                 i64 sl = c.ir_buf[b + 6]
                 if sl >= 0 and sl < sc and c.g_pool[OPT_A4 + sl] == 0 { inv = true }
-            } elif in_hdr {
-                if op == ir.OP_CONST_I or op == ir.OP_CONST_F {
-                    inv = true
-                } elif op == ir.OP_PTR_OFF {
-                    i64 av = c.ir_buf[b + 3]
-                    if av >= 0 and av < vc and c.g_pool[OPT_A1 + av] >= 0 and c.g_pool[OPT_A1 + av] < h { inv = true }
+            } elif op == ir.OP_CONST_F {
+                inv = true
+            } elif op == ir.OP_CONST_I and in_hdr {
+                inv = true
+            } elif op == ir.OP_PTR_OFF {
+                i64 p_av = c.ir_buf[b + 3]
+                if p_av >= 0 and p_av < vc and c.g_pool[OPT_A1 + p_av] >= 0 and c.g_pool[OPT_A1 + p_av] < h { inv = true }
+            } elif op == ir.OP_NEG and types.ty_is_float(c, c.ir_buf[b + 2]) {
+                i64 n_av = c.ir_buf[b + 3]
+                if n_av >= 0 and n_av < vc and c.g_pool[OPT_A1 + n_av] >= 0 and c.g_pool[OPT_A1 + n_av] < h { inv = true }
+            } elif (op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL or op == ir.OP_DIV) and types.ty_is_float(c, c.ir_buf[b + 2]) {
+                i64 f_av = c.ir_buf[b + 3]
+                i64 f_bv = c.ir_buf[b + 4]
+                if f_av >= 0 and f_av < vc and f_bv >= 0 and f_bv < vc {
+                    if c.g_pool[OPT_A1 + f_av] >= 0 and c.g_pool[OPT_A1 + f_av] < h and c.g_pool[OPT_A1 + f_bv] >= 0 and c.g_pool[OPT_A1 + f_bv] < h {
+                        inv = true
+                    }
                 }
             }
             if inv and hoist_cnt < 64 {
@@ -1497,6 +1590,168 @@ private opt_assoc_tre(*ctx.Ctx c, i64 fid) {
     if sc < 0 { return }
 }
 
+// ===== Pass 8B: Sound Induction-Variable Overflow-Check Elimination =====
+// Marks iv += step as wrap-safe when header guards iv < lim (step==1) or iv <= CONST (step <= MAX - CONST)
+// and iv += step executes at most once per header check (not inside any inner loop back-edge).
+private opt_iv_no_ovf(*ctx.Ctx c, i64 fid) {
+    if c.no_checks != 0 { return }
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    i64 lc = c.ir_buf[fb + 10]
+    if ic < 6 or vc >= 14000 or lc >= 3800 { return }
+
+    for v in 0..<vc {
+        c.g_pool[OPT_A0 + v] = 0
+        c.g_pool[OPT_A1 + v] = -1
+        c.g_pool[OPT_A2 + v] = 0
+    }
+    for l in 0..<lc {
+        c.g_pool[OPT_A3 + l] = 0
+        c.g_pool[OPT_A3 + 4096 + l] = -1
+        c.g_pool[OPT_A5 + l] = -1
+    }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_NOP { continue }
+        i64 d = c.ir_buf[b + 1]
+        if d >= 0 and d < vc { c.g_pool[OPT_A1 + d] = k }
+        if op == ir.OP_CONST_I and d >= 0 and d < vc {
+            c.g_pool[OPT_A0 + d] = 1
+            c.g_pool[OPT_A2 + d] = c.ir_buf[b + 6]
+        }
+        if op == ir.OP_LABEL {
+            i64 lb = c.ir_buf[b + 6]
+            if lb >= 0 and lb < lc { c.g_pool[OPT_A5 + lb] = k }
+        } elif op == ir.OP_JMP {
+            i64 tl = c.ir_buf[b + 6]
+            if tl >= 0 and tl < lc {
+                c.g_pool[OPT_A3 + tl] += 1
+                c.g_pool[OPT_A3 + 4096 + tl] = k
+            }
+        } elif op == ir.OP_BR {
+            i64 l1 = c.ir_buf[b + 6]
+            i64 l2 = c.ir_buf[b + 7]
+            if l1 >= 0 and l1 < lc { c.g_pool[OPT_A3 + l1] += 2 }
+            if l2 >= 0 and l2 < lc { c.g_pool[OPT_A3 + l2] += 2 }
+        }
+    }
+
+    for h in 1..<ic {
+        i64 hb = ir.IB_IN_BASE + (is + h) * 8
+        if c.ir_buf[hb] != ir.OP_LABEL { continue }
+        i64 h_lbl = c.ir_buf[hb + 6]
+        if h_lbl < 0 or h_lbl >= lc or c.g_pool[OPT_A3 + h_lbl] != 1 { continue }
+        i64 back = c.g_pool[OPT_A3 + 4096 + h_lbl]
+        if back <= h { continue }
+
+        i64 br_k = -1
+        for k in (h + 1)..<back {
+            i64 op = c.ir_buf[ir.IB_IN_BASE + (is + k) * 8]
+            if op == ir.OP_BR {
+                br_k = k
+                break
+            }
+            if op == ir.OP_LABEL or op == ir.OP_JMP or op == ir.OP_RET or op == ir.OP_CALL or op == ir.OP_STORE { break }
+        }
+        if br_k < 0 { continue }
+
+        i64 brb = ir.IB_IN_BASE + (is + br_k) * 8
+        i64 cond_v = c.ir_buf[brb + 3]
+        if cond_v < 0 or cond_v >= vc { continue }
+        i64 cmp_k = c.g_pool[OPT_A1 + cond_v]
+        if cmp_k <= h or cmp_k >= br_k { continue }
+        i64 cmpb = ir.IB_IN_BASE + (is + cmp_k) * 8
+        if c.ir_buf[cmpb] != ir.OP_CMP { continue }
+        i64 cmp_ty = c.ir_buf[cmpb + 2]
+        if cmp_ty != types.T_I64 and cmp_ty != types.T_U64 { continue }
+        i64 cmp_op = c.ir_buf[cmpb + 6]
+        if cmp_op != ir.CMP_LT and cmp_op != ir.CMP_LE { continue }
+
+        i64 ca = c.ir_buf[cmpb + 3]
+        i64 lim_v = c.ir_buf[cmpb + 4]
+        if ca < 0 or ca >= vc or lim_v < 0 or lim_v >= vc { continue }
+        i64 ldk = c.g_pool[OPT_A1 + ca]
+        if ldk <= h or ldk >= cmp_k { continue }
+        if c.ir_buf[ir.IB_IN_BASE + (is + ldk) * 8] != ir.OP_SLOT_LOAD { continue }
+        i64 iv_sl = c.ir_buf[ir.IB_IN_BASE + (is + ldk) * 8 + 6]
+
+        // Find single store to iv_sl in (h+1 .. back)
+        i64 iv_stores = 0
+        i64 iv_add_k  = -1
+        i64 step_c    = 0
+        for k in (h + 1)..<back {
+            i64 b = ir.IB_IN_BASE + (is + k) * 8
+            if c.ir_buf[b] == ir.OP_SLOT_STORE and c.ir_buf[b + 6] == iv_sl {
+                iv_stores += 1
+                i64 sv = c.ir_buf[b + 3]
+                if sv >= 0 and sv < vc {
+                    i64 dk = c.g_pool[OPT_A1 + sv]
+                    if dk > br_k and dk < k {
+                        i64 db = ir.IB_IN_BASE + (is + dk) * 8
+                        if c.ir_buf[db] == ir.OP_ADD and c.ir_buf[db + 2] == cmp_ty and c.ir_buf[db + 6] == 0 {
+                            i64 da = c.ir_buf[db + 3]
+                            i64 dbv = c.ir_buf[db + 4]
+                            if da >= 0 and da < vc and dbv >= 0 and dbv < vc {
+                                i64 dak = c.g_pool[OPT_A1 + da]
+                                if dak > br_k and dak < dk and c.ir_buf[ir.IB_IN_BASE + (is + dak) * 8] == ir.OP_SLOT_LOAD and c.ir_buf[ir.IB_IN_BASE + (is + dak) * 8 + 6] == iv_sl {
+                                    if c.g_pool[OPT_A0 + dbv] == 1 and c.g_pool[OPT_A2 + dbv] > 0 and c.g_pool[OPT_A2 + dbv] <= 1000000 {
+                                        iv_add_k = dk
+                                        step_c = c.g_pool[OPT_A2 + dbv]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if iv_stores != 1 or iv_add_k < 0 { continue }
+
+        // Ensure iv_add_k is not covered by any inner loop back-edge inside (br_k .. back)
+        bool in_inner = false
+        for j in (br_k + 1)..<back {
+            i64 jb = ir.IB_IN_BASE + (is + j) * 8
+            i64 jop = c.ir_buf[jb]
+            if jop == ir.OP_JMP {
+                i64 tl = c.ir_buf[jb + 6]
+                if tl >= 0 and tl < lc {
+                    i64 lp = c.g_pool[OPT_A5 + tl]
+                    if lp >= 0 and lp < j and iv_add_k >= lp and iv_add_k <= j { in_inner = true }
+                }
+            } elif jop == ir.OP_BR {
+                i64 t1 = c.ir_buf[jb + 6]
+                i64 t2 = c.ir_buf[jb + 7]
+                if t1 >= 0 and t1 < lc {
+                    i64 lp1 = c.g_pool[OPT_A5 + t1]
+                    if lp1 >= 0 and lp1 < j and iv_add_k >= lp1 and iv_add_k <= j { in_inner = true }
+                }
+                if t2 >= 0 and t2 < lc {
+                    i64 lp2 = c.g_pool[OPT_A5 + t2]
+                    if lp2 >= 0 and lp2 < j and iv_add_k >= lp2 and iv_add_k <= j { in_inner = true }
+                }
+            }
+        }
+        if in_inner { continue }
+
+        bool safe = false
+        if cmp_op == ir.CMP_LT and step_c == 1 {
+            safe = true
+        } elif c.g_pool[OPT_A0 + lim_v] == 1 {
+            i64 lim_c = c.g_pool[OPT_A2 + lim_v]
+            if cmp_ty == types.T_I64 or lim_c >= 0 {
+                if cmp_op == ir.CMP_LT and lim_c <= 9223372036854775807 - (step_c - 1) { safe = true }
+                elif cmp_op == ir.CMP_LE and lim_c <= 9223372036854775807 - step_c { safe = true }
+            }
+        }
+        if safe {
+            c.ir_buf[ir.IB_IN_BASE + (is + iv_add_k) * 8 + 6] = 1
+        }
+    }
+}
+
 // ===== Pass 9: Loop Inversion (Pre-Test -> Bottom-Tested Latch Loop) =====
 // Rotates simple natural loops so the hot back-edge is a single conditional branch (zero jmp per iter)
 private bool opt_loop_invert_once(*ctx.Ctx c, i64 fid) {
@@ -1645,6 +1900,113 @@ private bool opt_loop_invert_once(*ctx.Ctx c, i64 fid) {
         c.ir_buf[fb + 8] = c.ir_buf[ir.IB_INST_CNT] - new_is
         c.ir_buf[fb + 9] = c.ir_buf[ir.IB_CUR_VCNT]
         if exit_lbl < 0 { return false }
+        return true
+    }
+    return false
+}
+
+private bool opt_has_back_edge_before(*ctx.Ctx c, i64 is, i64 ic, i64 lc, i64 start, i64 before_k) {
+    for m in start..<ic {
+        i64 mb = ir.IB_IN_BASE + (is + m) * 8
+        i64 mop = c.ir_buf[mb]
+        if mop == ir.OP_JMP {
+            i64 tl = c.ir_buf[mb + 6]
+            if tl >= 0 and tl < lc and c.g_pool[OPT_A5 + tl] >= 0 and c.g_pool[OPT_A5 + tl] < before_k { return true }
+        } elif mop == ir.OP_BR {
+            i64 t1 = c.ir_buf[mb + 6]
+            i64 t2 = c.ir_buf[mb + 7]
+            if t1 >= 0 and t1 < lc and c.g_pool[OPT_A5 + t1] >= 0 and c.g_pool[OPT_A5 + t1] < before_k { return true }
+            if t2 >= 0 and t2 < lc and c.g_pool[OPT_A5 + t2] >= 0 and c.g_pool[OPT_A5 + t2] < before_k { return true }
+        }
+    }
+    return false
+}
+
+private i64 opt_scan_tiny_ret(*ctx.Ctx c, i64 is, i64 ic, i64 rs) {
+    i64 cnt = 0
+    i64 j = rs + 1
+    while j < ic and cnt < 6 {
+        i64 jop = c.ir_buf[ir.IB_IN_BASE + (is + j) * 8]
+        if jop == ir.OP_NOP {
+            j += 1
+            continue
+        }
+        if jop == ir.OP_RET { return j }
+        if jop == ir.OP_LABEL or jop == ir.OP_JMP or jop == ir.OP_BR or jop == ir.OP_CALL or jop == ir.OP_CALL_EXT {
+            return -1
+        }
+        cnt += 1
+        j += 1
+    }
+    return -1
+}
+
+private opt_count_lbl_refs(*ctx.Ctx c, i64 is, i64 ic, i64 lc) {
+    for l in 0..<lc {
+        c.g_pool[OPT_A3 + l] = 0
+        c.g_pool[OPT_A5 + l] = -1
+    }
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_LABEL {
+            i64 lb = c.ir_buf[b + 6]
+            if lb >= 0 and lb < lc { c.g_pool[OPT_A5 + lb] = k }
+        } elif op == ir.OP_JMP {
+            i64 tl = c.ir_buf[b + 6]
+            if tl >= 0 and tl < lc { c.g_pool[OPT_A3 + tl] += 1 }
+        } elif op == ir.OP_BR {
+            i64 l1 = c.ir_buf[b + 6]
+            i64 l2 = c.ir_buf[b + 7]
+            if l1 >= 0 and l1 < lc { c.g_pool[OPT_A3 + l1] += 1 }
+            if l2 >= 0 and l2 < lc { c.g_pool[OPT_A3 + l2] += 1 }
+        }
+    }
+}
+
+// ===== Pass 9B: Sink Cold Early-Return Blocks Out of Loops =====
+// Moves tiny single-ref `if cond { return ... }` blocks inside loops to the end of the function
+// so the hot loop branch falls straight through (not-taken branch instead of taken jump per iter).
+private bool opt_sink_cold_ret_once(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 lc = c.ir_buf[fb + 10]
+    if ic < 8 or ic > 1500 or lc >= 3800 { return false }
+    if c.ir_buf[ir.IB_INST_CNT] + ic + 32 >= 950000 { return false }
+
+    opt_count_lbl_refs(c, is, ic, lc)
+
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        if c.ir_buf[b] != ir.OP_BR { continue }
+        i64 t_lbl = c.ir_buf[b + 6]
+        i64 f_lbl = c.ir_buf[b + 7]
+        if t_lbl < 0 or t_lbl >= lc or c.g_pool[OPT_A3 + t_lbl] != 1 { continue }
+
+        i64 rs = k + 1
+        while rs < ic and c.ir_buf[ir.IB_IN_BASE + (is + rs) * 8] == ir.OP_NOP { rs += 1 }
+        if rs >= ic or c.ir_buf[ir.IB_IN_BASE + (is + rs) * 8] != ir.OP_LABEL or c.ir_buf[ir.IB_IN_BASE + (is + rs) * 8 + 6] != t_lbl {
+            continue
+        }
+
+        i64 re = opt_scan_tiny_ret(c, is, ic, rs)
+        if re < 0 { continue }
+
+        i64 af = re + 1
+        while af < ic and c.ir_buf[ir.IB_IN_BASE + (is + af) * 8] == ir.OP_NOP { af += 1 }
+        if af >= ic or c.ir_buf[ir.IB_IN_BASE + (is + af) * 8] != ir.OP_LABEL or c.ir_buf[ir.IB_IN_BASE + (is + af) * 8 + 6] != f_lbl {
+            continue
+        }
+
+        if !opt_has_back_edge_before(c, is, ic, lc, af + 1, k) { continue }
+
+        i64 new_is = c.ir_buf[ir.IB_INST_CNT]
+        opt_copy_range(c, is, 0, rs)
+        opt_copy_range(c, is, re + 1, ic)
+        opt_copy_range(c, is, rs, re + 1)
+        c.ir_buf[fb + 7] = new_is
+        c.ir_buf[fb + 8] = c.ir_buf[ir.IB_INST_CNT] - new_is
         return true
     }
     return false
@@ -1804,11 +2166,13 @@ ir_opt_full(*ctx.Ctx c) {
 
     i64 n = c.ir_buf[ir.IB_FN_CNT]
 
-    // Stage 2: Pre-inline cleanup (16B slice scalarization, single-store slot promo, const-fold/SR, CSE, DCE)
+    // Stage 2: Pre-inline cleanup (ptr_off fold, DCE, 16B scalarization, single-store slot promo, const-fold/SR, CSE, DCE)
     for fid in 0..<n {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
         if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        opt_fold_ptr_off(c, fid)
+        opt_dce_iter(c, fid)
         opt_scalarize_16b(c, fid)
         opt_single_store_slots(c, fid)
         opt_const_fold_sr(c, fid)
@@ -1825,6 +2189,7 @@ ir_opt_full(*ctx.Ctx c) {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
         if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        opt_fold_ptr_off(c, fid)
         opt_single_store_slots(c, fid)
         opt_const_fold_sr(c, fid)
         opt_block_cse(c, fid)
@@ -1838,9 +2203,15 @@ ir_opt_full(*ctx.Ctx c) {
         }
         // Associative TRE (e.g. fib(n-1) + fib(n-2) -> Variant B bottom-tested loop)
         opt_assoc_tre(c, fid)
+        // Sound induction-variable overflow check elimination
+        opt_iv_no_ovf(c, fid)
         // Loop inversion (up to 4 loops)
         for lp in 0..<4 {
             if !opt_loop_invert_once(c, fid) { break }
+        }
+        // Sink cold early-return blocks out of loops for straight-line fallthrough
+        for lp in 0..<4 {
+            if !opt_sink_cold_ret_once(c, fid) { break }
         }
         opt_const_fold_sr(c, fid)
         opt_block_cse(c, fid)

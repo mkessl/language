@@ -244,6 +244,13 @@ x_setcc(*ctx.Ctx c, i64 cc, i64 dst) {
     modrm(c, 3, dst, dst)
 }
 
+x_cmovcc(*ctx.Ctx c, i64 cc, i64 dst, i64 src) {
+    rex(c, 1, dst, 0, src)
+    ctx.e8(c, 15)
+    ctx.e8(c, 64 + cc)
+    modrm(c, 3, dst, src)
+}
+
 i64 x_jmp(*ctx.Ctx c) {
     ctx.e8(c, 233)
     i64 p = c.code_len
@@ -835,7 +842,7 @@ private b_u64([]u8 buf, i64 off, i64 v) {
 }
 
 emit_elf64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
-    i64 code_off  = 232
+    i64 code_off  = 240
     i64 load_addr = 0x400000
     i64 code_end  = code_off + c.code_len
     i64 ro_off    = (code_end + 4095) & -4096
@@ -1822,8 +1829,8 @@ emit_elf64_dyn(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
         return
     }
 
-    // 5 program headers: PT_INTERP, PT_LOAD(RX), PT_LOAD(R), PT_LOAD(RW), PT_DYNAMIC => 64 + 5*56 = 344
-    i64 code_off  = 344
+    // 5 program headers: PT_INTERP, PT_LOAD(RX), PT_LOAD(R), PT_LOAD(RW), PT_DYNAMIC => 64 + 5*56 = 344, aligned to 16 = 352
+    i64 code_off  = 352
     i64 load_addr = 0x400000
     i64 code_end  = code_off + c.code_len
     i64 ro_off    = (code_end + 4095) & -4096

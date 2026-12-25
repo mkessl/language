@@ -134,6 +134,82 @@ private bool ra_slot_crosses_call(*ctx.Ctx c, i64 lo, i64 hi) {
     return false
 }
 
+private bool ra_try_coalesce_slot_load(*ctx.Ctx c, i64 is, i64 k, i64 v, i64 lu, i64 sc) {
+    i64 sl = c.ir_buf[ir.IB_IN_BASE + (is + k) * 8 + 6]
+    if sl < 0 or sl >= sc { return false }
+    i64 sr = c.g_pool[RA_SREG + sl]
+    i64 sx = c.g_pool[RA_SXMM + sl]
+    if sr < 0 and sx < 0 { return false }
+    i64 slast = c.g_pool[RA_SLAST + sl]
+    bool ext_xmm = false
+    bool ext_gp  = false
+    i64 ext_ci   = -1
+    if lu > slast {
+        if ra_range_crosses_call(c, k, lu) { return false }
+        if sx >= 2 and c.g_pool[RA_META + 28 + (sx - 2)] == slast + 1 {
+            ext_xmm = true
+        } elif sr >= 0 {
+            ext_ci = ra_caller_idx_of(sr)
+            if ext_ci >= 0 and c.g_pool[RA_META + 16 + ext_ci] == slast + 1 {
+                ext_gp = true
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    i64 j = k + 1
+    while j <= lu {
+        i64 jb = ir.IB_IN_BASE + (is + j) * 8
+        i64 jop = c.ir_buf[jb]
+        if jop == ir.OP_LABEL or (jop == ir.OP_SLOT_STORE and c.ir_buf[jb + 6] == sl) { return false }
+        if j < lu and (jop == ir.OP_JMP or jop == ir.OP_BR) { return false }
+        j += 1
+    }
+    if ext_xmm { c.g_pool[RA_META + 28 + (sx - 2)] = lu + 1 }
+    elif ext_gp { c.g_pool[RA_META + 16 + ext_ci] = lu + 1 }
+    if sr >= 0 { c.g_pool[RA_VREG + v] = sr }
+    else       { c.g_pool[RA_VXMM + v] = sx }
+    return true
+}
+
+private i64 ra_try_reuse_xmm(*ctx.Ctx c, i64 b, i64 k, i64 lu) {
+    i64 op = c.ir_buf[b]
+    if op != ir.OP_ADD and op != ir.OP_SUB and op != ir.OP_MUL and op != ir.OP_DIV { return -1 }
+    i64 av = c.ir_buf[b + 3]
+    i64 bv = c.ir_buf[b + 4]
+    if av < 0 or c.g_pool[RA_LAST + av] != k { return -1 }
+    i64 ax = c.g_pool[RA_VXMM + av]
+    if ax < 2 or c.g_pool[RA_META + 28 + (ax - 2)] != k + 1 { return -1 }
+    if bv >= 0 and c.g_pool[RA_VXMM + bv] == ax and !(av == bv and (op == ir.OP_ADD or op == ir.OP_MUL)) {
+        return -1
+    }
+    c.g_pool[RA_META + 28 + (ax - 2)] = lu + 1
+    return ax
+}
+
+private i64 ra_try_reuse_gp(*ctx.Ctx c, i64 b, i64 k, i64 lu) {
+    i64 op = c.ir_buf[b]
+    if op != ir.OP_ADD and op != ir.OP_SUB and op != ir.OP_MUL and op != ir.OP_AND and op != ir.OP_OR and op != ir.OP_XOR and op != ir.OP_SHL and op != ir.OP_SHR {
+        return -1
+    }
+    if op == ir.OP_MUL and !types.ty_is_signed(c, c.ir_buf[b + 2]) { return -1 }
+    i64 av = c.ir_buf[b + 3]
+    i64 bv = c.ir_buf[b + 4]
+    if av < 0 or c.g_pool[RA_LAST + av] != k { return -1 }
+    i64 ar = c.g_pool[RA_VREG + av]
+    i64 ci = ra_caller_idx_of(ar)
+    if ci < 0 or c.g_pool[RA_META + 16 + ci] != k + 1 { return -1 }
+    if bv >= 0 and c.g_pool[RA_VIMM + bv] == 0 and c.g_pool[RA_VREG + bv] == ar {
+        if !(av == bv and (op == ir.OP_ADD or op == ir.OP_MUL or op == ir.OP_AND or op == ir.OP_OR)) {
+            return -1
+        }
+    }
+    c.g_pool[RA_META + 16 + ci] = lu + 1
+    return ar
+}
+
 ra_run_func(*ctx.Ctx c, i64 fid) {
     i64 fb = ir.IB_FN_BASE + fid * 16
     i64 is = c.ir_buf[fb + 7]
@@ -483,54 +559,31 @@ ra_run_func(*ctx.Ctx c, i64 fid) {
 
         // Coalesce Case A: OP_SLOT_LOAD v = slot sl -> reuse sl's hw reg directly when sl is unmodified in (k..lu]
         if op == ir.OP_SLOT_LOAD {
-            i64 sl = c.ir_buf[b + 6]
-            if sl >= 0 and sl < sc and lu <= c.g_pool[RA_SLAST + sl] {
-                i64 sr = c.g_pool[RA_SREG + sl]
-                i64 sx = c.g_pool[RA_SXMM + sl]
-                if sr >= 0 or sx >= 0 {
-                    bool safe = true
-                    i64 j = k + 1
-                    while j <= lu {
-                        i64 jb = ir.IB_IN_BASE + (is + j) * 8
-                        i64 jop = c.ir_buf[jb]
-                        if jop == ir.OP_LABEL or (jop == ir.OP_SLOT_STORE and c.ir_buf[jb + 6] == sl) {
-                            safe = false
-                            break
-                        }
-                        if j < lu and (jop == ir.OP_JMP or jop == ir.OP_BR) {
-                            safe = false
-                            break
-                        }
-                        j += 1
-                    }
-                    if safe {
-                        if sr >= 0 { c.g_pool[RA_VREG + v] = sr }
-                        else       { c.g_pool[RA_VXMM + v] = sx }
-                        continue
-                    }
-                }
+            if ra_try_coalesce_slot_load(c, is, k, v, lu, sc) {
+                continue
             }
         }
 
-        // Coalesce Case B: in-place op(a, b) -> v immediately followed by OP_SLOT_STORE sl, v
-        if (op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL or op == ir.OP_AND or op == ir.OP_OR or op == ir.OP_XOR or op == ir.OP_SHL or op == ir.OP_SHR) {
+        // Coalesce Case B: op(a, b) -> v immediately followed by OP_SLOT_STORE sl, v
+        if (op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL or op == ir.OP_AND or op == ir.OP_OR or op == ir.OP_XOR or op == ir.OP_SHL or op == ir.OP_SHR or (op == ir.OP_DIV and types.ty_is_float(c, c.ir_buf[b + 2]))) {
             i64 kst = k + 1
             while kst < ic and c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8] == ir.OP_NOP { kst += 1 }
             if kst < ic and c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8] == ir.OP_SLOT_STORE and c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8 + 3] == v {
                 i64 sl = c.ir_buf[ir.IB_IN_BASE + (is + kst) * 8 + 6]
                 i64 av = c.ir_buf[b + 3]
                 i64 bv = c.ir_buf[b + 4]
-                if sl >= 0 and sl < sc and lu <= c.g_pool[RA_SLAST + sl] and av >= 0 and c.g_pool[RA_LAST + av] == k {
+                if sl >= 0 and sl < sc and lu <= c.g_pool[RA_SLAST + sl] and av >= 0 {
                     i64 sr = c.g_pool[RA_SREG + sl]
                     i64 sx = c.g_pool[RA_SXMM + sl]
-                    bool match_a = (sr >= 0 and c.g_pool[RA_VREG + av] == sr) or (sx >= 0 and c.g_pool[RA_VXMM + av] == sx)
+                    bool a_same = (sr >= 0 and c.g_pool[RA_VREG + av] == sr) or (sx >= 0 and c.g_pool[RA_VXMM + av] == sx)
+                    bool a_ok = !a_same or (c.g_pool[RA_LAST + av] == k)
                     bool b_diff = true
                     if bv >= 0 and c.g_pool[RA_VIMM + bv] == 0 {
                         if sr >= 0 and c.g_pool[RA_VREG + bv] == sr { b_diff = false }
                         if sx >= 0 and c.g_pool[RA_VXMM + bv] == sx { b_diff = false }
                     }
                     bool ok_mul = !(op == ir.OP_MUL and !types.ty_is_float(c, c.ir_buf[b + 2]) and !types.ty_is_signed(c, c.ir_buf[b + 2]))
-                    if match_a and b_diff and ok_mul {
+                    if (sr >= 0 or sx >= 0) and a_ok and b_diff and ok_mul {
                         bool safe = true
                         i64 j = kst + 1
                         while j <= lu {
@@ -561,11 +614,16 @@ ra_run_func(*ctx.Ctx c, i64 fid) {
 
         if c.g_pool[RA_VF + v] != 0 {
             if !cross {
-                for xi in 0..<14 {
-                    if c.g_pool[RA_META + 28 + xi] <= k {
-                        c.g_pool[RA_VXMM + v] = xi + 2
-                        c.g_pool[RA_META + 28 + xi] = lu + 1
-                        break
+                i64 rx = ra_try_reuse_xmm(c, b, k, lu)
+                if rx >= 2 {
+                    c.g_pool[RA_VXMM + v] = rx
+                } else {
+                    for xi in 0..<14 {
+                        if c.g_pool[RA_META + 28 + xi] <= k {
+                            c.g_pool[RA_VXMM + v] = xi + 2
+                            c.g_pool[RA_META + 28 + xi] = lu + 1
+                            break
+                        }
                     }
                 }
             }
@@ -574,12 +632,18 @@ ra_run_func(*ctx.Ctx c, i64 fid) {
 
         bool got = false
         if !cross {
-            for ci in 0..<6 {
-                if c.g_pool[RA_META + 16 + ci] <= k {
-                    c.g_pool[RA_VREG + v] = ra_caller_reg(ci)
-                    c.g_pool[RA_META + 16 + ci] = lu + 1
-                    got = true
-                    break
+            i64 rg = ra_try_reuse_gp(c, b, k, lu)
+            if rg >= 0 {
+                c.g_pool[RA_VREG + v] = rg
+                got = true
+            } else {
+                for ci in 0..<6 {
+                    if c.g_pool[RA_META + 16 + ci] <= k {
+                        c.g_pool[RA_VREG + v] = ra_caller_reg(ci)
+                        c.g_pool[RA_META + 16 + ci] = lu + 1
+                        got = true
+                        break
+                    }
                 }
             }
         }

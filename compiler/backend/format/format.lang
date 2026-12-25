@@ -63,10 +63,7 @@ fmt_emit_elf64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     }
 
     i64 seg_cnt  = 3
-    i64 code_off = 64 + seg_cnt * 56
-    if c.target_arch == ctx.ARCH_ARM64 or c.target_arch == ctx.ARCH_RISCV64 {
-        code_off = f_align(code_off, 16)
-    }
+    i64 code_off = f_align(64 + seg_cnt * 56, 16)
     i64 load_addr = 0x400000
     i64 code_end  = code_off + c.code_len
     i64 ro_off    = f_align(code_end, 4096)
