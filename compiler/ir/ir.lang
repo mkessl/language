@@ -285,7 +285,7 @@ i64 ir_find_fn(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
         if (c.ir_buf[fb + 11] & 8) != 0 { continue } // skip monomorphized instances
         if c.ir_buf[fb + 2] == target_mod and ctx.span_eq(c, c.ir_buf[fb], c.ir_buf[fb + 1], noff, nlen) {
             if c.ir_buf[fb + 3] != 0 and target_mod != c.cur_mod {
-                ctx.fail("private function accessed from another module")
+                ctx.fail_cur(c, "private function accessed from another module")
             }
             return i
         }

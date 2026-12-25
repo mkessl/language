@@ -101,7 +101,7 @@ private gpu_skip_nl(*ctx.Ctx c) {
 }
 
 private gpu_expect(*ctx.Ctx c, i64 k) {
-    if gpu_pk(c) != k { ctx.fail("unexpected token in gpu kernel") }
+    if gpu_pk(c) != k { ctx.fail_at(c, c.g_pool[7], "unexpected token in gpu kernel") }
     c.g_pool[7] = c.g_pool[7] + 1
 }
 
@@ -329,7 +329,7 @@ private i64 gpu_parse_primary(*ctx.Ctx c, i64 hint) {
             return gpu_add_expr(c, GE_PARAM, pty, pi, 0, 0)
         }
     }
-    ctx.fail("unsupported expression in gpu kernel")
+    ctx.fail_at(c, c.g_pool[7], "unsupported expression in gpu kernel")
     return 0
 }
 
@@ -510,7 +510,7 @@ private i64 gpu_parse_stmt(*ctx.Ctx c) {
             return gpu_add_stmt(c, GST_ASSIGN, li, rhs, 0, 0)
         }
     }
-    ctx.fail("unsupported statement in gpu kernel")
+    ctx.fail_at(c, c.g_pool[7], "unsupported statement in gpu kernel")
     return 0
 }
 
@@ -551,7 +551,7 @@ private gpu_parse_all_kernels(*ctx.Ctx c) {
                     gpu_expect(c, ctx.TK_RBRACKET)
                 }
                 i64 sc = gpu_parse_scalar(c, c.g_pool[7])
-                if sc == GS_VOID { ctx.fail("unsupported GPU kernel parameter type") }
+                if sc == GS_VOID { ctx.fail_at(c, c.g_pool[7], "unsupported GPU kernel parameter type") }
                 c.g_pool[7] = c.g_pool[7] + 1
                 i64 pntk = c.g_pool[7]
                 gpu_expect(c, ctx.TK_IDENT)

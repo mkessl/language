@@ -291,7 +291,7 @@ i64 ty_find_struct(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
         if c.ty_buf[b + 11] != 0 { continue } // skip monomorphized instances
         if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
             if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
-                ctx.fail("private struct accessed from another module")
+                ctx.fail_cur(c, "private struct accessed from another module")
             }
             return i
         }
@@ -337,7 +337,7 @@ i64 ty_find_enum(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
         i64 b = TB_EN_BASE + i * 8
         if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
             if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
-                ctx.fail("private enum accessed from another module")
+                ctx.fail_cur(c, "private enum accessed from another module")
             }
             return i
         }
@@ -365,7 +365,7 @@ i64 ty_find_union(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
         if c.ty_buf[b + 11] != 0 { continue }
         if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
             if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
-                ctx.fail("private union accessed from another module")
+                ctx.fail_cur(c, "private union accessed from another module")
             }
             return i
         }
@@ -411,7 +411,7 @@ i64 ty_find_distinct(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
         i64 b = TB_DT_BASE + i * 8
         if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
             if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
-                ctx.fail("private distinct type accessed from another module")
+                ctx.fail_cur(c, "private distinct type accessed from another module")
             }
             return i
         }
@@ -425,7 +425,7 @@ i64 ty_find_const(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
         i64 b = TB_CN_BASE + i * 8
         if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
             if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
-                ctx.fail("private const accessed from another module")
+                ctx.fail_cur(c, "private const accessed from another module")
             }
             return i
         }

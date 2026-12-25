@@ -34,7 +34,7 @@ i64 ld_peek(*ctx.Ctx c) {
 
 ld_expect(*ctx.Ctx c, i64 kind) {
     if c.pos >= c.tk_cnt or c.tk_kind[c.pos] != kind {
-        ctx.fail("unexpected token in syntax")
+        ctx.fail_cur(c, "unexpected token in syntax")
     }
     c.pos += 1
 }
@@ -54,7 +54,7 @@ ld_expect_gt(*ctx.Ctx c) {
         c.g_pool[LS_GT_PEND] = c.g_pool[LS_GT_PEND] + 1
         return
     }
-    ctx.fail("expected '>' closing generic arguments")
+    ctx.fail_cur(c, "expected '>' closing generic arguments")
 }
 
 bool ld_at_gt(*ctx.Ctx c) {
@@ -202,9 +202,9 @@ private i64 ld_eval_const_atom(*ctx.Ctx c) {
         c.pos += 1
         i64 ci = types.ty_find_const(c, c.tk_off[t], c.tk_len[t], mod_id)
         if ci >= 0 { return c.ty_buf[types.TB_CN_BASE + ci * 8 + 5] }
-        ctx.fail("unknown constant in const expression")
+        ctx.fail_cur(c, "unknown constant in const expression")
     }
-    ctx.fail("invalid constant expression")
+    ctx.fail_cur(c, "invalid constant expression")
     return 0
 }
 
@@ -218,7 +218,7 @@ i64 ld_parse_type_params(*ctx.Ctx c) {
     i64 start = c.ty_buf[types.TB_TP_CNT]
     i64 cnt = 0
     while c.pos < c.tk_cnt and !ld_at_gt(c) {
-        if c.tk_kind[c.pos] != ctx.TK_IDENT { ctx.fail("expected type parameter name") }
+        if c.tk_kind[c.pos] != ctx.TK_IDENT { ctx.fail_cur(c, "expected type parameter name") }
         i64 b = types.TB_TP_BASE + (start + cnt) * 4
         c.ty_buf[b]     = c.tk_off[c.pos]
         c.ty_buf[b + 1] = c.tk_len[c.pos]
@@ -260,7 +260,7 @@ i64 ld_inst_struct(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
     if ex >= 0 { return c.ty_buf[types.TB_ST_BASE + ex * 16 + 15] }
 
     i64 ob = types.TB_ST_BASE + orig_id * 16
-    if c.ty_buf[ob + 9] != ta_cnt { ctx.fail("generic struct type argument count mismatch") }
+    if c.ty_buf[ob + 9] != ta_cnt { ctx.fail_cur(c, "generic struct type argument count mismatch") }
 
     i64 nid = c.ty_buf[types.TB_ST_CNT]
     c.ty_buf[types.TB_ST_CNT] = nid + 1
@@ -310,7 +310,7 @@ i64 ld_inst_union(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
     if ex >= 0 { return c.ty_buf[types.TB_UN_BASE + ex * 16 + 15] }
 
     i64 ob = types.TB_UN_BASE + orig_id * 16
-    if c.ty_buf[ob + 9] != ta_cnt { ctx.fail("generic union type argument count mismatch") }
+    if c.ty_buf[ob + 9] != ta_cnt { ctx.fail_cur(c, "generic union type argument count mismatch") }
 
     i64 nid = c.ty_buf[types.TB_UN_CNT]
     c.ty_buf[types.TB_UN_CNT] = nid + 1
@@ -390,7 +390,7 @@ private i64 ld_parse_type_primary(*ctx.Ctx c) {
         return types.ty_array(c, ld_parse_type_primary(c), cnt)
     }
     if k != ctx.TK_IDENT {
-        ctx.fail("expected type name")
+        ctx.fail_cur(c, "expected type name")
     }
 
     i64 tk = c.pos
@@ -463,7 +463,7 @@ private i64 ld_parse_type_primary(*ctx.Ctx c) {
     i64 dt = types.ty_find_distinct(c, noff, nlen, target_mod)
     if dt >= 0 { return c.ty_buf[types.TB_DT_BASE + dt * 8 + 5] }
 
-    ctx.fail("unknown type name")
+    ctx.fail_cur(c, "unknown type name")
     return types.T_I64
 }
 
@@ -572,7 +572,7 @@ ld_parse_struct_body(*ctx.Ctx c, i64 st_id) {
         ld_skip_nl(c)
         if ld_peek(c) == ctx.TK_RBRACE { break }
         i64 fty = ld_parse_type(c)
-        if ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected struct field name") }
+        if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected struct field name") }
         i64 nt = c.pos
         c.pos += 1
         c.g_pool[tmp_base + fcnt * 4]     = c.tk_off[nt]
@@ -606,7 +606,7 @@ ld_parse_union_body(*ctx.Ctx c, i64 un_id) {
     while c.pos < c.tk_cnt {
         ld_skip_nl(c)
         if ld_peek(c) == ctx.TK_RBRACE { break }
-        if ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected union variant name") }
+        if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected union variant name") }
         i64 nt = c.pos
         c.pos += 1
         i64 pty = types.T_VOID
@@ -644,7 +644,7 @@ private ld_parse_fn_params(*ctx.Ctx c, i64 fid) {
     i64 pcnt = 0
     while c.pos < c.tk_cnt and ld_peek(c) != ctx.TK_RPAREN {
         i64 pty = ld_parse_type(c)
-        if ld_peek(c) != ctx.TK_IDENT { ctx.fail("expected parameter name") }
+        if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected parameter name") }
         i64 nt = c.pos
         c.pos += 1
         c.g_pool[tmp_base + pcnt * 4]     = c.tk_off[nt]
@@ -675,7 +675,7 @@ i64 ld_inst_fn(*ctx.Ctx c, i64 orig_fid, i64 ta_start, i64 ta_cnt) {
     if ex >= 0 { return ex }
 
     i64 ob = ir.IB_FN_BASE + orig_fid * 16
-    if c.ir_buf[ob + 14] != ta_cnt { ctx.fail("generic function type argument count mismatch") }
+    if c.ir_buf[ob + 14] != ta_cnt { ctx.fail_cur(c, "generic function type argument count mismatch") }
 
     i64 nfid = c.ir_buf[ir.IB_FN_CNT]
     c.ir_buf[ir.IB_FN_CNT] = nfid + 1
@@ -881,7 +881,7 @@ i64 ld_infer_fn_call(*ctx.Ctx c, i64 orig_fid, i64 arg_base, i64 arg_cnt) {
     c.ty_buf[types.TB_TP_CNT] = ta_start + tpc
     for i in 0..<tpc {
         i64 bt = c.g_pool[bind_base + i]
-        if bt < 0 { ctx.fail("cannot infer generic type argument") }
+        if bt < 0 { ctx.fail_cur(c, "cannot infer generic type argument") }
         c.ty_buf[types.TB_TP_BASE + (ta_start + i) * 4] = bt
     }
     return ld_inst_fn(c, orig_fid, ta_start, tpc)
@@ -1138,11 +1138,11 @@ ld_pass1_decls(*ctx.Ctx c) {
             for gt in gstart..<gend {
                 if c.tk_kind[gt] == ctx.TK_IDENT {
                     if ctx.tok_is_str(c, gt, "println") or ctx.tok_is_str(c, gt, "print") {
-                        ctx.fail("gpu kernel cannot call host I/O")
+                        ctx.fail_at(c, gt, "gpu kernel cannot call host I/O")
                     }
                     if gt + 1 < gend and c.tk_kind[gt + 1] == ctx.TK_DOT {
                         if ctx.tok_is_str(c, gt, "fs") or ctx.tok_is_str(c, gt, "os") or ctx.tok_is_str(c, gt, "mem") or ctx.tok_is_str(c, gt, "sync") {
-                            ctx.fail("gpu kernel cannot access host module")
+                            ctx.fail_at(c, gt, "gpu kernel cannot access host module")
                         }
                     }
                 }
@@ -1152,7 +1152,7 @@ ld_pass1_decls(*ctx.Ctx c) {
 
         i64 sig_pos = c.pos
         i64 nt = ld_find_fn_name_tok(c)
-        if nt < 0 { ctx.fail("malformed top-level declaration") }
+        if nt < 0 { ctx.fail_cur(c, "malformed top-level declaration") }
 
         // Check for generic type params after function name
         i64 tps = 0

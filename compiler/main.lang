@@ -42,6 +42,10 @@ private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
     c.mod_names = mem.alloc_bytes(arena, 8192)
     c.mod_noff  = mem.alloc_i64(arena, 64)
     c.mod_nlen  = mem.alloc_i64(arena, 64)
+    c.mod_paths = mem.alloc_bytes(arena, 16384)
+    c.mod_poff  = mem.alloc_i64(arena, 64)
+    c.mod_plen  = mem.alloc_i64(arena, 64)
+    c.mod_soff  = mem.alloc_i64(arena, 64)
 
     c.tk_kind   = mem.alloc_i64(arena, 262144)
     c.tk_off    = mem.alloc_i64(arena, 262144)

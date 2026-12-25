@@ -148,6 +148,15 @@ printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_m
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
 if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ]; then ok "compile-fail 'private_access' (rc=$rc)"; else bad "compile-fail 'private_access'"; fi
 
+printf "main() {\n    i64 x = 1;\n}\n" > "$TMP/loc_main.lang"
+set +e; loc_out="$("$LANG" check "$TMP/loc_main.lang" 2>&1)"; rc=$?; set -e
+if [ "$rc" -ne 0 ] && echo "$loc_out" | grep -qF "$TMP/loc_main.lang:2:14: error:"; then ok "error location: entry file:line:col"; else bad "error location entry: $loc_out"; fi
+
+printf "i64 f() {\n    i64 x = true\n    return x\n}\n" > "$TMP/loc_mod.lang"
+printf "import loc_mod\nmain() { println(loc_mod.f()) }\n" > "$TMP/loc_imp.lang"
+set +e; loc_out="$("$LANG" check "$TMP/loc_imp.lang" 2>&1)"; rc=$?; set -e
+if [ "$rc" -ne 0 ] && echo "$loc_out" | grep -qF "$TMP/loc_mod.lang:2:17: error:"; then ok "error location: imported module file:line:col"; else bad "error location imported: $loc_out"; fi
+
 echo "=== 4. GPU, Tools & Cross-Targets ==="
 for bck in spirv msl ptx wgsl; do
     "$LANG" gpu "$ROOT/examples/gpu.lang" --backend "$bck" -o "$TMP/k.$bck" >/dev/null

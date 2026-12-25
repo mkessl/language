@@ -300,19 +300,32 @@ private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
         elif ch == 91  { k = ctx.TK_LBRACKET }
         elif ch == 93  { k = ctx.TK_RBRACKET }
         elif ch == 63  { k = ctx.TK_QUESTION }
-        else { ctx.fail("unexpected character in source") }
+        else { ctx.fail_off(c, mod_id, i, "unexpected character in source") }
         add_tok(c, k, i, 1, 0, mod_id)
         i += 1
     }
     add_tok(c, ctx.TK_NL, end_off, 0, 0, mod_id)
 }
 
+private record_mod_path(*ctx.Ctx c, ascii path, i64 mod_id) {
+    i64 poff = mod_id * 256
+    i64 plen = i64(path.len)
+    if plen > 256 { plen = 256 }
+    for i in 0..<plen {
+        c.mod_paths[poff + i] = u8(path[i])
+    }
+    c.mod_poff[mod_id] = poff
+    c.mod_plen[mod_id] = plen
+}
+
 private load_module_file(*ctx.Ctx c, *mem.Arena arena, ascii path, i64 mod_id) {
+    record_mod_path(c, path, mod_id)
     []u8 raw = fs.read_bytes(arena, path)
     i64 rlen = i64(raw.len)
-    if rlen == 0 { ctx.fail("empty or unreadable input module") }
+    if rlen == 0 { ctx.fail_file(c, mod_id, "empty or unreadable input module") }
 
     i64 soff = c.src_len
+    c.mod_soff[mod_id] = soff
     for i in 0..<rlen {
         c.src[soff + i] = raw[i]
     }

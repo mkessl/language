@@ -135,6 +135,10 @@ struct Ctx {
     []u8  mod_names
     []i64 mod_noff
     []i64 mod_nlen
+    []u8  mod_paths
+    []i64 mod_poff
+    []i64 mod_plen
+    []i64 mod_soff
     i64   mod_cnt
     i64   cur_mod
 
@@ -380,6 +384,75 @@ out_i64(*Ctx c, i64 v) {
         lo += 1
         hi -= 1
     }
+}
+
+fail_file(*Ctx c, i64 mod_id, ascii msg) {
+    c.g_out_len = 0
+    if mod_id >= 0 and mod_id < c.mod_cnt {
+        i64 poff = c.mod_poff[mod_id]
+        i64 plen = c.mod_plen[mod_id]
+        for i in 0..<plen {
+            out_u8(c, i64(c.mod_paths[poff + i]))
+        }
+        out_str(c, ": error: ")
+    } else {
+        out_str(c, "lang error: ")
+    }
+    out_str(c, msg)
+    ascii out = ascii(c.g_out[0..<c.g_out_len])
+    println(out)
+    os.exit(1)
+}
+
+fail_off(*Ctx c, i64 mod_id, i64 off, ascii msg) {
+    if mod_id < 0 or mod_id >= c.mod_cnt {
+        fail(msg)
+    }
+    i64 base = c.mod_soff[mod_id]
+    i64 line = 1
+    i64 col  = 1
+    i64 p = base
+    while p < off and p < c.src_len {
+        if i64(c.src[p]) == 10 {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        p += 1
+    }
+    c.g_out_len = 0
+    i64 poff = c.mod_poff[mod_id]
+    i64 plen = c.mod_plen[mod_id]
+    for i in 0..<plen {
+        out_u8(c, i64(c.mod_paths[poff + i]))
+    }
+    out_u8(c, 58)
+    out_i64(c, line)
+    out_u8(c, 58)
+    out_i64(c, col)
+    out_str(c, ": error: ")
+    out_str(c, msg)
+    ascii out = ascii(c.g_out[0..<c.g_out_len])
+    println(out)
+    os.exit(1)
+}
+
+fail_at(*Ctx c, i64 tidx, ascii msg) {
+    if c.tk_cnt <= 0 { fail(msg) }
+    i64 t = tidx
+    if t < 0 { t = 0 }
+    if t >= c.tk_cnt { t = c.tk_cnt - 1 }
+    if t > 0 and c.tk_kind[t] == TK_NL and c.tk_len[t] == 0 {
+        if c.tk_mod[t - 1] == c.tk_mod[t] {
+            t = t - 1
+        }
+    }
+    fail_off(c, c.tk_mod[t], c.tk_off[t], msg)
+}
+
+fail_cur(*Ctx c, ascii msg) {
+    fail_at(c, c.pos, msg)
 }
 
 out_hex_n(*Ctx c, i64 v, i64 digits) {
