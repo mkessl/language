@@ -68,7 +68,9 @@ private rv_xori(*ctx.Ctx c, i64 rd, i64 rs1, i64 imm) { rv_w(c, rv_i(imm, rs1, 4
 private rv_mv(*ctx.Ctx c, i64 rd, i64 rs1)            { if rd != rs1 { rv_addi(c, rd, rs1, 0) } }
 private rv_add(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)  { rv_w(c, rv_r(0x00, rs2, rs1, 0, rd, 0x33)) }
 private rv_sub(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)  { rv_w(c, rv_r(0x20, rs2, rs1, 0, rd, 0x33)) }
-private rv_mul(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)  { rv_w(c, rv_r(0x01, rs2, rs1, 0, rd, 0x33)) }
+private rv_mul(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)   { rv_w(c, rv_r(0x01, rs2, rs1, 0, rd, 0x33)) }
+private rv_mulh(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)  { rv_w(c, rv_r(0x01, rs2, rs1, 1, rd, 0x33)) }
+private rv_mulhu(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2) { rv_w(c, rv_r(0x01, rs2, rs1, 3, rd, 0x33)) }
 private rv_div(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)  { rv_w(c, rv_r(0x01, rs2, rs1, 4, rd, 0x33)) }
 private rv_divu(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2) { rv_w(c, rv_r(0x01, rs2, rs1, 5, rd, 0x33)) }
 private rv_rem(*ctx.Ctx c, i64 rd, i64 rs1, i64 rs2)  { rv_w(c, rv_r(0x01, rs2, rs1, 6, rd, 0x33)) }
@@ -928,6 +930,89 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
     }
 }
 
+private rv_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
+    bool sgn = types.ty_is_signed(c, ty)
+    i64 sz = types.ty_size(c, ty)
+    bool chk = (c.no_checks == 0 and wrap == 0)
+    i64 ok = 0
+    if op == ir.OP_ADD {
+        if chk and sz == 8 {
+            if sgn {
+                rv_add(c, RV_T4, RV_T0, RV_T1)
+                rv_xor(c, RV_T5, RV_T4, RV_T0)
+                rv_xor(c, RV_T6, RV_T4, RV_T1)
+                rv_and(c, RV_T5, RV_T5, RV_T6)
+                rv_mv(c, RV_T0, RV_T4)
+                ok = c.code_len
+                rv_w(c, 0)
+                rv_call_at(c, c.rt_panic)
+                ctx.patch32(c, ok, rv_encode_b(5, RV_T5, RV_ZERO, c.code_len - ok))
+            } else {
+                rv_add(c, RV_T4, RV_T0, RV_T1)
+                ok = c.code_len
+                rv_w(c, 0)
+                rv_call_at(c, c.rt_panic)
+                ctx.patch32(c, ok, rv_encode_b(7, RV_T4, RV_T0, c.code_len - ok))
+                rv_mv(c, RV_T0, RV_T4)
+            }
+            return
+        }
+        rv_add(c, RV_T0, RV_T0, RV_T1)
+    } elif op == ir.OP_SUB {
+        if chk and sz == 8 {
+            if sgn {
+                rv_sub(c, RV_T4, RV_T0, RV_T1)
+                rv_xor(c, RV_T5, RV_T0, RV_T1)
+                rv_xor(c, RV_T6, RV_T0, RV_T4)
+                rv_and(c, RV_T5, RV_T5, RV_T6)
+                rv_mv(c, RV_T0, RV_T4)
+                ok = c.code_len
+                rv_w(c, 0)
+                rv_call_at(c, c.rt_panic)
+                ctx.patch32(c, ok, rv_encode_b(5, RV_T5, RV_ZERO, c.code_len - ok))
+            } else {
+                ok = c.code_len
+                rv_w(c, 0)
+                rv_call_at(c, c.rt_panic)
+                ctx.patch32(c, ok, rv_encode_b(7, RV_T0, RV_T1, c.code_len - ok))
+                rv_sub(c, RV_T0, RV_T0, RV_T1)
+            }
+            return
+        }
+        rv_sub(c, RV_T0, RV_T0, RV_T1)
+    } else {
+        if chk and sz == 8 {
+            rv_mul(c, RV_T4, RV_T0, RV_T1)
+            if sgn {
+                rv_mulh(c, RV_T5, RV_T0, RV_T1)
+                rv_mv(c, RV_T0, RV_T4)
+                rv_srai(c, RV_T6, RV_T4, 63)
+                ok = c.code_len
+                rv_w(c, 0)
+                rv_call_at(c, c.rt_panic)
+                ctx.patch32(c, ok, rv_encode_b(0, RV_T5, RV_T6, c.code_len - ok))
+            } else {
+                rv_mulhu(c, RV_T5, RV_T0, RV_T1)
+                rv_mv(c, RV_T0, RV_T4)
+                ok = c.code_len
+                rv_w(c, 0)
+                rv_call_at(c, c.rt_panic)
+                ctx.patch32(c, ok, rv_encode_b(0, RV_T5, RV_ZERO, c.code_len - ok))
+            }
+            return
+        }
+        rv_mul(c, RV_T0, RV_T0, RV_T1)
+    }
+    if chk and sz < 8 {
+        rv_mv(c, RV_T4, RV_T0)
+        rv_norm_int(c, RV_T4, ty)
+        ok = c.code_len
+        rv_w(c, 0)
+        rv_call_at(c, c.rt_panic)
+        ctx.patch32(c, ok, rv_encode_b(0, RV_T0, RV_T4, c.code_len - ok))
+    }
+}
+
 private rv_emit_func(*ctx.Ctx c, i64 fid) {
     i64 fb = ir.IB_FN_BASE + fid * 16
     i64 fl = c.ir_buf[fb + 11]
@@ -1104,10 +1189,9 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
                 continue
             }
             bool sgn = types.ty_is_signed(c, ty)
-            if op == ir.OP_ADD       { rv_add(c, RV_T0, RV_T0, RV_T1) }
-            elif op == ir.OP_SUB     { rv_sub(c, RV_T0, RV_T0, RV_T1) }
-            elif op == ir.OP_MUL     { rv_mul(c, RV_T0, RV_T0, RV_T1) }
-            elif op == ir.OP_DIV {
+            if op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL {
+                rv_emit_ovf_arith(c, op, ty, aux)
+            } elif op == ir.OP_DIV {
                 if c.no_checks == 0 {
                     i64 dz_ok = c.code_len
                     rv_w(c, 0) // bne t1, zero, dz_ok

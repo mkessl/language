@@ -32,7 +32,7 @@ After one self-recompilation, all three produce bit-for-bit identical binaries (
 | Target | Status | Notes |
 | --- | --- | --- |
 | `x86_64-linux` | Main | Optimizer, safety checks, threads, C FFI |
-| `arm64-linux`, `riscv64-linux` | Self-hosting | No register allocator, overflow checks, FFI, or threads |
+| `arm64-linux`, `riscv64-linux` | Self-hosting | No register allocator, FFI, or threads |
 | `x86_64-windows` | Partial | Basic code and threads; no file I/O, CLI args, or FFI |
 | `wasm64-wasi` | Partial | Runs on Node; no file I/O, CLI args, threads, or FFI |
 | `*-freestanding` | Minimal | Flat binary or import-free `.wasm`, no OS runtime |

@@ -200,17 +200,21 @@ done
 if command -v qemu-aarch64 >/dev/null 2>&1; then
     qemu-aarch64 "$TMP/core_arm64-linux" > "$TMP/core_a64.out"
     if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_a64.out"; then ok "ARM64 QEMU exact match: tests/core.lang"; else bad "ARM64 QEMU mismatch"; fi
-    "$LANG" build "$TMP/trap_div_by_zero.lang" --target arm64-linux -o "$TMP/div0_a64" >/dev/null
-    set +e; qemu-aarch64 "$TMP/div0_a64" >/dev/null 2>"$TMP/div0_a64.err"; rc=$?; set -e
-    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/div0_a64.err"; then ok "ARM64 QEMU div_by_zero trap"; else bad "ARM64 div0 trap"; fi
+    for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
+        "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
+        set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
+        if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/${tc}_a64.err"; then ok "ARM64 QEMU trap '$tc'"; else bad "ARM64 trap '$tc' (rc=$rc)"; fi
+    done
 fi
 
 if command -v qemu-riscv64 >/dev/null 2>&1; then
     qemu-riscv64 "$TMP/core_riscv64-linux" > "$TMP/core_rv64.out"
     if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_rv64.out"; then ok "RISC-V 64 QEMU exact match: tests/core.lang"; else bad "RV64 QEMU mismatch"; fi
-    "$LANG" build "$TMP/trap_div_by_zero.lang" --target riscv64-linux -o "$TMP/div0_rv64" >/dev/null
-    set +e; qemu-riscv64 "$TMP/div0_rv64" >/dev/null 2>"$TMP/div0_rv64.err"; rc=$?; set -e
-    if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/div0_rv64.err"; then ok "RISC-V 64 QEMU div_by_zero trap"; else bad "RV64 div0 trap"; fi
+    for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
+        "$LANG" build "$TMP/trap_${tc}.lang" --target riscv64-linux -o "$TMP/${tc}_rv64" >/dev/null
+        set +e; qemu-riscv64 "$TMP/${tc}_rv64" >/dev/null 2>"$TMP/${tc}_rv64.err"; rc=$?; set -e
+        if [ "$rc" -ne 0 ] && [ "$rc" -lt 128 ] && grep -qi "panic:" "$TMP/${tc}_rv64.err"; then ok "RISC-V 64 QEMU trap '$tc'"; else bad "RV64 trap '$tc' (rc=$rc)"; fi
+    done
 fi
 
 if command -v node >/dev/null 2>&1; then

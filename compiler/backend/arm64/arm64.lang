@@ -40,6 +40,8 @@ const i64 A64_NE = 1
 const i64 A64_CS = 2
 const i64 A64_CC = 3
 const i64 A64_MI = 4
+const i64 A64_VS = 6
+const i64 A64_VC = 7
 const i64 A64_HI = 8
 const i64 A64_LS = 9
 const i64 A64_GE = 10
@@ -105,8 +107,16 @@ private a64_add_rr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) {
     a64_w(c, 0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
 }
 
+private a64_adds_rr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) {
+    a64_w(c, 0xAB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
 private a64_sub_rr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) {
     a64_w(c, 0xCB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
+}
+
+private a64_subs_rr(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) {
+    a64_w(c, 0xEB000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
 }
 
 private a64_add_imm(*ctx.Ctx c, i64 rd, i64 rn, i64 imm) {
@@ -129,7 +139,10 @@ private a64_add_imm(*ctx.Ctx c, i64 rd, i64 rn, i64 imm) {
     }
 }
 
-private a64_mul(*ctx.Ctx c, i64 rd, i64 rn, i64 rm)  { a64_w(c, 0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_mul(*ctx.Ctx c, i64 rd, i64 rn, i64 rm)   { a64_w(c, 0x9B007C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_smulh(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9B407C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_umulh(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9BC07C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
+private a64_asr63(*ctx.Ctx c, i64 rd, i64 rn)         { a64_w(c, 0x937FFC00 | ((rn & 31) << 5) | (rd & 31)) }
 private a64_sdiv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC00C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
 private a64_udiv(*ctx.Ctx c, i64 rd, i64 rn, i64 rm) { a64_w(c, 0x9AC00800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)) }
 private a64_msub(*ctx.Ctx c, i64 rd, i64 rn, i64 rm, i64 ra) {
@@ -937,6 +950,66 @@ private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
     }
 }
 
+private a64_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
+    bool sgn = types.ty_is_signed(c, ty)
+    i64 sz = types.ty_size(c, ty)
+    bool chk = (c.no_checks == 0 and wrap == 0)
+    i64 ok = 0
+    i64 cc = 0
+    if op == ir.OP_ADD {
+        if chk and sz == 8 {
+            a64_adds_rr(c, A64_X9, A64_X9, A64_X10)
+            ok = a64_b_ph(c)
+            a64_bl_at(c, c.rt_panic)
+            cc = A64_CC
+            if sgn { cc = A64_VC }
+            a64_patch_bcond(c, ok, c.code_len, cc)
+            return
+        }
+        a64_add_rr(c, A64_X9, A64_X9, A64_X10)
+    } elif op == ir.OP_SUB {
+        if chk and sz == 8 {
+            a64_subs_rr(c, A64_X9, A64_X9, A64_X10)
+            ok = a64_b_ph(c)
+            a64_bl_at(c, c.rt_panic)
+            cc = A64_CS
+            if sgn { cc = A64_VC }
+            a64_patch_bcond(c, ok, c.code_len, cc)
+            return
+        }
+        a64_sub_rr(c, A64_X9, A64_X9, A64_X10)
+    } else {
+        if chk and sz == 8 {
+            a64_mul(c, A64_X13, A64_X9, A64_X10)
+            if sgn {
+                a64_smulh(c, A64_X14, A64_X9, A64_X10)
+                a64_mov_rr(c, A64_X9, A64_X13)
+                a64_asr63(c, A64_X13, A64_X13)
+                a64_cmp(c, A64_X14, A64_X13)
+                ok = a64_b_ph(c)
+                a64_bl_at(c, c.rt_panic)
+                a64_patch_bcond(c, ok, c.code_len, A64_EQ)
+            } else {
+                a64_umulh(c, A64_X14, A64_X9, A64_X10)
+                a64_mov_rr(c, A64_X9, A64_X13)
+                ok = a64_cbz_ph(c, A64_X14)
+                a64_bl_at(c, c.rt_panic)
+                a64_patch_cbz(c, ok, c.code_len, A64_X14, false)
+            }
+            return
+        }
+        a64_mul(c, A64_X9, A64_X9, A64_X10)
+    }
+    if chk and sz < 8 {
+        a64_mov_rr(c, A64_X13, A64_X9)
+        a64_norm_int(c, A64_X13, ty)
+        a64_cmp(c, A64_X9, A64_X13)
+        ok = a64_b_ph(c)
+        a64_bl_at(c, c.rt_panic)
+        a64_patch_bcond(c, ok, c.code_len, A64_EQ)
+    }
+}
+
 private a64_emit_func(*ctx.Ctx c, i64 fid) {
     i64 fb = ir.IB_FN_BASE + fid * 16
     i64 fl = c.ir_buf[fb + 11]
@@ -1111,10 +1184,9 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
                 continue
             }
             bool sgn = types.ty_is_signed(c, ty)
-            if op == ir.OP_ADD       { a64_add_rr(c, A64_X9, A64_X9, A64_X10) }
-            elif op == ir.OP_SUB     { a64_sub_rr(c, A64_X9, A64_X9, A64_X10) }
-            elif op == ir.OP_MUL     { a64_mul(c, A64_X9, A64_X9, A64_X10) }
-            elif op == ir.OP_DIV {
+            if op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL {
+                a64_emit_ovf_arith(c, op, ty, aux)
+            } elif op == ir.OP_DIV {
                 if c.no_checks == 0 {
                     i64 dz_ok = a64_cbz_ph(c, A64_X10)
                     a64_bl_at(c, c.rt_panic)
