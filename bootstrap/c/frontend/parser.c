@@ -247,7 +247,8 @@ static Type parse_postfix(Compiler *c, Type t) {
             }
             die(c, "invalid field access");
         }
-        if (c->tk == TK_LBR && (t.kind == TY_SLICE_U8 || t.kind == TY_SLICE_I64)) {
+        if (c->tk == TK_LBR && (t.kind == TY_SLICE_U8 || t.kind == TY_SLICE_I64) &&
+            !(c->pos < c->src_len && c->src[c->pos] == ']')) {
             next_tok(c);
             bool is_i64 = (t.kind == TY_SLICE_I64);
             em_push(c);

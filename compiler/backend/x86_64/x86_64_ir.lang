@@ -693,13 +693,13 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         return
     }
     if bop == ir.BI_FS_READ_FILE {
-        if c.target_os != ctx.OS_LINUX { ctx.fail("fs.read_bytes is only supported on linux targets yet") }
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.read_bytes is not supported on freestanding") }
         xg_load_triple(c, a, b, cv)
         x86_64.x_call_at(c, c.rt_fs_read_file)
         return
     }
     if bop == ir.BI_FS_WRITE_FILE or bop == ir.BI_FS_WRITE_EXEC {
-        if c.target_os != ctx.OS_LINUX { ctx.fail("fs.write_file/write_exec is only supported on linux targets yet") }
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.write_file/write_exec is not supported on freestanding") }
         xg_load_pair(c, ctx.RDI, a, ctx.RSI, b)
         if bop == ir.BI_FS_WRITE_EXEC { x86_64.x_call_at(c, c.rt_fs_write_exec) }
         else                          { x86_64.x_call_at(c, c.rt_fs_write_file) }
@@ -707,13 +707,13 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         return
     }
     if bop == ir.BI_OS_ARGC {
-        if c.target_os != ctx.OS_LINUX { ctx.fail("os.argc is only supported on linux targets yet") }
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.argc is not supported on freestanding") }
         x86_64.x_call_at(c, c.rt_os_argc)
         xg_store_v(c, dst, ctx.RAX)
         return
     }
     if bop == ir.BI_OS_ARG {
-        if c.target_os != ctx.OS_LINUX { ctx.fail("os.arg is only supported on linux targets yet") }
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.arg is not supported on freestanding") }
         xg_load_triple(c, a, b, cv)
         x86_64.x_call_at(c, c.rt_os_arg)
         return
@@ -731,7 +731,7 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         return
     }
     if bop == ir.BI_OS_RUN {
-        if c.target_os != ctx.OS_LINUX { ctx.fail("os.run is only supported on x86_64-linux yet") }
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.run is not supported on freestanding") }
         xg_load_v(c, ctx.RDI, a)
         x86_64.x_call_at(c, c.rt_os_run)
         xg_store_v(c, dst, ctx.RAX)

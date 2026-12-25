@@ -188,12 +188,12 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
 
     // Build .idata in c.g_out[0..]:
     //   2 descriptors (KERNEL32 + null) = 40 bytes
-    //   ILT (11 * 8) = 88 bytes (offset 40)
-    //   IAT (11 * 8) = 88 bytes (offset 128)
-    //   Strings start at offset 216
+    //   ILT (17 * 8) = 136 bytes (offset 40)
+    //   IAT (17 * 8) = 136 bytes (offset 176)
+    //   Strings start at offset 312
     i64 ilt_off = 40
-    i64 iat_off = 128
-    i64 str_off = 216
+    i64 iat_off = 176
+    i64 str_off = 312
 
     // Assemble string pool in c.g_sec[0..]
     i64 cur = 0
@@ -220,6 +220,12 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     pe_add_imp_str(c, 7, idata_rva, str_off, "QueryPerformanceFrequency")
     pe_add_imp_str(c, 8, idata_rva, str_off, "CreateThread")
     pe_add_imp_str(c, 9, idata_rva, str_off, "WaitForSingleObject")
+    pe_add_imp_str(c, 10, idata_rva, str_off, "CreateFileA")
+    pe_add_imp_str(c, 11, idata_rva, str_off, "ReadFile")
+    pe_add_imp_str(c, 12, idata_rva, str_off, "GetFileSizeEx")
+    pe_add_imp_str(c, 13, idata_rva, str_off, "GetCommandLineA")
+    pe_add_imp_str(c, 14, idata_rva, str_off, "CreateProcessA")
+    pe_add_imp_str(c, 15, idata_rva, str_off, "GetExitCodeProcess")
     i64 str_len = c.g_pool[99650]
 
     c.g_out_len = 0
@@ -231,11 +237,11 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     ctx.out_u32(c, idata_rva + iat_off)
     // Descriptor 1: null
     for z in 0..<20 { ctx.out_u8(c, 0) }
-    // ILT (10 entries + null)
-    for s in 0..<10 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    // ILT (16 entries + null)
+    for s in 0..<16 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
-    // IAT (10 entries + null)
-    for s in 0..<10 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    // IAT (16 entries + null)
+    for s in 0..<16 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
     // Strings
     for i in 0..<str_len { ctx.out_u8(c, i64(c.g_sec[i])) }
@@ -292,7 +298,7 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     f_u32(pe, 276, idata_vsz)
     // DataDir[12] = IAT (offset 152 + 112 + 12*8 = 360)
     f_u32(pe, 360, idata_rva + iat_off)
-    f_u32(pe, 364, 88)
+    f_u32(pe, 364, 136)
 
     // 3 Section Headers (40 bytes each at 392..511)
     // Section 0: .text

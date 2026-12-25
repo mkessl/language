@@ -403,7 +403,8 @@ load_graph(*ctx.Ctx c, *mem.Arena arena, ascii entry_path) {
     i64 ilen = i64(entry_path.len)
     i64 last_slash = -1
     for i in 0..<ilen {
-        if i64(u8(entry_path[i])) == 47 { last_slash = i }
+        i64 ch = i64(u8(entry_path[i]))
+        if ch == 47 or ch == 92 { last_slash = i }
     }
     if last_slash >= 0 {
         for i in 0..<last_slash {

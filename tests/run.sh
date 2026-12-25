@@ -241,6 +241,14 @@ if command -v wine >/dev/null 2>&1; then
     "$LANG" build "$ROOT/tests/threads.lang" --target x86_64-windows -o "$TMP/threads.exe" >/dev/null
     WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/threads.exe" >/dev/null 2>&1
     ok "Windows PE32+ live under Wine (core, threads)"
+    "$LANG" build "$ROOT/examples/wc.lang" --target x86_64-windows -o "$TMP/wc.exe" >/dev/null
+    WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/wc.exe" "$ROOT/README.md" 2>/dev/null | tr -d '\r' > "$TMP/wc_win.out"
+    if cmp -s "$TMP/examples_wc_lang.c.out" "$TMP/wc_win.out"; then ok "Windows PE32+ file I/O + CLI args (examples/wc.lang)"; else bad "Windows wc mismatch"; fi
+    "$LANG" build "$ROOT/compiler/main.lang" --target x86_64-windows -o "$TMP/lang.exe" >/dev/null
+    WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/lang.exe" build "$ROOT/compiler/main.lang" -o "$TMP/lang2.exe" >/dev/null 2>&1
+    if cmp -s "$TMP/lang.exe" "$TMP/lang2.exe"; then ok "Windows PE32+ bit-for-bit self-hosting (lang.exe == lang2.exe)"; else bad "Windows self-hosting mismatch"; fi
+    (cd "$TMP" && WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/lang.exe" run "$ROOT/examples/hello.lang" 2>/dev/null | tr -d '\r' > "$TMP/hello_win_run.out")
+    if cmp -s "$TMP/examples_hello_lang.c.out" "$TMP/hello_win_run.out"; then ok "Windows PE32+ lang.exe run (utf32)"; else bad "Windows lang.exe run mismatch"; fi
     "$LANG" build "$TMP/trap_assert_false.lang" --target x86_64-windows -o "$TMP/win_trap.exe" >/dev/null
     set +e; WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/win_trap.exe" >/dev/null 2>"$TMP/win_trap.err"; wrc=$?; set -e
     if [ "$wrc" -ne 0 ] && grep -qi "panic:" "$TMP/win_trap.err"; then ok "Windows PE32+ trap stderr under Wine"; else bad "Windows trap under Wine"; fi
