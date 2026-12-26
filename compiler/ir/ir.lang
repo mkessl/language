@@ -885,7 +885,7 @@ private ir_opt_scev(*ctx.Ctx c, i64 fid) {
         i64 h_lbl = c.ir_buf[hb + 6]
         i64 back = -1
         i64 j = h + 1
-        while j < ic {
+        while j < ic and j <= h + 28 {
             i64 jb = IB_IN_BASE + (is + j) * 8
             if c.ir_buf[jb] == OP_JMP and c.ir_buf[jb + 6] == h_lbl {
                 back = j
@@ -893,7 +893,7 @@ private ir_opt_scev(*ctx.Ctx c, i64 fid) {
             }
             j += 1
         }
-        if back < 0 or back - h > 28 {
+        if back < 0 {
             h += 1
             continue
         }

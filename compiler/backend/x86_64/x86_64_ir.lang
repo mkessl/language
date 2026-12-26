@@ -1196,19 +1196,6 @@ private bool xg_is_fallthrough_lbl(*ctx.Ctx c, i64 is, i64 ic, i64 k, i64 target
     return false
 }
 
-// True if label at k is the target of any backward branch/jump (loop header)
-private bool xg_is_loop_hdr(*ctx.Ctx c, i64 is, i64 ic, i64 k, i64 lbl) {
-    i64 j = k + 1
-    while j < ic {
-        i64 jb = ir.IB_IN_BASE + (is + j) * 8
-        i64 jop = c.ir_buf[jb]
-        if jop == ir.OP_JMP and c.ir_buf[jb + 6] == lbl { return true }
-        if jop == ir.OP_BR and (c.ir_buf[jb + 6] == lbl or c.ir_buf[jb + 7] == lbl) { return true }
-        j += 1
-    }
-    return false
-}
-
 // Align loop header to 16-byte boundary using multi-byte x86-64 NOPs
 private xg_align16(*ctx.Ctx c) {
     i64 rem = c.code_len & 15
@@ -1633,9 +1620,9 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
         }
 
         if op == ir.OP_LABEL {
-            if c.fast_mode == 0 {
+            if c.fast_mode == 0 and c.g_pool[x86_64_ra.RA_LBL_LOOP + aux] != 0 {
                 xg_try_simd_dot(c, is, ic, k, aux)
-                if xg_is_loop_hdr(c, is, ic, k, aux) { xg_align16(c) }
+                xg_align16(c)
             }
             c.g_pool[XG_LBLOFF + aux]  = c.code_len
             c.g_pool[XG_LBLSEEN + aux] = 1
