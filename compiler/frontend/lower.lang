@@ -12,7 +12,7 @@ private i64 loc_find(*ctx.Ctx c, i64 noff, i64 nlen) {
     i64 i = c.g_pool[decl.LS_LOC_CNT] - 1
     while i >= 0 {
         i64 lb = decl.LP_LOC_BASE + i * 8
-        if ctx.span_eq(c, c.g_pool[lb], c.g_pool[lb + 1], noff, nlen) {
+        if c.g_pool[lb + 1] == nlen and ctx.span_eq(c, c.g_pool[lb], nlen, noff, nlen) {
             return i
         }
         i -= 1
@@ -977,21 +977,25 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
 
     i64 tk = c.pos
     // 1. Global built-in functions: print, println, assert
-    if ctx.tok_is_str(c, tk, "println") and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
-        c.pos += 1
-        return low_builtin_print(c, true)
-    }
-    if ctx.tok_is_str(c, tk, "print") and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
-        c.pos += 1
-        return low_builtin_print(c, false)
-    }
-    if ctx.tok_is_str(c, tk, "assert") and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
-        c.pos += 1
-        return low_builtin_assert(c)
+    if c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        if c.tk_len[tk] >= 5 and c.tk_len[tk] <= 7 {
+            if ctx.tok_is_str(c, tk, "println") {
+                c.pos += 1
+                return low_builtin_print(c, true)
+            }
+            if ctx.tok_is_str(c, tk, "print") {
+                c.pos += 1
+                return low_builtin_print(c, false)
+            }
+            if ctx.tok_is_str(c, tk, "assert") {
+                c.pos += 1
+                return low_builtin_assert(c)
+            }
+        }
     }
 
     // 2. Built-in module calls: mem.*, fs.*, os.*, time.*, sync.*
-    if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+    if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT and c.tk_len[tk] >= 2 and c.tk_len[tk] <= 4 {
         if ctx.tok_is_str(c, tk, "mem") or ctx.tok_is_str(c, tk, "fs") or ctx.tok_is_str(c, tk, "os") or ctx.tok_is_str(c, tk, "time") or ctx.tok_is_str(c, tk, "sync") {
             i64 fn_tk = c.pos + 2
             c.pos += 3
@@ -999,18 +1003,18 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
         }
     }
 
-    // 3. Active generic type param cast e.g. T(0) / T(1)
-    i64 bound = types.ty_env_lookup(c, c.tk_off[tk], c.tk_len[tk])
-    if bound >= 0 and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
-        c.pos += 1
-        return low_cast_expr(c, bound)
-    }
-
-    // 4. Primitive cast e.g. i64(x), u8(s[0]), f32(x), ascii(...)
-    i64 prim = types.ty_prim_by_name(c, c.tk_off[tk], c.tk_len[tk])
-    if prim >= 0 and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
-        c.pos += 1
-        return low_cast_expr(c, prim)
+    // 3. Active generic type param cast & 4. Primitive cast e.g. T(0), i64(x), u8(s[0])
+    if c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        i64 bound = types.ty_env_lookup(c, c.tk_off[tk], c.tk_len[tk])
+        if bound >= 0 {
+            c.pos += 1
+            return low_cast_expr(c, bound)
+        }
+        i64 prim = types.ty_prim_by_name(c, c.tk_off[tk], c.tk_len[tk])
+        if prim >= 0 {
+            c.pos += 1
+            return low_cast_expr(c, prim)
+        }
     }
 
     // 5. Local variable?
@@ -1042,66 +1046,76 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
     i64 nlen = c.tk_len[tk]
 
     // 7. Distinct type cast e.g. Meters(42)
-    i64 dt = types.ty_find_distinct(c, noff, nlen, target_mod)
-    if dt >= 0 and c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
-        c.pos += 1
-        return low_cast_expr(c, c.ty_buf[types.TB_DT_BASE + dt * 8 + 5])
+    if c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_LPAREN {
+        i64 dt = types.ty_find_distinct(c, noff, nlen, target_mod)
+        if dt >= 0 {
+            c.pos += 1
+            return low_cast_expr(c, c.ty_buf[types.TB_DT_BASE + dt * 8 + 5])
+        }
     }
 
     // 8. Struct literal: Struct { ... } or Struct<T> { ... }
-    i64 st = types.ty_find_struct(c, noff, nlen, target_mod)
-    if st >= 0 {
-        c.pos += 1
-        i64 st_ty = c.ty_buf[types.TB_ST_BASE + st * 16 + 15]
-        if c.ty_buf[types.TB_ST_BASE + st * 16 + 9] > 0 {
-            i64 saved_tsp = c.g_pool[80022]
-            c.g_pool[80022] = saved_tsp + 16
-            i64 tac = decl.ld_parse_type_args(c)
-            i64 tas = c.g_pool[80021]
-            c.g_pool[80022] = saved_tsp
-            st_ty = decl.ld_inst_struct(c, st, tas, tac)
+    if c.pos + 1 < c.tk_cnt and (c.tk_kind[c.pos + 1] == ctx.TK_LBRACE or c.tk_kind[c.pos + 1] == ctx.TK_LT) {
+        i64 st = types.ty_find_struct(c, noff, nlen, target_mod)
+        if st >= 0 {
+            c.pos += 1
+            i64 st_ty = c.ty_buf[types.TB_ST_BASE + st * 16 + 15]
+            if c.ty_buf[types.TB_ST_BASE + st * 16 + 9] > 0 {
+                i64 saved_tsp = c.g_pool[80022]
+                c.g_pool[80022] = saved_tsp + 16
+                i64 tac = decl.ld_parse_type_args(c)
+                i64 tas = c.g_pool[80021]
+                c.g_pool[80022] = saved_tsp
+                st_ty = decl.ld_inst_struct(c, st, tas, tac)
+            }
+            return low_struct_lit(c, st_ty)
         }
-        return low_struct_lit(c, st_ty)
     }
 
     // 9. Union constructor: Union.Variant(...) or Union<T>.Variant(...)
-    i64 un = types.ty_find_union(c, noff, nlen, target_mod)
-    if un >= 0 {
-        c.pos += 1
-        i64 un_ty = c.ty_buf[types.TB_UN_BASE + un * 16 + 15]
-        if c.ty_buf[types.TB_UN_BASE + un * 16 + 9] > 0 {
-            i64 saved_tsp = c.g_pool[80022]
-            c.g_pool[80022] = saved_tsp + 16
-            i64 tac = decl.ld_parse_type_args(c)
-            i64 tas = c.g_pool[80021]
-            c.g_pool[80022] = saved_tsp
-            un_ty = decl.ld_inst_union(c, un, tas, tac)
+    if c.pos + 1 < c.tk_cnt and (c.tk_kind[c.pos + 1] == ctx.TK_DOT or c.tk_kind[c.pos + 1] == ctx.TK_LT) {
+        i64 un = types.ty_find_union(c, noff, nlen, target_mod)
+        if un >= 0 {
+            c.pos += 1
+            i64 un_ty = c.ty_buf[types.TB_UN_BASE + un * 16 + 15]
+            if c.ty_buf[types.TB_UN_BASE + un * 16 + 9] > 0 {
+                i64 saved_tsp = c.g_pool[80022]
+                c.g_pool[80022] = saved_tsp + 16
+                i64 tac = decl.ld_parse_type_args(c)
+                i64 tas = c.g_pool[80021]
+                c.g_pool[80022] = saved_tsp
+                un_ty = decl.ld_inst_union(c, un, tas, tac)
+            }
+            return low_union_ctor(c, un_ty)
         }
-        return low_union_ctor(c, un_ty)
     }
 
     // 10. Enum variant: Enum.Variant
-    i64 en = types.ty_find_enum(c, noff, nlen, target_mod)
-    if en >= 0 {
-        c.pos += 1
-        decl.ld_expect(c, ctx.TK_DOT)
-        i64 vtk = c.pos
-        c.pos += 1
-        i64 vi = types.ty_find_enum_var(c, en, c.tk_off[vtk], c.tk_len[vtk])
-        if vi < 0 { ctx.fail_cur(c, "unknown enum variant") }
-        i64 en_ty = c.ty_buf[types.TB_EN_BASE + en * 8 + 6]
-        c.g_pool[decl.LS_EXPR_TY] = en_ty
-        return ir.ir_const_i(c, en_ty, c.ty_buf[types.TB_EV_BASE + vi * 4 + 2])
+    if c.pos + 1 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT {
+        i64 en = types.ty_find_enum(c, noff, nlen, target_mod)
+        if en >= 0 {
+            c.pos += 1
+            decl.ld_expect(c, ctx.TK_DOT)
+            i64 vtk = c.pos
+            c.pos += 1
+            i64 vi = types.ty_find_enum_var(c, en, c.tk_off[vtk], c.tk_len[vtk])
+            if vi < 0 { ctx.fail_cur(c, "unknown enum variant") }
+            i64 en_ty = c.ty_buf[types.TB_EN_BASE + en * 8 + 6]
+            c.g_pool[decl.LS_EXPR_TY] = en_ty
+            return ir.ir_const_i(c, en_ty, c.ty_buf[types.TB_EV_BASE + vi * 4 + 2])
+        }
     }
 
     // 11. Constant
-    i64 ci = types.ty_find_const(c, noff, nlen, target_mod)
-    if ci >= 0 {
-        c.pos += 1
-        i64 cb = types.TB_CN_BASE + ci * 8
-        i64 cty = c.ty_buf[cb + 4]
-        c.g_pool[decl.LS_EXPR_TY] = cty
-        return ir.ir_const_i(c, cty, c.ty_buf[cb + 5])
+    if c.pos + 1 >= c.tk_cnt or c.tk_kind[c.pos + 1] != ctx.TK_LPAREN {
+        i64 ci = types.ty_find_const(c, noff, nlen, target_mod)
+        if ci >= 0 {
+            c.pos += 1
+            i64 cb = types.TB_CN_BASE + ci * 8
+            i64 cty = c.ty_buf[cb + 4]
+            c.g_pool[decl.LS_EXPR_TY] = cty
+            return ir.ir_const_i(c, cty, c.ty_buf[cb + 5])
+        }
     }
 
     // 12. Function call (regular, generic, extern)

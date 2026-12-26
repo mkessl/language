@@ -278,7 +278,33 @@ i64 ir_add_ext_sym(*ctx.Ctx c, i64 noff, i64 nlen, i64 lib_idx, i64 fn_id) {
     return n
 }
 
+ir_index_fn(*ctx.Ctx c, i64 fid) {
+    i64 fb = IB_FN_BASE + fid * 16
+    i64 slot = ctx.span_hash(c, c.ir_buf[fb], c.ir_buf[fb + 1], c.ir_buf[fb + 2]) & 8191
+    for p in 0..<8192 {
+        i64 idx = 8192 + ((slot + p) & 8191)
+        if c.sym_ht[idx] == 0 {
+            c.sym_ht[idx] = fid + 1
+            return
+        }
+    }
+}
+
 i64 ir_find_fn(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 slot = ctx.span_hash(c, noff, nlen, target_mod) & 8191
+    for p in 0..<8192 {
+        i64 ent = c.sym_ht[8192 + ((slot + p) & 8191)]
+        if ent == 0 { return -1 }
+        i64 fid = ent - 1
+        i64 fb = IB_FN_BASE + fid * 16
+        if (c.ir_buf[fb + 11] & 8) != 0 { continue }
+        if c.ir_buf[fb + 2] == target_mod and ctx.span_eq(c, c.ir_buf[fb], c.ir_buf[fb + 1], noff, nlen) {
+            if c.ir_buf[fb + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail_cur(c, "private function accessed from another module")
+            }
+            return fid
+        }
+    }
     i64 n = c.ir_buf[IB_FN_CNT]
     for i in 0..<n {
         i64 fb = IB_FN_BASE + i * 16

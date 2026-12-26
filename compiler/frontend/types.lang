@@ -246,19 +246,37 @@ i64 ty_result(*ctx.Ctx c, i64 ok_ty, i64 err_ty) {
 }
 
 i64 ty_prim_by_name(*ctx.Ctx c, i64 off, i64 len) {
-    if ctx.span_eq_str(c, off, len, "i8")    { return T_I8 }
-    if ctx.span_eq_str(c, off, len, "i16")   { return T_I16 }
-    if ctx.span_eq_str(c, off, len, "i32")   { return T_I32 }
-    if ctx.span_eq_str(c, off, len, "i64")   { return T_I64 }
-    if ctx.span_eq_str(c, off, len, "u8")    { return T_U8 }
-    if ctx.span_eq_str(c, off, len, "u16")   { return T_U16 }
-    if ctx.span_eq_str(c, off, len, "u32")   { return T_U32 }
-    if ctx.span_eq_str(c, off, len, "u64")   { return T_U64 }
-    if ctx.span_eq_str(c, off, len, "f32")   { return T_F32 }
-    if ctx.span_eq_str(c, off, len, "f64")   { return T_F64 }
-    if ctx.span_eq_str(c, off, len, "bool")  { return T_BOOL }
-    if ctx.span_eq_str(c, off, len, "ascii") { return T_ASCII }
-    if ctx.span_eq_str(c, off, len, "utf32") { return T_UTF32 }
+    if len < 2 or len > 5 { return -1 }
+    i64 ch0 = i64(c.src[off])
+    if len == 2 {
+        i64 ch1 = i64(c.src[off + 1])
+        if ch1 == 56 {
+            if ch0 == 105 { return T_I8 }
+            if ch0 == 117 { return T_U8 }
+        }
+        return -1
+    }
+    if len == 3 {
+        if ch0 == 105 {
+            if ctx.span_eq_str(c, off, 3, "i64") { return T_I64 }
+            if ctx.span_eq_str(c, off, 3, "i32") { return T_I32 }
+            if ctx.span_eq_str(c, off, 3, "i16") { return T_I16 }
+        } elif ch0 == 117 {
+            if ctx.span_eq_str(c, off, 3, "u64") { return T_U64 }
+            if ctx.span_eq_str(c, off, 3, "u32") { return T_U32 }
+            if ctx.span_eq_str(c, off, 3, "u16") { return T_U16 }
+        } elif ch0 == 102 {
+            if ctx.span_eq_str(c, off, 3, "f64") { return T_F64 }
+            if ctx.span_eq_str(c, off, 3, "f32") { return T_F32 }
+        }
+        return -1
+    }
+    if len == 4 {
+        if ch0 == 98 and ctx.span_eq_str(c, off, 4, "bool") { return T_BOOL }
+        return -1
+    }
+    if ch0 == 97  and ctx.span_eq_str(c, off, 5, "ascii") { return T_ASCII }
+    if ch0 == 117 and ctx.span_eq_str(c, off, 5, "utf32") { return T_UTF32 }
     return -1
 }
 
@@ -321,10 +339,35 @@ i64 ty_find_struct_inst(*ctx.Ctx c, i64 orig_id, i64 ta_start, i64 ta_cnt) {
     return -1
 }
 
+ty_index_field(*ctx.Ctx c, i64 st_id, i64 fi) {
+    i64 fb = TB_FL_BASE + fi * 4
+    i64 slot = ctx.span_hash(c, c.ty_buf[fb], c.ty_buf[fb + 1], st_id) & 8191
+    for p in 0..<8192 {
+        i64 idx = 16384 + ((slot + p) & 8191)
+        if c.sym_ht[idx] == 0 {
+            c.sym_ht[idx] = fi + 1
+            return
+        }
+    }
+}
+
 i64 ty_find_field(*ctx.Ctx c, i64 st_id, i64 noff, i64 nlen) {
     i64 sb = TB_ST_BASE + st_id * 16
     i64 fstart = c.ty_buf[sb + 4]
     i64 fc = c.ty_buf[sb + 5]
+    i64 fend = fstart + fc
+    i64 slot = ctx.span_hash(c, noff, nlen, st_id) & 8191
+    for p in 0..<8192 {
+        i64 ent = c.sym_ht[16384 + ((slot + p) & 8191)]
+        if ent == 0 { return -1 }
+        i64 fi = ent - 1
+        if fi >= fstart and fi < fend {
+            i64 fb = TB_FL_BASE + fi * 4
+            if ctx.span_eq(c, c.ty_buf[fb], c.ty_buf[fb + 1], noff, nlen) {
+                return fi
+            }
+        }
+    }
     for i in 0..<fc {
         i64 fb = TB_FL_BASE + (fstart + i) * 4
         if ctx.span_eq(c, c.ty_buf[fb], c.ty_buf[fb + 1], noff, nlen) {
@@ -441,7 +484,32 @@ i64 ty_find_distinct(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
     return -1
 }
 
+ty_index_const(*ctx.Ctx c, i64 id) {
+    i64 b = TB_CN_BASE + id * 8
+    i64 slot = ctx.span_hash(c, c.ty_buf[b], c.ty_buf[b + 1], c.ty_buf[b + 2]) & 8191
+    for p in 0..<8192 {
+        i64 idx = (slot + p) & 8191
+        if c.sym_ht[idx] == 0 {
+            c.sym_ht[idx] = id + 1
+            return
+        }
+    }
+}
+
 i64 ty_find_const(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
+    i64 slot = ctx.span_hash(c, noff, nlen, target_mod) & 8191
+    for p in 0..<8192 {
+        i64 ent = c.sym_ht[(slot + p) & 8191]
+        if ent == 0 { return -1 }
+        i64 id = ent - 1
+        i64 b = TB_CN_BASE + id * 8
+        if c.ty_buf[b + 2] == target_mod and ctx.span_eq(c, c.ty_buf[b], c.ty_buf[b + 1], noff, nlen) {
+            if c.ty_buf[b + 3] != 0 and target_mod != c.cur_mod {
+                ctx.fail_cur(c, "private const accessed from another module")
+            }
+            return id
+        }
+    }
     i64 n = c.ty_buf[TB_CN_CNT]
     for i in 0..<n {
         i64 b = TB_CN_BASE + i * 8
@@ -471,6 +539,7 @@ ty_finish_struct_layout(*ctx.Ctx c, i64 st_id) {
         off = ty_align_up(off, fal)
         c.ty_buf[fb + 3] = off
         off += fsz
+        ty_index_field(c, st_id, fstart + i)
     }
     i64 total = ty_align_up(off, max_al)
     c.ty_buf[sb + 6] = total

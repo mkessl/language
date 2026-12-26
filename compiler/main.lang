@@ -104,6 +104,7 @@ private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
     c.if_ep      = mem.alloc_i64(arena, 2048)
 
     c.phase_t   = mem.alloc_i64(arena, 8)
+    c.sym_ht    = mem.alloc_i64(arena, 24576)
     c.g_pool    = mem.alloc_i64(arena, 524288)
     c.g_out     = mem.alloc_bytes(arena, 524288)
     c.g_sec     = mem.alloc_bytes(arena, 262144)
@@ -136,6 +137,14 @@ private detect_host_target(*ctx.Ctx c, *mem.Arena arena) {
     if i64(self_bin.len) >= 2 and i64(self_bin[0]) == 77 and i64(self_bin[1]) == 90 {
         c.target_arch = ctx.ARCH_X86_64
         c.target_os   = ctx.OS_WINDOWS
+        return
+    }
+    if i64(self_bin.len) >= 20 and i64(self_bin[0]) == 127 and i64(self_bin[1]) == 69 {
+        i64 em0 = i64(self_bin[18]) + i64(self_bin[19]) * 256
+        c.target_os = ctx.OS_LINUX
+        if em0 == 183   { c.target_arch = ctx.ARCH_ARM64 }
+        elif em0 == 243 { c.target_arch = ctx.ARCH_RISCV64 }
+        else            { c.target_arch = ctx.ARCH_X86_64 }
         return
     }
     []u8 hdr = fs.read_bytes(arena, "/proc/self/exe")

@@ -257,6 +257,7 @@ struct Ctx {
     i64   show_time
     i64   dump_ir
     []i64 phase_t
+    []i64 sym_ht
     []i64 g_pool
     []u8  g_out
     i64   g_out_len
@@ -280,6 +281,14 @@ bool span_eq(*Ctx c, i64 off1, i64 len1, i64 off2, i64 len2) {
     return true
 }
 
+i64 span_hash(*Ctx c, i64 off, i64 len, i64 tag) {
+    i64 h = (tag & 268435455) * 17 + len
+    for i in 0..<len {
+        h = ((h & 268435455) * 33) ^ i64(c.src[off + i])
+    }
+    return h
+}
+
 bool span_eq_str(*Ctx c, i64 off, i64 len, ascii lit) {
     if len != i64(lit.len) { return false }
     for i in 0..<len {
@@ -298,15 +307,25 @@ e8(*Ctx c, i64 b) {
 }
 
 e32(*Ctx c, i64 v) {
-    e8(c, v & 255)
-    e8(c, (v >> 8) & 255)
-    e8(c, (v >> 16) & 255)
-    e8(c, (v >> 24) & 255)
+    i64 p = c.code_len
+    c.code[p]     = u8(v & 255)
+    c.code[p + 1] = u8((v >> 8) & 255)
+    c.code[p + 2] = u8((v >> 16) & 255)
+    c.code[p + 3] = u8((v >> 24) & 255)
+    c.code_len = p + 4
 }
 
 e64(*Ctx c, i64 v) {
-    e32(c, v & 0xFFFFFFFF)
-    e32(c, (v >> 32) & 0xFFFFFFFF)
+    i64 p = c.code_len
+    c.code[p]     = u8(v & 255)
+    c.code[p + 1] = u8((v >> 8) & 255)
+    c.code[p + 2] = u8((v >> 16) & 255)
+    c.code[p + 3] = u8((v >> 24) & 255)
+    c.code[p + 4] = u8((v >> 32) & 255)
+    c.code[p + 5] = u8((v >> 40) & 255)
+    c.code[p + 6] = u8((v >> 48) & 255)
+    c.code[p + 7] = u8((v >> 56) & 255)
+    c.code_len = p + 8
 }
 
 patch32(*Ctx c, i64 off, i64 v) {

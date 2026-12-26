@@ -5,11 +5,65 @@ import mem
 import fs
 
 private bool is_ident_start(i64 ch) {
-    return (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95
 }
 
-private bool is_ident_char(i64 ch) {
-    return is_ident_start(ch) or (ch >= 48 and ch <= 57)
+private i64 lex_keyword(*ctx.Ctx c, i64 so, i64 ln) {
+    if ln < 2 or ln > 8 { return ctx.TK_IDENT }
+    i64 ch0 = i64(c.src[so])
+    if ln == 2 {
+        i64 ch1 = i64(c.src[so + 1])
+        if ch0 == 105 {
+            if ch1 == 102 { return ctx.TK_IF }
+            if ch1 == 110 { return ctx.TK_IN }
+        } elif ch0 == 111 and ch1 == 114 {
+            return ctx.TK_OR
+        }
+        return ctx.TK_IDENT
+    }
+    if ln == 3 {
+        if ch0 == 102 and ctx.span_eq_str(c, so, 3, "for") { return ctx.TK_FOR }
+        if ch0 == 97  and ctx.span_eq_str(c, so, 3, "and") { return ctx.TK_AND }
+        return ctx.TK_IDENT
+    }
+    if ln == 4 {
+        if ch0 == 101 {
+            if ctx.span_eq_str(c, so, 4, "elif") { return ctx.TK_ELIF }
+            if ctx.span_eq_str(c, so, 4, "else") { return ctx.TK_ELSE }
+            if ctx.span_eq_str(c, so, 4, "enum") { return ctx.TK_ENUM }
+        } elif ch0 == 116 {
+            if ctx.span_eq_str(c, so, 4, "true") { return ctx.TK_TRUE }
+            if ctx.span_eq_str(c, so, 4, "type") { return ctx.TK_TYPE }
+        } elif ch0 == 110 and ctx.span_eq_str(c, so, 4, "none") {
+            return ctx.TK_NONE
+        }
+        return ctx.TK_IDENT
+    }
+    if ln == 5 {
+        if ch0 == 99  and ctx.span_eq_str(c, so, 5, "const") { return ctx.TK_CONST }
+        if ch0 == 119 and ctx.span_eq_str(c, so, 5, "while") { return ctx.TK_WHILE }
+        if ch0 == 98  and ctx.span_eq_str(c, so, 5, "break") { return ctx.TK_BREAK }
+        if ch0 == 102 and ctx.span_eq_str(c, so, 5, "false") { return ctx.TK_FALSE }
+        if ch0 == 117 and ctx.span_eq_str(c, so, 5, "union") { return ctx.TK_UNION }
+        if ch0 == 100 and ctx.span_eq_str(c, so, 5, "defer") { return ctx.TK_DEFER }
+        return ctx.TK_IDENT
+    }
+    if ln == 6 {
+        if ch0 == 105 and ctx.span_eq_str(c, so, 6, "import") { return ctx.TK_IMPORT }
+        if ch0 == 115 {
+            if ctx.span_eq_str(c, so, 6, "struct") { return ctx.TK_STRUCT }
+            if ctx.span_eq_str(c, so, 6, "switch") { return ctx.TK_SWITCH }
+        }
+        if ch0 == 114 and ctx.span_eq_str(c, so, 6, "return") { return ctx.TK_RETURN }
+        if ch0 == 101 and ctx.span_eq_str(c, so, 6, "extern") { return ctx.TK_EXTERN }
+        return ctx.TK_IDENT
+    }
+    if ln == 7 {
+        if ch0 == 112 and ctx.span_eq_str(c, so, 7, "private") { return ctx.TK_PRIVATE }
+        return ctx.TK_IDENT
+    }
+    if ch0 == 99 and ctx.span_eq_str(c, so, 8, "continue") { return ctx.TK_CONTINUE }
+    return ctx.TK_IDENT
 }
 
 private bool is_builtin_mod(*ctx.Ctx c, i64 off, i64 len) {
@@ -81,12 +135,140 @@ private i64 lex_char(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
     return i
 }
 
+private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
+    i64 ch = i64(c.src[i])
+    // Fast path for frequent single-char delimiters that never start multi-char tokens
+    i64 sk = 0
+    if ch == 40      { sk = ctx.TK_LPAREN }
+    elif ch == 41    { sk = ctx.TK_RPAREN }
+    elif ch == 44    { sk = ctx.TK_COMMA }
+    elif ch == 91    { sk = ctx.TK_LBRACKET }
+    elif ch == 93    { sk = ctx.TK_RBRACKET }
+    elif ch == 123   { sk = ctx.TK_LBRACE }
+    elif ch == 125   { sk = ctx.TK_RBRACE }
+    elif ch == 38    { sk = ctx.TK_AMP }
+    elif ch == 124   { sk = ctx.TK_PIPE }
+    elif ch == 94    { sk = ctx.TK_CARET }
+    elif ch == 37    { sk = ctx.TK_PERCENT }
+    elif ch == 126   { sk = ctx.TK_TILDE }
+    if sk != 0 {
+        add_tok(c, sk, i, 1, 0, mod_id)
+        return i + 1
+    }
+
+    i64 ch1 = 0
+    if i + 1 < end_off { ch1 = i64(c.src[i + 1]) }
+    i64 k = ctx.TK_EOF
+    i64 ln = 1
+
+    if ch == 46 {
+        if ch1 == 46 {
+            if i + 2 < end_off and i64(c.src[i + 2]) == 60 {
+                k = ctx.TK_DOTDOT_LT
+                ln = 3
+            } else {
+                k = ctx.TK_DOTDOT
+                ln = 2
+            }
+        } else {
+            k = ctx.TK_DOT
+        }
+    } elif ch == 61 {
+        if ch1 == 61 {
+            k = ctx.TK_EQ
+            ln = 2
+        } else {
+            k = ctx.TK_ASSIGN
+        }
+    } elif ch == 43 {
+        if ch1 == 61 {
+            k = ctx.TK_PLUS_EQ
+            ln = 2
+        } elif ch1 == 37 {
+            k = ctx.TK_PLUS_WRAP
+            ln = 2
+        } else {
+            k = ctx.TK_PLUS
+        }
+    } elif ch == 45 {
+        if ch1 == 61 {
+            k = ctx.TK_MINUS_EQ
+            ln = 2
+        } elif ch1 == 37 {
+            k = ctx.TK_MINUS_WRAP
+            ln = 2
+        } else {
+            k = ctx.TK_MINUS
+        }
+    } elif ch == 42 {
+        if ch1 == 61 {
+            k = ctx.TK_STAR_EQ
+            ln = 2
+        } elif ch1 == 37 {
+            k = ctx.TK_STAR_WRAP
+            ln = 2
+        } else {
+            k = ctx.TK_STAR
+        }
+    } elif ch == 60 {
+        if ch1 == 61 {
+            k = ctx.TK_LE
+            ln = 2
+        } elif ch1 == 60 {
+            k = ctx.TK_SHL
+            ln = 2
+        } else {
+            k = ctx.TK_LT
+        }
+    } elif ch == 62 {
+        if ch1 == 61 {
+            k = ctx.TK_GE
+            ln = 2
+        } elif ch1 == 62 {
+            k = ctx.TK_SHR
+            ln = 2
+        } else {
+            k = ctx.TK_GT
+        }
+    } elif ch == 33 {
+        if ch1 == 61 {
+            k = ctx.TK_NE
+            ln = 2
+        } else {
+            k = ctx.TK_BANG
+        }
+    } elif ch == 47 {
+        if ch1 == 61 {
+            k = ctx.TK_SLASH_EQ
+            ln = 2
+        } else {
+            k = ctx.TK_SLASH
+        }
+    } elif ch == 63 {
+        if ch1 == 63 {
+            k = ctx.TK_QQ
+            ln = 2
+        } else {
+            k = ctx.TK_QUESTION
+        }
+    } else {
+        ctx.fail_off(c, mod_id, i, "unexpected character in source")
+    }
+    add_tok(c, k, i, ln, 0, mod_id)
+    return i + ln
+}
+
 private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
     i64 i = start_off
     while i < end_off {
         i64 ch = i64(c.src[i])
         if ch == 32 or ch == 9 or ch == 13 {
             i += 1
+            while i < end_off {
+                i64 w = i64(c.src[i])
+                if w == 32 or w == 9 or w == 13 { i += 1 }
+                else { break }
+            }
             continue
         }
         if ch == 10 {
@@ -197,148 +379,22 @@ private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
         }
         if is_ident_start(ch) {
             i64 so = i
-            while i < end_off and is_ident_char(i64(c.src[i])) {
-                i += 1
+            i += 1
+            while i < end_off {
+                i64 ic = i64(c.src[i])
+                if (ic >= 97 and ic <= 122) or (ic >= 65 and ic <= 90) or (ic >= 48 and ic <= 57) or ic == 95 {
+                    i += 1
+                } else {
+                    break
+                }
             }
             i64 ln = i - so
-            i64 kind = ctx.TK_IDENT
-            if ctx.span_eq_str(c, so, ln, "import")         { kind = ctx.TK_IMPORT }
-            elif ctx.span_eq_str(c, so, ln, "const")        { kind = ctx.TK_CONST }
-            elif ctx.span_eq_str(c, so, ln, "struct")       { kind = ctx.TK_STRUCT }
-            elif ctx.span_eq_str(c, so, ln, "enum")         { kind = ctx.TK_ENUM }
-            elif ctx.span_eq_str(c, so, ln, "private")      { kind = ctx.TK_PRIVATE }
-            elif ctx.span_eq_str(c, so, ln, "if")           { kind = ctx.TK_IF }
-            elif ctx.span_eq_str(c, so, ln, "elif")         { kind = ctx.TK_ELIF }
-            elif ctx.span_eq_str(c, so, ln, "else")         { kind = ctx.TK_ELSE }
-            elif ctx.span_eq_str(c, so, ln, "while")        { kind = ctx.TK_WHILE }
-            elif ctx.span_eq_str(c, so, ln, "for")          { kind = ctx.TK_FOR }
-            elif ctx.span_eq_str(c, so, ln, "in")           { kind = ctx.TK_IN }
-            elif ctx.span_eq_str(c, so, ln, "break")        { kind = ctx.TK_BREAK }
-            elif ctx.span_eq_str(c, so, ln, "continue")     { kind = ctx.TK_CONTINUE }
-            elif ctx.span_eq_str(c, so, ln, "return")       { kind = ctx.TK_RETURN }
-            elif ctx.span_eq_str(c, so, ln, "and")          { kind = ctx.TK_AND }
-            elif ctx.span_eq_str(c, so, ln, "or")           { kind = ctx.TK_OR }
-            elif ctx.span_eq_str(c, so, ln, "true")         { kind = ctx.TK_TRUE }
-            elif ctx.span_eq_str(c, so, ln, "false")        { kind = ctx.TK_FALSE }
-            elif ctx.span_eq_str(c, so, ln, "extern")       { kind = ctx.TK_EXTERN }
-            elif ctx.span_eq_str(c, so, ln, "type")         { kind = ctx.TK_TYPE }
-            elif ctx.span_eq_str(c, so, ln, "union")        { kind = ctx.TK_UNION }
-            elif ctx.span_eq_str(c, so, ln, "switch")       { kind = ctx.TK_SWITCH }
-            elif ctx.span_eq_str(c, so, ln, "none")         { kind = ctx.TK_NONE }
-            elif ctx.span_eq_str(c, so, ln, "defer")        { kind = ctx.TK_DEFER }
+            i64 kind = lex_keyword(c, so, ln)
             add_tok(c, kind, so, ln, 0, mod_id)
             continue
         }
 
-        i64 ch1 = 0
-        if i + 1 < end_off { ch1 = i64(c.src[i + 1]) }
-        if ch == 46 and ch1 == 46 and i + 2 < end_off and i64(c.src[i + 2]) == 60 {
-            add_tok(c, ctx.TK_DOTDOT_LT, i, 3, 0, mod_id)
-            i += 3
-            continue
-        }
-        if ch == 46 and ch1 == 46 {
-            add_tok(c, ctx.TK_DOTDOT, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 43 and ch1 == 37 {
-            add_tok(c, ctx.TK_PLUS_WRAP, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 45 and ch1 == 37 {
-            add_tok(c, ctx.TK_MINUS_WRAP, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 42 and ch1 == 37 {
-            add_tok(c, ctx.TK_STAR_WRAP, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 42 and ch1 == 61 {
-            add_tok(c, ctx.TK_STAR_EQ, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 47 and ch1 == 61 {
-            add_tok(c, ctx.TK_SLASH_EQ, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 63 and ch1 == 63 {
-            add_tok(c, ctx.TK_QQ, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 43 and ch1 == 61 {
-            add_tok(c, ctx.TK_PLUS_EQ, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 45 and ch1 == 61 {
-            add_tok(c, ctx.TK_MINUS_EQ, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 61 and ch1 == 61 {
-            add_tok(c, ctx.TK_EQ, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 33 and ch1 == 61 {
-            add_tok(c, ctx.TK_NE, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 60 and ch1 == 61 {
-            add_tok(c, ctx.TK_LE, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 62 and ch1 == 61 {
-            add_tok(c, ctx.TK_GE, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 60 and ch1 == 60 {
-            add_tok(c, ctx.TK_SHL, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-        if ch == 62 and ch1 == 62 {
-            add_tok(c, ctx.TK_SHR, i, 2, 0, mod_id)
-            i += 2
-            continue
-        }
-
-        i64 k = ctx.TK_EOF
-        if ch == 43    { k = ctx.TK_PLUS }
-        elif ch == 45  { k = ctx.TK_MINUS }
-        elif ch == 42  { k = ctx.TK_STAR }
-        elif ch == 47  { k = ctx.TK_SLASH }
-        elif ch == 37  { k = ctx.TK_PERCENT }
-        elif ch == 38  { k = ctx.TK_AMP }
-        elif ch == 124 { k = ctx.TK_PIPE }
-        elif ch == 94  { k = ctx.TK_CARET }
-        elif ch == 126 { k = ctx.TK_TILDE }
-        elif ch == 33  { k = ctx.TK_BANG }
-        elif ch == 61  { k = ctx.TK_ASSIGN }
-        elif ch == 60  { k = ctx.TK_LT }
-        elif ch == 62  { k = ctx.TK_GT }
-        elif ch == 46  { k = ctx.TK_DOT }
-        elif ch == 44  { k = ctx.TK_COMMA }
-        elif ch == 40  { k = ctx.TK_LPAREN }
-        elif ch == 41  { k = ctx.TK_RPAREN }
-        elif ch == 123 { k = ctx.TK_LBRACE }
-        elif ch == 125 { k = ctx.TK_RBRACE }
-        elif ch == 91  { k = ctx.TK_LBRACKET }
-        elif ch == 93  { k = ctx.TK_RBRACKET }
-        elif ch == 63  { k = ctx.TK_QUESTION }
-        else { ctx.fail_off(c, mod_id, i, "unexpected character in source") }
-        add_tok(c, k, i, 1, 0, mod_id)
-        i += 1
+        i = lex_punct(c, i, end_off, mod_id)
     }
     add_tok(c, ctx.TK_NL, end_off, 0, 0, mod_id)
 }
