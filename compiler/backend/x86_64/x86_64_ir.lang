@@ -1633,8 +1633,10 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
         }
 
         if op == ir.OP_LABEL {
-            xg_try_simd_dot(c, is, ic, k, aux)
-            if xg_is_loop_hdr(c, is, ic, k, aux) { xg_align16(c) }
+            if c.fast_mode == 0 {
+                xg_try_simd_dot(c, is, ic, k, aux)
+                if xg_is_loop_hdr(c, is, ic, k, aux) { xg_align16(c) }
+            }
             c.g_pool[XG_LBLOFF + aux]  = c.code_len
             c.g_pool[XG_LBLSEEN + aux] = 1
             k += 1
@@ -1942,7 +1944,7 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
                 i64 ra = xg_as_reg(c, a, ctx.RAX)
                 x86_64.x_test_rr(c, ra, ra)
             }
-            if !is_flt {
+            if !is_flt and c.fast_mode == 0 {
                 i64 cmov_end = xg_try_cmov_if(c, is, ic, k, cc)
                 if cmov_end > k {
                     k = cmov_end

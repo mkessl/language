@@ -282,6 +282,13 @@ if command -v wine >/dev/null 2>&1; then
 fi
 
 echo "=== 5. Fuzzer ==="
+"$LANG" build "$ROOT/tests/core.lang" -O0 -o "$TMP/core_o0" >/dev/null
+"$TMP/core_o0" > "$TMP/core_o0.out"
+if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_o0.out"; then ok "-O0 fast compile (tests/core.lang)"; else bad "-O0 tests/core.lang mismatch"; fi
+"$LANG" build "$ROOT/compiler/main.lang" -O0 -o "$TMP/lang_o0" >/dev/null
+"$TMP/lang_o0" build "$ROOT/examples/wc.lang" -O0 -o "$TMP/wc_o0" >/dev/null
+"$TMP/wc_o0" "$ROOT/README.md" > "$TMP/wc_o0.out"
+if cmp -s "$TMP/examples_wc_lang.c.out" "$TMP/wc_o0.out"; then ok "-O0 self-compiled compiler (examples/wc.lang)"; else bad "-O0 self-compiled wc mismatch"; fi
 "$LANG" build "$ROOT/tests/fuzz.lang" -o "$TMP/fuzz" >/dev/null
 "$TMP/fuzz" "$LANG" "$ROOT/tests" 150 300
 ok "native .lang differential + crash fuzzer"

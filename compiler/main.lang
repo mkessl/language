@@ -1,8 +1,8 @@
 // CLI entry point.
 //
 // Commands:
-//   lang run <file.lang> [--asm f.asm] [--ir] [--time] [--no-checks]
-//   lang build <file.lang> [-o out] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]
+//   lang run <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks]
+//   lang build <file.lang> [-o out] [-O0|-O2] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]
 //   lang check <file.lang>
 //   lang gpu <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]
 //   lang asm <file.asm> [-o out]
@@ -103,6 +103,7 @@ private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
     c.cnt_target = mem.alloc_i64(arena, 256)
     c.if_ep      = mem.alloc_i64(arena, 2048)
 
+    c.phase_t   = mem.alloc_i64(arena, 8)
     c.g_pool    = mem.alloc_i64(arena, 524288)
     c.g_out     = mem.alloc_bytes(arena, 524288)
     c.g_sec     = mem.alloc_bytes(arena, 262144)
@@ -150,10 +151,23 @@ private detect_host_target(*ctx.Ctx c, *mem.Arena arena) {
     }
 }
 
+private u64 mark_phase(*ctx.Ctx c, i64 idx, u64 prev) {
+    u64 now = time.now_ns()
+    c.phase_t[idx] = i64((now - prev) / 1000)
+    return now
+}
+
+private print_phase_times(*ctx.Ctx c, u64 t0) {
+    u64 total = (time.now_ns() - t0) / 1000
+    println("compile time (us):", total)
+    println("  lex:", c.phase_t[0], "decl:", c.phase_t[1], "lower:", c.phase_t[2])
+    println("  opt:", c.phase_t[3], "codegen:", c.phase_t[4], "emit:", c.phase_t[5])
+}
+
 private print_usage() {
     println("Usage: lang <command> [options]")
-    println("  lang run   <file.lang> [--asm f.asm] [--ir] [--time] [--no-checks]")
-    println("  lang build <file.lang> [-o out] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]")
+    println("  lang run   <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks]")
+    println("  lang build <file.lang> [-o out] [-O0|-O2] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]")
     println("  lang check <file.lang>")
     println("  lang gpu   <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]")
     println("  lang asm   <file.asm> [-o out]")
@@ -244,11 +258,16 @@ main() {
             c.show_time = 1
         } elif fl == "--no-checks" {
             c.no_checks = 1
+        } elif fl == "-O0" {
+            c.fast_mode = 1
+        } elif fl == "-O2" {
+            c.fast_mode = 0
         }
         ai += 1
     }
 
     u64 t0 = time.now_ns()
+    u64 tp = t0
 
     if mode == 4 {
         if i64(out_path.len) == 0 { out_path = "a.out" }
@@ -258,6 +277,7 @@ main() {
     }
 
     lexer.load_graph(&c, &arena, in_path)
+    tp = mark_phase(&c, 0, tp)
 
     if mode == 3 {
         if i64(out_path.len) == 0 {
@@ -282,8 +302,13 @@ main() {
     }
 
     decl.ld_pass1_decls(&c)
+    tp = mark_phase(&c, 1, tp)
     lower.low_compile_all(&c)
-    opt.ir_opt_full(&c)
+    tp = mark_phase(&c, 2, tp)
+    if c.fast_mode == 0 {
+        opt.ir_opt_full(&c)
+    }
+    tp = mark_phase(&c, 3, tp)
 
     if c.dump_ir != 0 {
         ir.ir_dump_all(&c)
@@ -291,7 +316,9 @@ main() {
 
     if mode == 2 {
         x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+        tp = mark_phase(&c, 4, tp)
         println("OK:", in_path, "(modules:", c.mod_cnt, ", funcs:", c.ir_buf[ir.IB_FN_CNT], ", code bytes:", c.code_len, ")")
+        if c.show_time != 0 { print_phase_times(&c, t0) }
         mem.arena_destroy(&arena)
         return
     }
@@ -301,16 +328,17 @@ main() {
         if c.target_os == ctx.OS_WINDOWS { run_bin = "lang_run.exe" }
         if c.target_arch == ctx.ARCH_ARM64 {
             arm64.arm64_compile_and_emit(&c, &arena, run_bin)
+            tp = mark_phase(&c, 4, tp)
         } elif c.target_arch == ctx.ARCH_RISCV64 {
             riscv64.rv64_compile_and_emit(&c, &arena, run_bin)
+            tp = mark_phase(&c, 4, tp)
         } else {
             x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+            tp = mark_phase(&c, 4, tp)
             format.fmt_emit_binary(&c, &arena, run_bin)
+            tp = mark_phase(&c, 5, tp)
         }
-        if c.show_time != 0 {
-            u64 dt_us = (time.now_ns() - t0) / 1000
-            println("compile time (us):", dt_us)
-        }
+        if c.show_time != 0 { print_phase_times(&c, t0) }
         i64 rc = os.run(run_bin)
         mem.arena_destroy(&arena)
         if rc != 0 { os.exit(rc) }
@@ -320,17 +348,19 @@ main() {
     if i64(out_path.len) == 0 { out_path = "a.out" }
     if c.target_arch == ctx.ARCH_WASM64 {
         wasm64.wasm64_compile_and_emit(&c, out_path)
+        tp = mark_phase(&c, 4, tp)
     } elif c.target_arch == ctx.ARCH_ARM64 {
         arm64.arm64_compile_and_emit(&c, &arena, out_path)
+        tp = mark_phase(&c, 4, tp)
     } elif c.target_arch == ctx.ARCH_RISCV64 {
         riscv64.rv64_compile_and_emit(&c, &arena, out_path)
+        tp = mark_phase(&c, 4, tp)
     } else {
         x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+        tp = mark_phase(&c, 4, tp)
         format.fmt_emit_binary(&c, &arena, out_path)
+        tp = mark_phase(&c, 5, tp)
     }
-    if c.show_time != 0 {
-        u64 dt_us = (time.now_ns() - t0) / 1000
-        println("compile time (us):", dt_us)
-    }
+    if c.show_time != 0 { print_phase_times(&c, t0) }
     mem.arena_destroy(&arena)
 }

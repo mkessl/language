@@ -251,10 +251,12 @@ struct Ctx {
 
     // Extended compiler state: flags, target, GPU/IR/tools scratch pools
     i64   no_checks
+    i64   fast_mode
     i64   target_arch
     i64   target_os
     i64   show_time
     i64   dump_ir
+    []i64 phase_t
     []i64 g_pool
     []u8  g_out
     i64   g_out_len

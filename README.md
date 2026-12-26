@@ -15,7 +15,7 @@ Requires Linux (`x86_64` builds without a C compiler; `arm64` and `riscv64` use 
 ./build/lang gpu examples/gpu.lang --backend spirv -o kernel.spv
 ```
 
-Run `./build.sh test` for bootstrap verification and the test suite (uses `qemu`, `node`, and `wine` if installed).
+Pass `-O0` for fast unoptimized builds (`-O2` is the default). Run `./build.sh test` for bootstrap verification and the test suite (uses `qemu`, `node`, and `wine` if installed).
 
 ## Bootstrap
 
