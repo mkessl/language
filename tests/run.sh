@@ -261,6 +261,23 @@ fi
 if command -v node >/dev/null 2>&1; then
     node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['t']});WebAssembly.instantiate(fs.readFileSync('$TMP/core_wasm64-wasi'),w.getImportObject()).then(r=>w.start(r.instance));" >/dev/null 2>&1
     ok "WASM64 live on Node (tests/core.lang)"
+    cat > "$TMP/wasi_args.lang" << 'EOF'
+import mem
+import os
+main() {
+    mem.Arena a = mem.arena_create(65536)
+    assert(os.argc() == 3)
+    ascii a0 = os.arg(&a, 0)
+    ascii a1 = os.arg(&a, 1)
+    ascii a2 = os.arg(&a, 2)
+    ascii a3 = os.arg(&a, 3)
+    assert(a0 == "prog" and a1 == "hello" and a2 == "42" and a3.len == 0)
+    println(a1, a2)
+}
+EOF
+    "$LANG" build "$TMP/wasi_args.lang" --target wasm64-wasi -o "$TMP/wasi_args.wasm" >/dev/null
+    wasi_out="$(node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['prog','hello','42']});WebAssembly.instantiate(fs.readFileSync('$TMP/wasi_args.wasm'),w.getImportObject()).then(r=>w.start(r.instance));" 2>/dev/null)"
+    if [ "$wasi_out" = "hello 42" ]; then ok "WASM64 WASI CLI args (os.argc/os.arg)"; else bad "WASM64 WASI args mismatch: $wasi_out"; fi
 fi
 if "$LANG" check "$ROOT/compiler/main.lang" >/dev/null; then ok "fast lang check (compiler/main.lang)"; else bad "lang check failed"; fi
 

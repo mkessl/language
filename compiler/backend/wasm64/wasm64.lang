@@ -528,6 +528,150 @@ private w_build_rt_funcs(*ctx.Ctx c, i64 rt_base, bool is_wasi, i64 main_widx) {
         wb_call(c, 1) // proc_exit(0)
     }
     w_finish_body(c, 9, s9)
+    w_build_rt_os(c, is_wasi)
+}
+
+private w_build_rt_os(*ctx.Ctx c, bool is_wasi) {
+    // Body 10: rt_os_argc() -> i64
+    i64 s10 = c.code_len
+    wb_uleb(c, 0)
+    if is_wasi {
+        wb_i32(c, 32)
+        wb_i32(c, 36)
+        wb_call(c, 3) // args_sizes_get
+        wb_u8(c, 0x1A)
+        wb_i64(c, 32)
+        wb_u8(c, 0x35) // i64.load32_u
+        wb_memarg(c, 2, 0)
+    } else {
+        wb_i64(c, 0)
+    }
+    w_finish_body(c, 10, s10)
+
+    // Body 11: rt_os_arg(0: dst, 1: arena, 2: idx); locals: 3=argc, 4=bufsz, 5=ptrs, 6=sptr, 7=len, 8=used
+    i64 s11 = c.code_len
+    if is_wasi {
+        wb_uleb(c, 1)
+        wb_uleb(c, 6)
+        wb_u8(c, 0x7E)
+        // args_sizes_get(32, 36)
+        wb_i32(c, 32)
+        wb_i32(c, 36)
+        wb_call(c, 3)
+        wb_u8(c, 0x1A)
+        wb_i64(c, 32)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_lset(c, 3)
+        wb_i64(c, 36)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_lset(c, 4)
+        // if idx >= argc (unsigned) -> store (0, 0) and return
+        wb_lget(c, 2)
+        wb_lget(c, 3)
+        wb_u8(c, 0x5A) // i64.ge_u
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 0)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        // Bump-allocate argc*4 + bufsz bytes from arena
+        wb_lget(c, 1)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 8)
+        wb_i64(c, 7)
+        wb_u8(c, 0x7C)
+        wb_i64(c, -8)
+        wb_u8(c, 0x83)
+        wb_lset(c, 8)
+        wb_lget(c, 1)
+        wb_lget(c, 8)
+        wb_lget(c, 3)
+        wb_i64(c, 4)
+        wb_u8(c, 0x7E)
+        wb_lget(c, 4)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+        wb_lget(c, 1)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+        wb_lget(c, 8)
+        wb_u8(c, 0x7C)
+        wb_lset(c, 5)
+        // args_get(i32(ptrs), i32(ptrs + argc*4))
+        wb_lget(c, 5)
+        wb_u8(c, 0xA7)
+        wb_lget(c, 5)
+        wb_lget(c, 3)
+        wb_i64(c, 4)
+        wb_u8(c, 0x7E)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0xA7)
+        wb_call(c, 4)
+        wb_u8(c, 0x1A)
+        // sptr = load32_u(ptrs + idx*4)
+        wb_lget(c, 5)
+        wb_lget(c, 2)
+        wb_i64(c, 4)
+        wb_u8(c, 0x7E)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_lset(c, 6)
+        // len = strlen(sptr)
+        wb_i64(c, 0)
+        wb_lset(c, 7)
+        wb_u8(c, 0x02)
+        wb_u8(c, 0x40)
+        wb_u8(c, 0x03)
+        wb_u8(c, 0x40)
+        wb_lget(c, 6)
+        wb_lget(c, 7)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0x31) // i64.load8_u
+        wb_memarg(c, 0, 0)
+        wb_u8(c, 0x50) // i64.eqz
+        wb_u8(c, 0x0D)
+        wb_uleb(c, 1)
+        wb_lget(c, 7)
+        wb_i64(c, 1)
+        wb_u8(c, 0x7C)
+        wb_lset(c, 7)
+        wb_u8(c, 0x0C)
+        wb_uleb(c, 0)
+        wb_u8(c, 0x0B)
+        wb_u8(c, 0x0B)
+        // dst = { ptr: sptr, len: len }
+        wb_lget(c, 0)
+        wb_lget(c, 6)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 0)
+        wb_lget(c, 0)
+        wb_lget(c, 7)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+    } else {
+        wb_uleb(c, 0)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 0)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+    }
+    w_finish_body(c, 11, s11)
 }
 
 // ===== SSA IR -> Wasm64 Instruction Emitter (PC Dispatch Loop per Function) =====
@@ -1018,6 +1162,14 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
                 } elif bop == ir.BI_TIME_NOW_NS {
                     wb_call(c, rt_base + 8)
                     wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_OS_ARGC {
+                    wb_call(c, rt_base + 10)
+                    wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_OS_ARG {
+                    wb_lget(c, vbase + a)
+                    wb_lget(c, vbase + bv)
+                    wb_lget(c, vbase + c.ir_buf[b + 5])
+                    wb_call(c, rt_base + 11)
                 } elif bop == ir.BI_OS_EXIT {
                     wb_lget(c, vbase + a)
                     wb_u8(c, 0xA7)
@@ -1095,7 +1247,7 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
 wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     bool is_wasi = (c.target_os == ctx.OS_WASI)
     i64 rt_base = 0
-    if is_wasi { rt_base = 3 }
+    if is_wasi { rt_base = 5 }
 
     // Count active user IR functions and assign Wasm function indices
     i64 fn_cnt = c.ir_buf[ir.IB_FN_CNT]
@@ -1104,8 +1256,8 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
         if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
-            c.g_pool[WP_FN_WIDX + fid] = rt_base + 10 + ucnt
-            c.g_pool[WP_FN_TIDX + fid] = 10 + ucnt
+            c.g_pool[WP_FN_WIDX + fid] = rt_base + 12 + ucnt
+            c.g_pool[WP_FN_TIDX + fid] = 11 + ucnt
             ucnt += 1
         }
     }
@@ -1114,7 +1266,7 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     // Build all bodies into c.code[0..]
     c.code_len = 0
     w_build_rt_funcs(c, rt_base, is_wasi, main_widx)
-    i64 body_i = 10
+    i64 body_i = 12
     for fid in 0..<fn_cnt {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
@@ -1133,9 +1285,9 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     ctx.out_u8(c, 109)
     ctx.out_u32(c, 1)
 
-    // Section 1: Type Section (10 fixed types + ucnt user types)
+    // Section 1: Type Section (11 fixed types + ucnt user types)
     ws_reset(c)
-    ws_uleb(c, 10 + ucnt)
+    ws_uleb(c, 11 + ucnt)
     // Type 0: (i32,i32,i32,i32)->(i32) [fd_write]
     ws_u8(c, 0x60)
     ws_uleb(c, 4)
@@ -1194,9 +1346,19 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     ws_u8(c, 0x60)
     ws_uleb(c, 0)
     ws_uleb(c, 0)
-    // Type 9: ()->() spare
+    // Type 9: (i32,i32)->(i32) [args_sizes_get, args_get]
     ws_u8(c, 0x60)
-    ws_uleb(c, 0)
+    ws_uleb(c, 2)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    // Type 10: (i64,i64,i64)->() [rt_os_arg]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 3)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
     ws_uleb(c, 0)
 
     for fid in 0..<fn_cnt {
@@ -1223,7 +1385,7 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     // Section 2: Import Section (WASI only)
     if is_wasi {
         ws_reset(c)
-        ws_uleb(c, 3)
+        ws_uleb(c, 5)
         ws_str(c, "wasi_snapshot_preview1")
         ws_str(c, "fd_write")
         ws_u8(c, 0)
@@ -1236,23 +1398,33 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
         ws_str(c, "clock_time_get")
         ws_u8(c, 0)
         ws_uleb(c, 2)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "args_sizes_get")
+        ws_u8(c, 0)
+        ws_uleb(c, 9)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "args_get")
+        ws_u8(c, 0)
+        ws_uleb(c, 9)
         wo_flush_sec(c, 2)
     }
 
-    // Section 3: Function Section (10 runtime + ucnt user)
+    // Section 3: Function Section (12 runtime + ucnt user)
     ws_reset(c)
-    ws_uleb(c, 10 + ucnt)
-    ws_uleb(c, 3) // rt_write
-    ws_uleb(c, 4) // rt_print_u64
-    ws_uleb(c, 4) // rt_print_i64
-    ws_uleb(c, 4) // rt_print_bool
-    ws_uleb(c, 4) // rt_print_f64
-    ws_uleb(c, 5) // rt_str_eq
-    ws_uleb(c, 3) // rt_arena_create
-    ws_uleb(c, 6) // rt_arena_alloc
-    ws_uleb(c, 7) // rt_time_now_ns
-    ws_uleb(c, 8) // _start
-    for i in 0..<ucnt { ws_uleb(c, 10 + i) }
+    ws_uleb(c, 12 + ucnt)
+    ws_uleb(c, 3)  // rt_write
+    ws_uleb(c, 4)  // rt_print_u64
+    ws_uleb(c, 4)  // rt_print_i64
+    ws_uleb(c, 4)  // rt_print_bool
+    ws_uleb(c, 4)  // rt_print_f64
+    ws_uleb(c, 5)  // rt_str_eq
+    ws_uleb(c, 3)  // rt_arena_create
+    ws_uleb(c, 6)  // rt_arena_alloc
+    ws_uleb(c, 7)  // rt_time_now_ns
+    ws_uleb(c, 8)  // _start
+    ws_uleb(c, 7)  // rt_os_argc
+    ws_uleb(c, 10) // rt_os_arg
+    for i in 0..<ucnt { ws_uleb(c, 11 + i) }
     wo_flush_sec(c, 3)
 
     // Section 5: Memory Section (memory64 flag = 0x04, initial = 64 pages = 4 MiB)
@@ -1289,7 +1461,7 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     wo_flush_sec(c, 7)
 
     // Section 10: Code Section (stream directly into c.g_out to support large programs)
-    i64 total_bodies = 10 + ucnt
+    i64 total_bodies = 12 + ucnt
     // Measure payload length first
     ws_reset(c)
     ws_uleb(c, total_bodies)
