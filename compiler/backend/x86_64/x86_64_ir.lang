@@ -871,9 +871,19 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         return
     }
     if bop == ir.BI_ARENA_RESET {
-        i64 ra = xg_as_reg(c, a, ctx.RAX)
-        x86_64.x_mov_ri(c, ctx.RCX, 0)
-        x86_64.x_store(c, ra, 8, ctx.RCX, 8)
+        i64 ra = xg_as_reg(c, a, ctx.RDX)
+        if ra == ctx.RDI {
+            x86_64.x_mov_rr(c, ctx.RDX, ctx.RDI)
+            ra = ctx.RDX
+        }
+        x86_64.x_push(c, ctx.RDI)
+        x86_64.x_load(c, ctx.RDI, ra, 0, 8)
+        x86_64.x_load(c, ctx.RCX, ra, 8, 8)
+        x86_64.x_mov_ri(c, ctx.RAX, 0)
+        x86_64.x_store(c, ra, 8, ctx.RAX, 8)
+        ctx.e8(c, 243)
+        ctx.e8(c, 170)
+        x86_64.x_pop(c, ctx.RDI)
         return
     }
     if bop == ir.BI_ARENA_DESTROY {

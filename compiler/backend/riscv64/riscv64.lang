@@ -620,24 +620,6 @@ private rv_emit_runtime(*ctx.Ctx c) {
     rv_add(c, RV_T4, RV_T4, RV_T1)
     rv_store(c, RV_A0, 0, RV_T4, 8)
     rv_store(c, RV_A0, 8, RV_A2, 8)
-    // Zero-fill 8 bytes at a time, then 1-byte tail
-    rv_li(c, RV_T5, 8)
-    i64 z8_lp = c.code_len
-    i64 z8_dn = c.code_len
-    rv_w(c, 0) // bltu t0, t5, z8_dn
-    rv_store(c, RV_T4, 0, RV_ZERO, 8)
-    rv_addi(c, RV_T4, RV_T4, 8)
-    rv_addi(c, RV_T0, RV_T0, -8)
-    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, z8_lp)
-    ctx.patch32(c, z8_dn, rv_encode_b(6, RV_T0, RV_T5, c.code_len - z8_dn))
-    i64 z1_lp = c.code_len
-    i64 z1_dn = c.code_len
-    rv_w(c, 0) // beq t0, zero, z1_dn
-    rv_store(c, RV_T4, 0, RV_ZERO, 1)
-    rv_addi(c, RV_T4, RV_T4, 1)
-    rv_addi(c, RV_T0, RV_T0, -1)
-    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, z1_lp)
-    ctx.patch32(c, z1_dn, rv_encode_b(0, RV_T0, RV_ZERO, c.code_len - z1_dn))
     rv_ret(c)
 
     // __rt_arena_create(a0=dst_arena, a1=cap)
@@ -1006,8 +988,27 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
         rv_load_v(c, RV_A1, bv)
         rv_call_at(c, c.rt_arena_create)
     } elif bop == ir.BI_ARENA_RESET {
-        rv_load_v(c, RV_T0, a)
-        rv_store(c, RV_T0, 8, RV_ZERO, 8)
+        rv_load_v(c, RV_T1, a)
+        rv_load(c, RV_T4, RV_T1, 0, 8, false)
+        rv_load(c, RV_T0, RV_T1, 8, 8, false)
+        rv_store(c, RV_T1, 8, RV_ZERO, 8)
+        rv_li(c, RV_T5, 8)
+        i64 rz8_lp = c.code_len
+        i64 rz8_dn = c.code_len
+        rv_w(c, 0) // bltu t0, t5, rz8_dn
+        rv_store(c, RV_T4, 0, RV_ZERO, 8)
+        rv_addi(c, RV_T4, RV_T4, 8)
+        rv_addi(c, RV_T0, RV_T0, -8)
+        rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, rz8_lp)
+        ctx.patch32(c, rz8_dn, rv_encode_b(6, RV_T0, RV_T5, c.code_len - rz8_dn))
+        i64 rz1_lp = c.code_len
+        i64 rz1_dn = c.code_len
+        rv_w(c, 0) // beq t0, zero, rz1_dn
+        rv_store(c, RV_T4, 0, RV_ZERO, 1)
+        rv_addi(c, RV_T4, RV_T4, 1)
+        rv_addi(c, RV_T0, RV_T0, -1)
+        rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, rz1_lp)
+        ctx.patch32(c, rz1_dn, rv_encode_b(0, RV_T0, RV_ZERO, c.code_len - rz1_dn))
     } elif bop == ir.BI_ARENA_DESTROY {
         rv_load_v(c, RV_A0, a)
         rv_call_at(c, c.rt_arena_destroy)

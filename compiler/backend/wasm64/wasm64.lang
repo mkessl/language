@@ -500,13 +500,6 @@ private w_build_rt_funcs(*ctx.Ctx c, i64 rt_base, bool is_wasi, i64 main_widx) {
     wb_lget(c, 2)
     wb_u8(c, 0x37)
     wb_memarg(c, 3, 8)
-    // Zero-initialize allocated arena bytes (memory.fill 0)
-    wb_lget(c, 6)
-    wb_i32(c, 0)
-    wb_lget(c, 4)
-    wb_u8(c, 0xFC)
-    wb_uleb(c, 11)
-    wb_u8(c, 0)
     w_finish_body(c, 7, s7)
 
     // Body 8: rt_time_now_ns() -> i64
@@ -996,6 +989,17 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
                     wb_lget(c, vbase + bv)
                     wb_call(c, rt_base + 6)
                 } elif bop == ir.BI_ARENA_RESET {
+                    // Zero [base .. base + old_pos) before resetting pos to 0
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0x29)
+                    wb_memarg(c, 3, 0)
+                    wb_i32(c, 0)
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0x29)
+                    wb_memarg(c, 3, 8)
+                    wb_u8(c, 0xFC)
+                    wb_uleb(c, 11)
+                    wb_u8(c, 0)
                     wb_lget(c, vbase + a)
                     wb_i64(c, 0)
                     wb_u8(c, 0x37)

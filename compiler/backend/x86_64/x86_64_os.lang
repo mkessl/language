@@ -114,13 +114,6 @@ private emit_shared_x64_helpers(*ctx.Ctx c) {
     x86_64.x_add_rr(c, ctx.RAX, ctx.R9)
     x86_64.x_store(c, ctx.RDI, 0, ctx.RAX, 8)
     x86_64.x_store(c, ctx.RDI, 8, ctx.RDX, 8)
-    x86_64.x_push(c, ctx.RDI)
-    x86_64.x_mov_rr(c, ctx.RDI, ctx.RAX)
-    x86_64.x_mov_rr(c, ctx.RCX, ctx.R8)
-    x86_64.x_mov_ri(c, ctx.RAX, 0)
-    ctx.e8(c, 243)
-    ctx.e8(c, 170)
-    x86_64.x_pop(c, ctx.RDI)
     x86_64.x_ret(c)
 
     // __rt_print_f64(rdi=bits)
