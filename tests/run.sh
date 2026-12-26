@@ -262,6 +262,7 @@ if command -v node >/dev/null 2>&1; then
     node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['t']});WebAssembly.instantiate(fs.readFileSync('$TMP/core_wasm64-wasi'),w.getImportObject()).then(r=>w.start(r.instance));" >/dev/null 2>&1
     ok "WASM64 live on Node (tests/core.lang)"
 fi
+if "$LANG" check "$ROOT/compiler/main.lang" >/dev/null; then ok "fast lang check (compiler/main.lang)"; else bad "lang check failed"; fi
 
 if command -v wine >/dev/null 2>&1; then
     WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/core_x86_64-windows" >/dev/null 2>&1

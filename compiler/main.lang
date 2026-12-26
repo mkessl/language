@@ -305,6 +305,15 @@ main() {
     tp = mark_phase(&c, 1, tp)
     lower.low_compile_all(&c)
     tp = mark_phase(&c, 2, tp)
+
+    if mode == 2 {
+        if c.dump_ir != 0 { ir.ir_dump_all(&c) }
+        println("OK:", in_path, "(modules:", c.mod_cnt, ", funcs:", c.ir_buf[ir.IB_FN_CNT], ", ir:", c.ir_buf[ir.IB_INST_CNT], ")")
+        if c.show_time != 0 { print_phase_times(&c, t0) }
+        mem.arena_destroy(&arena)
+        return
+    }
+
     if c.fast_mode == 0 {
         opt.ir_opt_full(&c)
     }
@@ -312,15 +321,6 @@ main() {
 
     if c.dump_ir != 0 {
         ir.ir_dump_all(&c)
-    }
-
-    if mode == 2 {
-        x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
-        tp = mark_phase(&c, 4, tp)
-        println("OK:", in_path, "(modules:", c.mod_cnt, ", funcs:", c.ir_buf[ir.IB_FN_CNT], ", code bytes:", c.code_len, ")")
-        if c.show_time != 0 { print_phase_times(&c, t0) }
-        mem.arena_destroy(&arena)
-        return
     }
 
     if mode == 1 {
