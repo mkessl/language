@@ -159,53 +159,9 @@ struct Ctx {
     []u8  rodata
     i64   ro_len
 
-    // Module-scoped constants & enums
-    []i64 cn_off
-    []i64 cn_len
-    []i64 cn_mod
-    []i64 cn_val
-    []i64 cn_priv
-    i64   cn_cnt
-
-    // Module-scoped structs and fields
-    []i64 st_off
-    []i64 st_len
-    []i64 st_mod
-    []i64 st_size
-    []i64 st_fstart
-    []i64 st_fcount
-    []i64 st_priv
-    i64   st_cnt
-    []i64 fl_off
-    []i64 fl_len
-    []i64 fl_ty
-    []i64 fl_byte_off
-    i64   fl_cnt
-
-    // Module-scoped functions and parameter types
-    []i64 fn_off
-    []i64 fn_len
-    []i64 fn_mod
-    []i64 fn_ret
-    []i64 fn_pstart
-    []i64 fn_pcount
+    // Function code offsets and entry point
     []i64 fn_code_off
-    []i64 fn_tok_pos
-    []i64 fn_priv
-    i64   fn_cnt
     i64   main_fn_id
-    []i64 pm_ty
-    i64   pm_cnt
-
-    // Current function frame & locals
-    []i64 lc_off
-    []i64 lc_len
-    []i64 lc_ty
-    []i64 lc_rbp
-    i64   lc_cnt
-    i64   frame_sz
-    i64   cur_ret_ty
-    i64   sret_rbp
 
     // Relocation fixup tables
     []i64 cf_patch
@@ -217,14 +173,6 @@ struct Ctx {
     []i64 bf_patch
     []i64 bf_off
     i64   bf_cnt
-
-    // Control-flow patch stacks
-    []i64 brk_patch
-    i64   brk_cnt
-    []i64 cnt_target
-    i64   loop_depth
-    []i64 if_ep
-    i64   if_cnt
 
     // Runtime helper entry offsets
     i64 rt_start
@@ -263,9 +211,7 @@ struct Ctx {
     i64   g_out_len
     []u8  g_sec
     []i64 ir_buf
-    i64   ir_len
     []i64 ty_buf
-    i64   ty_cnt
 }
 
 fail(ascii msg) {

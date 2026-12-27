@@ -57,40 +57,7 @@ private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
     c.rodata    = mem.alloc_bytes(arena, 524288)
     c.ro_len    = 1
 
-    c.cn_off    = mem.alloc_i64(arena, 4096)
-    c.cn_len    = mem.alloc_i64(arena, 4096)
-    c.cn_mod    = mem.alloc_i64(arena, 4096)
-    c.cn_val    = mem.alloc_i64(arena, 4096)
-    c.cn_priv   = mem.alloc_i64(arena, 4096)
-
-    c.st_off    = mem.alloc_i64(arena, 512)
-    c.st_len    = mem.alloc_i64(arena, 512)
-    c.st_mod    = mem.alloc_i64(arena, 512)
-    c.st_size   = mem.alloc_i64(arena, 512)
-    c.st_fstart = mem.alloc_i64(arena, 512)
-    c.st_fcount = mem.alloc_i64(arena, 512)
-    c.st_priv   = mem.alloc_i64(arena, 512)
-
-    c.fl_off      = mem.alloc_i64(arena, 4096)
-    c.fl_len      = mem.alloc_i64(arena, 4096)
-    c.fl_ty       = mem.alloc_i64(arena, 4096)
-    c.fl_byte_off = mem.alloc_i64(arena, 4096)
-
-    c.fn_off      = mem.alloc_i64(arena, 4096)
-    c.fn_len      = mem.alloc_i64(arena, 4096)
-    c.fn_mod      = mem.alloc_i64(arena, 4096)
-    c.fn_ret      = mem.alloc_i64(arena, 4096)
-    c.fn_pstart   = mem.alloc_i64(arena, 4096)
-    c.fn_pcount   = mem.alloc_i64(arena, 4096)
     c.fn_code_off = mem.alloc_i64(arena, 4096)
-    c.fn_tok_pos  = mem.alloc_i64(arena, 4096)
-    c.fn_priv     = mem.alloc_i64(arena, 4096)
-    c.pm_ty       = mem.alloc_i64(arena, 16384)
-
-    c.lc_off    = mem.alloc_i64(arena, 1024)
-    c.lc_len    = mem.alloc_i64(arena, 1024)
-    c.lc_ty     = mem.alloc_i64(arena, 1024)
-    c.lc_rbp    = mem.alloc_i64(arena, 1024)
 
     c.cf_patch  = mem.alloc_i64(arena, 65536)
     c.cf_fn     = mem.alloc_i64(arena, 65536)
@@ -98,10 +65,6 @@ private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
     c.rf_ro     = mem.alloc_i64(arena, 16384)
     c.bf_patch  = mem.alloc_i64(arena, 1024)
     c.bf_off    = mem.alloc_i64(arena, 1024)
-
-    c.brk_patch  = mem.alloc_i64(arena, 2048)
-    c.cnt_target = mem.alloc_i64(arena, 256)
-    c.if_ep      = mem.alloc_i64(arena, 2048)
 
     c.phase_t   = mem.alloc_i64(arena, 8)
     c.sym_ht    = mem.alloc_i64(arena, 24576)
