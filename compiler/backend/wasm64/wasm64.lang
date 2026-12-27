@@ -532,6 +532,7 @@ private w_build_rt_funcs(*ctx.Ctx c, i64 rt_base, bool is_wasi, i64 main_widx) {
     }
     w_finish_body(c, 9, s9)
     w_build_rt_os(c, is_wasi)
+    w_build_rt_fs(c, rt_base, is_wasi)
 }
 
 private w_build_rt_os(*ctx.Ctx c, bool is_wasi) {
@@ -675,6 +676,317 @@ private w_build_rt_os(*ctx.Ctx c, bool is_wasi) {
         wb_memarg(c, 3, 8)
     }
     w_finish_body(c, 11, s11)
+}
+
+private w_emit_strip_slash(*ctx.Ctx c, i64 lp, i64 ll) {
+    // If plen > 0 and load8_u(pptr) == '/' (47): pptr += 1, plen -= 1
+    wb_lget(c, ll)
+    wb_i64(c, 0)
+    wb_u8(c, 0x55) // i64.gt_s
+    wb_u8(c, 0x04) // if
+    wb_u8(c, 0x40)
+    wb_lget(c, lp)
+    wb_u8(c, 0x31) // i64.load8_u
+    wb_memarg(c, 0, 0)
+    wb_i64(c, 47)
+    wb_u8(c, 0x51) // i64.eq
+    wb_u8(c, 0x04)
+    wb_u8(c, 0x40)
+    wb_lget(c, lp)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7C)
+    wb_lset(c, lp)
+    wb_lget(c, ll)
+    wb_i64(c, 1)
+    wb_u8(c, 0x7D)
+    wb_lset(c, ll)
+    wb_u8(c, 0x0B)
+    wb_u8(c, 0x0B)
+}
+
+private w_build_rt_fs(*ctx.Ctx c, i64 rt_base, bool is_wasi) {
+    // Body 12: rt_fs_read_file(0: dst, 1: arena, 2: path) -> ()
+    // Locals: 3=pptr, 4=plen, 5=fd, 6=fsize, 7=nread, 8=bufptr, 9=off
+    i64 s12 = c.code_len
+    if is_wasi {
+        wb_uleb(c, 1)
+        wb_uleb(c, 7)
+        wb_u8(c, 0x7E)
+        // Zero dst slice first
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 0)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+        // pptr = path.ptr, plen = path.len
+        wb_lget(c, 2)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+        wb_lset(c, 3)
+        wb_lget(c, 2)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 8)
+        wb_lset(c, 4)
+        w_emit_strip_slash(c, 3, 4)
+        // if plen == 0 -> return
+        wb_lget(c, 4)
+        wb_u8(c, 0x50)
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        // path_open(dirfd=3, dirflags=1, pptr, plen, oflags=0, rights=0x200022, 0, 0, &fd@32)
+        wb_i32(c, 3)
+        wb_i32(c, 1)
+        wb_lget(c, 3)
+        wb_u8(c, 0xA7)
+        wb_lget(c, 4)
+        wb_u8(c, 0xA7)
+        wb_i32(c, 0)
+        wb_i64(c, 0x200022)
+        wb_i64(c, 0)
+        wb_i32(c, 0)
+        wb_i32(c, 32)
+        wb_call(c, 5)
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        // fd = load32_u(32)
+        wb_i64(c, 32)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_lset(c, 5)
+        // fd_filestat_get(i32(fd), 64)
+        wb_lget(c, 5)
+        wb_u8(c, 0xA7)
+        wb_i32(c, 64)
+        wb_call(c, 8)
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_lget(c, 5)
+        wb_u8(c, 0xA7)
+        wb_call(c, 7)
+        wb_u8(c, 0x1A)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        // fsize = load64(96) (filestat.size at 64 + 32)
+        wb_i64(c, 96)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+        wb_lset(c, 6)
+        // rt_arena_alloc(dst, arena, fsize, 1)
+        wb_lget(c, 0)
+        wb_lget(c, 1)
+        wb_lget(c, 6)
+        wb_i64(c, 1)
+        wb_call(c, rt_base + 7)
+        wb_lget(c, 0)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+        wb_lset(c, 8)
+        wb_i64(c, 0)
+        wb_lset(c, 9)
+        // Read loop until off >= fsize or EOF/error
+        wb_u8(c, 0x02)
+        wb_u8(c, 0x40)
+        wb_u8(c, 0x03)
+        wb_u8(c, 0x40)
+        wb_lget(c, 9)
+        wb_lget(c, 6)
+        wb_u8(c, 0x5A) // i64.ge_u
+        wb_u8(c, 0x0D)
+        wb_uleb(c, 1)
+        // iov[0] = { i32(bufptr + off), i32(fsize - off) }
+        wb_i64(c, 0)
+        wb_lget(c, 8)
+        wb_lget(c, 9)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0xA7)
+        wb_u8(c, 0x36)
+        wb_memarg(c, 2, 0)
+        wb_i64(c, 4)
+        wb_lget(c, 6)
+        wb_lget(c, 9)
+        wb_u8(c, 0x7D)
+        wb_u8(c, 0xA7)
+        wb_u8(c, 0x36)
+        wb_memarg(c, 2, 0)
+        // fd_read(i32(fd), 0, 1, 16)
+        wb_lget(c, 5)
+        wb_u8(c, 0xA7)
+        wb_i32(c, 0)
+        wb_i32(c, 1)
+        wb_i32(c, 16)
+        wb_call(c, 6)
+        wb_u8(c, 0x0D) // br_if 1 on errno != 0
+        wb_uleb(c, 1)
+        wb_i64(c, 16)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_ltee(c, 7)
+        wb_u8(c, 0x50) // nread == 0 -> EOF
+        wb_u8(c, 0x0D)
+        wb_uleb(c, 1)
+        wb_lget(c, 9)
+        wb_lget(c, 7)
+        wb_u8(c, 0x7C)
+        wb_lset(c, 9)
+        wb_u8(c, 0x0C)
+        wb_uleb(c, 0)
+        wb_u8(c, 0x0B)
+        wb_u8(c, 0x0B)
+        // dst.len = off; fd_close(fd)
+        wb_lget(c, 0)
+        wb_lget(c, 9)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+        wb_lget(c, 5)
+        wb_u8(c, 0xA7)
+        wb_call(c, 7)
+        wb_u8(c, 0x1A)
+    } else {
+        wb_uleb(c, 0)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 0)
+        wb_lget(c, 0)
+        wb_i64(c, 0)
+        wb_u8(c, 0x37)
+        wb_memarg(c, 3, 8)
+    }
+    w_finish_body(c, 12, s12)
+
+    // Body 13: rt_fs_write_file(0: path, 1: data) -> i64 (bool)
+    // Locals: 2=pptr, 3=plen, 4=dptr, 5=dlen, 6=fd, 7=off, 8=nw
+    i64 s13 = c.code_len
+    if is_wasi {
+        wb_uleb(c, 1)
+        wb_uleb(c, 7)
+        wb_u8(c, 0x7E)
+        wb_lget(c, 0)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+        wb_lset(c, 2)
+        wb_lget(c, 0)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 8)
+        wb_lset(c, 3)
+        wb_lget(c, 1)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 0)
+        wb_lset(c, 4)
+        wb_lget(c, 1)
+        wb_u8(c, 0x29)
+        wb_memarg(c, 3, 8)
+        wb_lset(c, 5)
+        w_emit_strip_slash(c, 2, 3)
+        wb_lget(c, 3)
+        wb_u8(c, 0x50)
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_i64(c, 0)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        // path_open(dirfd=3, dirflags=1, pptr, plen, oflags=9 [CREAT|TRUNC], rights=0x200040, 0, 0, &fd@32)
+        wb_i32(c, 3)
+        wb_i32(c, 1)
+        wb_lget(c, 2)
+        wb_u8(c, 0xA7)
+        wb_lget(c, 3)
+        wb_u8(c, 0xA7)
+        wb_i32(c, 9)
+        wb_i64(c, 0x200040)
+        wb_i64(c, 0)
+        wb_i32(c, 0)
+        wb_i32(c, 32)
+        wb_call(c, 5)
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_i64(c, 0)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        wb_i64(c, 32)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_lset(c, 6)
+        wb_i64(c, 0)
+        wb_lset(c, 7)
+        // Write loop until off >= dlen
+        wb_u8(c, 0x02)
+        wb_u8(c, 0x40)
+        wb_u8(c, 0x03)
+        wb_u8(c, 0x40)
+        wb_lget(c, 7)
+        wb_lget(c, 5)
+        wb_u8(c, 0x5A) // i64.ge_u
+        wb_u8(c, 0x0D)
+        wb_uleb(c, 1)
+        wb_i64(c, 0)
+        wb_lget(c, 4)
+        wb_lget(c, 7)
+        wb_u8(c, 0x7C)
+        wb_u8(c, 0xA7)
+        wb_u8(c, 0x36)
+        wb_memarg(c, 2, 0)
+        wb_i64(c, 4)
+        wb_lget(c, 5)
+        wb_lget(c, 7)
+        wb_u8(c, 0x7D)
+        wb_u8(c, 0xA7)
+        wb_u8(c, 0x36)
+        wb_memarg(c, 2, 0)
+        wb_lget(c, 6)
+        wb_u8(c, 0xA7)
+        wb_i32(c, 0)
+        wb_i32(c, 1)
+        wb_i32(c, 16)
+        wb_call(c, 0) // fd_write
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_lget(c, 6)
+        wb_u8(c, 0xA7)
+        wb_call(c, 7)
+        wb_u8(c, 0x1A)
+        wb_i64(c, 0)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        wb_i64(c, 16)
+        wb_u8(c, 0x35)
+        wb_memarg(c, 2, 0)
+        wb_ltee(c, 8)
+        wb_u8(c, 0x50)
+        wb_u8(c, 0x04)
+        wb_u8(c, 0x40)
+        wb_lget(c, 6)
+        wb_u8(c, 0xA7)
+        wb_call(c, 7)
+        wb_u8(c, 0x1A)
+        wb_i64(c, 0)
+        wb_u8(c, 0x0F)
+        wb_u8(c, 0x0B)
+        wb_lget(c, 7)
+        wb_lget(c, 8)
+        wb_u8(c, 0x7C)
+        wb_lset(c, 7)
+        wb_u8(c, 0x0C)
+        wb_uleb(c, 0)
+        wb_u8(c, 0x0B)
+        wb_u8(c, 0x0B)
+        wb_lget(c, 6)
+        wb_u8(c, 0xA7)
+        wb_call(c, 7)
+        wb_u8(c, 0x1A)
+        wb_i64(c, 1)
+    } else {
+        wb_uleb(c, 0)
+        wb_i64(c, 0)
+    }
+    w_finish_body(c, 13, s13)
 }
 
 // ===== SSA IR -> Wasm64 Instruction Emitter (PC Dispatch Loop per Function) =====
@@ -1173,6 +1485,16 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
                     wb_lget(c, vbase + bv)
                     wb_lget(c, vbase + c.ir_buf[b + 5])
                     wb_call(c, rt_base + 11)
+                } elif bop == ir.BI_FS_READ_FILE {
+                    wb_lget(c, vbase + a)
+                    wb_lget(c, vbase + bv)
+                    wb_lget(c, vbase + c.ir_buf[b + 5])
+                    wb_call(c, rt_base + 12)
+                } elif bop == ir.BI_FS_WRITE_FILE or bop == ir.BI_FS_WRITE_EXEC {
+                    wb_lget(c, vbase + a)
+                    wb_lget(c, vbase + bv)
+                    wb_call(c, rt_base + 13)
+                    wb_lset(c, vbase + dst)
                 } elif bop == ir.BI_OS_EXIT {
                     wb_lget(c, vbase + a)
                     wb_u8(c, 0xA7)
@@ -1250,7 +1572,7 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
 wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     bool is_wasi = (c.target_os == ctx.OS_WASI)
     i64 rt_base = 0
-    if is_wasi { rt_base = 5 }
+    if is_wasi { rt_base = 9 }
 
     // Count active user IR functions and assign Wasm function indices
     i64 fn_cnt = c.ir_buf[ir.IB_FN_CNT]
@@ -1259,8 +1581,8 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
         if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
-            c.g_pool[WP_FN_WIDX + fid] = rt_base + 12 + ucnt
-            c.g_pool[WP_FN_TIDX + fid] = 11 + ucnt
+            c.g_pool[WP_FN_WIDX + fid] = rt_base + 14 + ucnt
+            c.g_pool[WP_FN_TIDX + fid] = 14 + ucnt
             ucnt += 1
         }
     }
@@ -1269,7 +1591,7 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     // Build all bodies into c.code[0..]
     c.code_len = 0
     w_build_rt_funcs(c, rt_base, is_wasi, main_widx)
-    i64 body_i = 12
+    i64 body_i = 14
     for fid in 0..<fn_cnt {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
@@ -1288,9 +1610,9 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     ctx.out_u8(c, 109)
     ctx.out_u32(c, 1)
 
-    // Section 1: Type Section (11 fixed types + ucnt user types)
+    // Section 1: Type Section (14 fixed types + ucnt user types)
     ws_reset(c)
-    ws_uleb(c, 11 + ucnt)
+    ws_uleb(c, 14 + ucnt)
     // Type 0: (i32,i32,i32,i32)->(i32) [fd_write]
     ws_u8(c, 0x60)
     ws_uleb(c, 4)
@@ -1356,13 +1678,40 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     ws_u8(c, 0x7F)
     ws_uleb(c, 1)
     ws_u8(c, 0x7F)
-    // Type 10: (i64,i64,i64)->() [rt_os_arg]
+    // Type 10: (i64,i64,i64)->() [rt_os_arg, rt_fs_read_file]
     ws_u8(c, 0x60)
     ws_uleb(c, 3)
     ws_u8(c, 0x7E)
     ws_u8(c, 0x7E)
     ws_u8(c, 0x7E)
     ws_uleb(c, 0)
+    // Type 11: (i32,i32,i32,i32,i32,i64,i64,i32,i32)->(i32) [path_open]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 9)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7F)
+    ws_u8(c, 0x7F)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    // Type 12: (i32)->(i32) [fd_close]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7F)
+    // Type 13: (i64,i64)->(i64) [rt_fs_write_file]
+    ws_u8(c, 0x60)
+    ws_uleb(c, 2)
+    ws_u8(c, 0x7E)
+    ws_u8(c, 0x7E)
+    ws_uleb(c, 1)
+    ws_u8(c, 0x7E)
 
     for fid in 0..<fn_cnt {
         i64 fb = ir.IB_FN_BASE + fid * 16
@@ -1388,7 +1737,7 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     // Section 2: Import Section (WASI only)
     if is_wasi {
         ws_reset(c)
-        ws_uleb(c, 5)
+        ws_uleb(c, 9)
         ws_str(c, "wasi_snapshot_preview1")
         ws_str(c, "fd_write")
         ws_u8(c, 0)
@@ -1409,12 +1758,28 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
         ws_str(c, "args_get")
         ws_u8(c, 0)
         ws_uleb(c, 9)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "path_open")
+        ws_u8(c, 0)
+        ws_uleb(c, 11)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "fd_read")
+        ws_u8(c, 0)
+        ws_uleb(c, 0)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "fd_close")
+        ws_u8(c, 0)
+        ws_uleb(c, 12)
+        ws_str(c, "wasi_snapshot_preview1")
+        ws_str(c, "fd_filestat_get")
+        ws_u8(c, 0)
+        ws_uleb(c, 9)
         wo_flush_sec(c, 2)
     }
 
-    // Section 3: Function Section (12 runtime + ucnt user)
+    // Section 3: Function Section (14 runtime + ucnt user)
     ws_reset(c)
-    ws_uleb(c, 12 + ucnt)
+    ws_uleb(c, 14 + ucnt)
     ws_uleb(c, 3)  // rt_write
     ws_uleb(c, 4)  // rt_print_u64
     ws_uleb(c, 4)  // rt_print_i64
@@ -1427,7 +1792,9 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     ws_uleb(c, 8)  // _start
     ws_uleb(c, 7)  // rt_os_argc
     ws_uleb(c, 10) // rt_os_arg
-    for i in 0..<ucnt { ws_uleb(c, 11 + i) }
+    ws_uleb(c, 10) // rt_fs_read_file
+    ws_uleb(c, 13) // rt_fs_write_file
+    for i in 0..<ucnt { ws_uleb(c, 14 + i) }
     wo_flush_sec(c, 3)
 
     // Section 5: Memory Section (memory64 flag = 0x04, initial = 64 pages = 4 MiB)
@@ -1464,7 +1831,7 @@ wasm64_compile_and_emit(*ctx.Ctx c, ascii out_path) {
     wo_flush_sec(c, 7)
 
     // Section 10: Code Section (stream directly into c.g_out to support large programs)
-    i64 total_bodies = 12 + ucnt
+    i64 total_bodies = 14 + ucnt
     // Measure payload length first
     ws_reset(c)
     ws_uleb(c, total_bodies)

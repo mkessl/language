@@ -170,8 +170,8 @@ expect_fail "sw_int_tymis"  "main() { i64 x = 1
 switch x { 'a' { println(1) }
 _ { println(0) } } }"
 
-compile_fail bit_flt_asgn "main() { f64 x = 1.5
-x |= 1.0 }"
+expect_fail "bit_flt_asgn"  'main() { f64 x = 1.5
+x |= 1.0 }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
@@ -280,6 +280,27 @@ EOF
     "$LANG" build "$TMP/wasi_args.lang" --target wasm64-wasi -o "$TMP/wasi_args.wasm" >/dev/null
     wasi_out="$(node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['prog','hello','42']});WebAssembly.instantiate(fs.readFileSync('$TMP/wasi_args.wasm'),w.getImportObject()).then(r=>w.start(r.instance));" 2>/dev/null)"
     if [ "$wasi_out" = "hello 42" ]; then ok "WASM64 WASI CLI args (os.argc/os.arg)"; else bad "WASM64 WASI args mismatch: $wasi_out"; fi
+    "$LANG" build "$ROOT/examples/wc.lang" --target wasm64-wasi -o "$TMP/wc_wasi.wasm" >/dev/null
+    node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['wc','$ROOT/README.md'],preopens:{'/':'/'}});WebAssembly.instantiate(fs.readFileSync('$TMP/wc_wasi.wasm'),w.getImportObject()).then(r=>w.start(r.instance));" 2>/dev/null > "$TMP/wc_wasi.out"
+    if cmp -s "$TMP/examples_wc_lang.c.out" "$TMP/wc_wasi.out"; then ok "WASM64 WASI file I/O + CLI args (examples/wc.lang)"; else bad "WASM64 WASI wc mismatch"; fi
+    cat > "$TMP/wasi_fs.lang" << 'EOF'
+import mem
+import fs
+import os
+main() {
+    mem.Arena a = mem.arena_create(65536)
+    ascii p = os.arg(&a, 1)
+    assert(fs.write_file(p, "wasi file io 123\n"))
+    ascii got = fs.read_file(&a, p)
+    assert(got == "wasi file io 123\n")
+    ascii missing = fs.read_file(&a, "/tmp/no_such_wasi_file_xyz")
+    assert(missing.len == 0)
+    println("wasi_fs_ok")
+}
+EOF
+    "$LANG" build "$TMP/wasi_fs.lang" --target wasm64-wasi -o "$TMP/wasi_fs.wasm" >/dev/null
+    wasi_fs_out="$(node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['t','$TMP/wasi_rt.txt'],preopens:{'/':'/'}});WebAssembly.instantiate(fs.readFileSync('$TMP/wasi_fs.wasm'),w.getImportObject()).then(r=>w.start(r.instance));" 2>/dev/null)"
+    if [ "$wasi_fs_out" = "wasi_fs_ok" ]; then ok "WASM64 WASI fs.write_file/fs.read_file round-trip"; else bad "WASM64 WASI fs round-trip mismatch: $wasi_fs_out"; fi
 fi
 if "$LANG" check "$ROOT/compiler/main.lang" >/dev/null; then ok "fast lang check (compiler/main.lang)"; else bad "lang check failed"; fi
 "$LANG" run "$ROOT/examples/wc.lang" -- "$ROOT/README.md" > "$TMP/run_wc.out"
