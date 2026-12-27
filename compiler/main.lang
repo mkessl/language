@@ -1,7 +1,7 @@
 // CLI entry point.
 //
 // Commands:
-//   lang run <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks]
+//   lang run <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks] [-- args...]
 //   lang build <file.lang> [-o out] [-O0|-O2] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]
 //   lang check <file.lang>
 //   lang gpu <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]
@@ -139,9 +139,53 @@ private print_phase_times(*ctx.Ctx c, u64 t0) {
     println("  opt:", c.phase_t[3], "codegen:", c.phase_t[4], "emit:", c.phase_t[5])
 }
 
+private append_quoted_arg(*ctx.Ctx c, ascii arg) {
+    ctx.out_u8(c, 32)
+    i64 n = i64(arg.len)
+    if c.target_os == ctx.OS_WINDOWS {
+        ctx.out_u8(c, 34)
+        for i in 0..<n {
+            i64 ch = i64(u8(arg[i]))
+            if ch == 34 { ctx.out_u8(c, 92) }
+            ctx.out_u8(c, ch)
+        }
+        ctx.out_u8(c, 34)
+        return
+    }
+    ctx.out_u8(c, 39)
+    for j in 0..<n {
+        i64 ch2 = i64(u8(arg[j]))
+        if ch2 == 39 {
+            ctx.out_u8(c, 39)
+            ctx.out_u8(c, 92)
+            ctx.out_u8(c, 39)
+            ctx.out_u8(c, 39)
+        } else {
+            ctx.out_u8(c, ch2)
+        }
+    }
+    ctx.out_u8(c, 39)
+}
+
+private i64 exec_run_bin(*ctx.Ctx c, *mem.Arena arena, ascii run_bin, u64 run_arg_start, u64 argc) {
+    if run_arg_start >= argc {
+        return os.run(run_bin)
+    }
+    c.g_out_len = 0
+    ctx.out_str(c, run_bin)
+    u64 ri = run_arg_start
+    while ri < argc {
+        ascii ra = os.arg(arena, ri)
+        append_quoted_arg(c, ra)
+        ri += 1
+    }
+    ascii run_cmd = ascii(c.g_out[0..<c.g_out_len])
+    return os.run(run_cmd)
+}
+
 private print_usage() {
     println("Usage: lang <command> [options]")
-    println("  lang run   <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks]")
+    println("  lang run   <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks] [-- args...]")
     println("  lang build <file.lang> [-o out] [-O0|-O2] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]")
     println("  lang check <file.lang>")
     println("  lang gpu   <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]")
@@ -181,6 +225,7 @@ main() {
     ascii check_path  = ""
     ascii gpu_backend = "spirv"
     u64 arg_start     = 3
+    u64 run_arg_start = argc
 
     if a1 == "build" {
         mode = 0
@@ -211,6 +256,10 @@ main() {
     u64 ai = arg_start
     while ai < argc {
         ascii fl = os.arg(&arena, ai)
+        if fl == "--" {
+            run_arg_start = ai + 1
+            break
+        }
         if fl == "-o" and ai + 1 < argc {
             ai += 1
             out_path = os.arg(&arena, ai)
@@ -314,7 +363,7 @@ main() {
             tp = mark_phase(&c, 5, tp)
         }
         if c.show_time != 0 { print_phase_times(&c, t0) }
-        i64 rc = os.run(run_bin)
+        i64 rc = exec_run_bin(&c, &arena, run_bin, run_arg_start, argc)
         mem.arena_destroy(&arena)
         if rc != 0 { os.exit(rc) }
         return

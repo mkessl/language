@@ -282,6 +282,22 @@ EOF
     if [ "$wasi_out" = "hello 42" ]; then ok "WASM64 WASI CLI args (os.argc/os.arg)"; else bad "WASM64 WASI args mismatch: $wasi_out"; fi
 fi
 if "$LANG" check "$ROOT/compiler/main.lang" >/dev/null; then ok "fast lang check (compiler/main.lang)"; else bad "lang check failed"; fi
+"$LANG" run "$ROOT/examples/wc.lang" -- "$ROOT/README.md" > "$TMP/run_wc.out"
+if cmp -s "$TMP/examples_wc_lang.c.out" "$TMP/run_wc.out"; then ok "lang run -- CLI args (examples/wc.lang)"; else bad "lang run -- wc mismatch"; fi
+cat > "$TMP/run_args.lang" << 'EOF'
+import mem
+import os
+main() {
+    mem.Arena a = mem.arena_create(65536)
+    assert(os.argc() == 4)
+    assert(os.arg(&a, 1) == "hello world")
+    assert(os.arg(&a, 2) == "it's")
+    assert(os.arg(&a, 3) == "$RAW")
+    println("run_args_ok")
+}
+EOF
+run_args_out="$("$LANG" run "$TMP/run_args.lang" -O0 -- "hello world" "it's" '$RAW')"
+if [ "$run_args_out" = "run_args_ok" ]; then ok "lang run -- quoted args with spaces/quotes/dollar"; else bad "lang run -- quoted args mismatch: $run_args_out"; fi
 
 if command -v wine >/dev/null 2>&1; then
     WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/core_x86_64-windows" >/dev/null 2>&1
