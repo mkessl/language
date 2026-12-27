@@ -129,9 +129,7 @@ x_lea_ro(*ctx.Ctx c, i64 dst, i64 ro_off) {
     rex(c, 1, dst, 0, 0)
     ctx.e8(c, 141)
     modrm(c, 0, dst, 5)
-    c.rf_patch[c.rf_cnt] = c.code_len
-    c.rf_ro[c.rf_cnt]    = ro_off
-    c.rf_cnt += 1
+    ctx.add_rf(c, c.code_len, ro_off, 0)
     ctx.e32(c, 0)
 }
 
@@ -139,9 +137,7 @@ x_lea_bss(*ctx.Ctx c, i64 dst, i64 bss_off) {
     rex(c, 1, dst, 0, 0)
     ctx.e8(c, 141)
     modrm(c, 0, dst, 5)
-    c.bf_patch[c.bf_cnt] = c.code_len
-    c.bf_off[c.bf_cnt]   = bss_off
-    c.bf_cnt += 1
+    ctx.add_bf(c, c.code_len, bss_off, 0)
     ctx.e32(c, 0)
 }
 
@@ -807,9 +803,7 @@ emit_runtime(*ctx.Ctx c) {
     ctx.e8(c, 228)
     ctx.e8(c, 240)
     i64 cm = x_call(c)
-    c.cf_patch[c.cf_cnt] = cm
-    c.cf_fn[c.cf_cnt]    = c.main_fn_id
-    c.cf_cnt += 1
+    ctx.add_cf(c, cm, c.main_fn_id)
     x_mov_ri(c, ctx.RDI, 0)
     x_mov_ri(c, ctx.RAX, 60)
     x_syscall(c)
@@ -1115,9 +1109,7 @@ x_call_bss(*ctx.Ctx c, i64 bss_off) {
     // call qword [rip + rel32] targeting .bss + bss_off (for dynamic GOT)
     ctx.e8(c, 255)
     ctx.e8(c, 21)
-    c.bf_patch[c.bf_cnt] = c.code_len
-    c.bf_off[c.bf_cnt]   = bss_off
-    c.bf_cnt += 1
+    ctx.add_bf(c, c.code_len, bss_off, 0)
     ctx.e32(c, 0)
 }
 
@@ -1126,9 +1118,7 @@ x_lea_fn(*ctx.Ctx c, i64 dst, i64 fn_id) {
     rex(c, 1, dst, 0, 0)
     ctx.e8(c, 141)
     modrm(c, 0, dst, 5)
-    c.cf_patch[c.cf_cnt] = c.code_len
-    c.cf_fn[c.cf_cnt]    = fn_id
-    c.cf_cnt += 1
+    ctx.add_cf(c, c.code_len, fn_id)
     ctx.e32(c, 0)
 }
 

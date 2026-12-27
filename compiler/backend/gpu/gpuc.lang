@@ -1428,6 +1428,7 @@ private emit_ptx(*ctx.Ctx c) {
         ptx_emit_stmt(c, kid, c.g_pool[kb + 6])
         ctx.out_str(c, "    ret;\n}\n\n")
         i64 body_len = c.g_out_len - body_mark
+        ctx.ensure_sec(c, body_len)
         for i in 0..<body_len { c.g_sec[i] = c.g_out[body_mark + i] }
         c.g_out_len = body_mark
         if c.g_pool[GP_SCR] > 0 {
@@ -1455,6 +1456,7 @@ private emit_ptx(*ctx.Ctx c) {
             ctx.out_i64(c, c.g_pool[GP_SCR + 4] + 1)
             ctx.out_str(c, ">;\n")
         }
+        ctx.ensure_out(c, c.g_out_len + body_len)
         for i in 0..<body_len {
             c.g_out[c.g_out_len] = c.g_sec[i]
             c.g_out_len += 1
@@ -1468,6 +1470,7 @@ private emit_ptx(*ctx.Ctx c) {
 private spv_w(*ctx.Ctx c, i64 sec, i64 word) {
     i64 slen = c.g_pool[GP_SCR + 10 + sec]
     i64 off  = sec * 32768 + slen
+    if off + 4 > i64(c.g_sec.len) { ctx.ensure_sec(c, off + 4) }
     c.g_sec[off]     = u8(word & 255)
     c.g_sec[off + 1] = u8((word >> 8) & 255)
     c.g_sec[off + 2] = u8((word >> 16) & 255)
@@ -2099,6 +2102,7 @@ private emit_spirv(*ctx.Ctx c) {
     for s in 0..<5 {
         i64 slen = c.g_pool[GP_SCR + 10 + s]
         i64 base = s * 32768
+        ctx.ensure_out(c, c.g_out_len + slen)
         for i in 0..<slen {
             c.g_out[c.g_out_len] = c.g_sec[base + i]
             c.g_out_len += 1

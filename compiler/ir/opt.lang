@@ -485,7 +485,6 @@ private opt_sroa_struct(*ctx.Ctx c, i64 fid) {
     i64 vc = c.ir_buf[fb + 9]
     i64 sc = c.ir_buf[fb + 15]
     if ic <= 2 or vc >= 13000 or sc >= 3400 { return }
-    if c.ir_buf[ir.IB_INST_CNT] + ic * 3 + 64 >= 950000 { return }
 
     i64 lim = vc
     if lim > 2000 { lim = 2000 }
@@ -1185,7 +1184,6 @@ private bool opt_licm_once(*ctx.Ctx c, i64 fid) {
     i64 lc = c.ir_buf[fb + 10]
     i64 sc = c.ir_buf[fb + 15]
     if ic < 6 or ic > 1500 or vc >= 15000 or lc >= 4000 or sc >= 4000 { return false }
-    if c.ir_buf[ir.IB_INST_CNT] + ic + 128 >= 950000 { return false }
 
     // Map defs and label reference counts
     for v in 0..<vc { c.g_pool[OPT_A1 + v] = -1 }
@@ -2207,7 +2205,6 @@ private bool opt_sink_cold_ret_once(*ctx.Ctx c, i64 fid) {
     i64 ic = c.ir_buf[fb + 8]
     i64 lc = c.ir_buf[fb + 10]
     if ic < 8 or ic > 1500 or lc >= 3800 { return false }
-    if c.ir_buf[ir.IB_INST_CNT] + ic + 32 >= 950000 { return false }
 
     opt_count_lbl_refs(c, is, ic, lc)
 
@@ -2366,7 +2363,6 @@ private bool opt_inv_licm_once(*ctx.Ctx c, i64 fid) {
     i64 vc = c.ir_buf[fb + 9]
     i64 lc = c.ir_buf[fb + 10]
     if ic < 6 or ic > 1500 or vc >= 14000 or lc >= 3800 { return false }
-    if c.ir_buf[ir.IB_INST_CNT] + ic + 64 >= 950000 { return false }
 
     opt_inv_map_defs_refs(c, is, ic, vc, lc)
 
@@ -2588,7 +2584,6 @@ private bool opt_inv_bce_once(*ctx.Ctx c, i64 fid) {
     i64 vc = c.ir_buf[fb + 9]
     i64 lc = c.ir_buf[fb + 10]
     if ic < 8 or ic > 1500 or vc >= 14000 or lc >= 3800 { return false }
-    if c.ir_buf[ir.IB_INST_CNT] + ic + 64 >= 950000 { return false }
 
     opt_inv_map_defs_refs(c, is, ic, vc, lc)
 

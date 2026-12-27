@@ -1,5 +1,6 @@
 // Shared compiler context, constants, and byte-buffer helpers.
 
+import mem
 import os
 
 // Token kinds
@@ -128,6 +129,8 @@ const i64 CC_LE = 14
 const i64 CC_G  = 15
 
 struct Ctx {
+    *mem.Arena arena
+
     // Unified multi-file source pool and module directory
     []u8  src
     i64   src_len
@@ -169,9 +172,11 @@ struct Ctx {
     i64   cf_cnt
     []i64 rf_patch
     []i64 rf_ro
+    []i64 rf_reg
     i64   rf_cnt
     []i64 bf_patch
     []i64 bf_off
+    []i64 bf_reg
     i64   bf_cnt
 
     // Runtime helper entry offsets
@@ -247,13 +252,220 @@ bool tok_is_str(*Ctx c, i64 tidx, ascii lit) {
     return span_eq_str(c, c.tk_off[tidx], c.tk_len[tidx], lit)
 }
 
+private i64 next_cap(i64 cap, i64 min_cap, i64 need) {
+    i64 ncap = cap
+    if ncap < min_cap { ncap = min_cap }
+    while ncap < need { ncap = ncap * 2 }
+    return ncap
+}
+
+ensure_src(*Ctx c, i64 need) {
+    if need <= i64(c.src.len) { return }
+    i64 ncap = next_cap(i64(c.src.len), 65536, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    for i in 0..<c.src_len { nb[i] = c.src[i] }
+    c.src = nb
+}
+
+ensure_dir(*Ctx c, i64 need) {
+    if need <= i64(c.dir_buf.len) { return }
+    i64 ncap = next_cap(i64(c.dir_buf.len), 4096, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    for i in 0..<c.dir_len { nb[i] = c.dir_buf[i] }
+    c.dir_buf = nb
+}
+
+ensure_path(*Ctx c, i64 need) {
+    if need <= i64(c.path_buf.len) { return }
+    i64 ncap = next_cap(i64(c.path_buf.len), 4096, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    i64 old_len = i64(c.path_buf.len)
+    for i in 0..<old_len { nb[i] = c.path_buf[i] }
+    c.path_buf = nb
+}
+
+private grow_mod_strings(*Ctx c, i64 old_cap, i64 ncap) {
+    []u8 nn = mem.alloc_bytes(c.arena, u64(ncap * 64))
+    []u8 np = mem.alloc_bytes(c.arena, u64(ncap * 256))
+    i64 nbytes = old_cap * 64
+    for i in 0..<nbytes { nn[i] = c.mod_names[i] }
+    i64 pbytes = old_cap * 256
+    for j in 0..<pbytes { np[j] = c.mod_paths[j] }
+    c.mod_names = nn
+    c.mod_paths = np
+}
+
+ensure_mod(*Ctx c, i64 need) {
+    i64 cap = i64(c.mod_noff.len)
+    if need <= cap { return }
+    i64 ncap = next_cap(cap, 16, need)
+    grow_mod_strings(c, cap, ncap)
+
+    []i64 a0 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 a1 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 a2 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 a3 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 a4 = mem.alloc_i64(c.arena, u64(ncap))
+    for i in 0..<cap {
+        a0[i] = c.mod_noff[i]
+        a1[i] = c.mod_nlen[i]
+        a2[i] = c.mod_poff[i]
+        a3[i] = c.mod_plen[i]
+        a4[i] = c.mod_soff[i]
+    }
+    c.mod_noff = a0
+    c.mod_nlen = a1
+    c.mod_poff = a2
+    c.mod_plen = a3
+    c.mod_soff = a4
+}
+
+ensure_tok(*Ctx c, i64 need) {
+    i64 cap = i64(c.tk_kind.len)
+    if need <= cap { return }
+    i64 ncap = next_cap(cap, 65536, need)
+    []i64 n0 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 n1 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 n2 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 n3 = mem.alloc_i64(c.arena, u64(ncap))
+    []i64 n4 = mem.alloc_i64(c.arena, u64(ncap))
+    i64 used = c.tk_cnt
+    for i in 0..<used {
+        n0[i] = c.tk_kind[i]
+        n1[i] = c.tk_off[i]
+        n2[i] = c.tk_len[i]
+        n3[i] = c.tk_val[i]
+        n4[i] = c.tk_mod[i]
+    }
+    c.tk_kind = n0
+    c.tk_off  = n1
+    c.tk_len  = n2
+    c.tk_val  = n3
+    c.tk_mod  = n4
+}
+
+ensure_code(*Ctx c, i64 need) {
+    if need <= i64(c.code.len) { return }
+    i64 ncap = next_cap(i64(c.code.len), 262144, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    for i in 0..<c.code_len { nb[i] = c.code[i] }
+    c.code = nb
+}
+
+ensure_ro(*Ctx c, i64 need) {
+    if need <= i64(c.rodata.len) { return }
+    i64 ncap = next_cap(i64(c.rodata.len), 32768, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    for i in 0..<c.ro_len { nb[i] = c.rodata[i] }
+    c.rodata = nb
+}
+
+ensure_fn_code(*Ctx c, i64 need) {
+    i64 cap = i64(c.fn_code_off.len)
+    if need <= cap { return }
+    i64 ncap = next_cap(cap, 4096, need)
+    []i64 nb = mem.alloc_i64(c.arena, u64(ncap))
+    for i in 0..<cap { nb[i] = c.fn_code_off[i] }
+    c.fn_code_off = nb
+}
+
+add_cf(*Ctx c, i64 patch_off, i64 fn_id) {
+    i64 idx = c.cf_cnt
+    if idx >= i64(c.cf_patch.len) {
+        i64 ncap = next_cap(i64(c.cf_patch.len), 8192, idx + 1)
+        []i64 n0 = mem.alloc_i64(c.arena, u64(ncap))
+        []i64 n1 = mem.alloc_i64(c.arena, u64(ncap))
+        for i in 0..<idx {
+            n0[i] = c.cf_patch[i]
+            n1[i] = c.cf_fn[i]
+        }
+        c.cf_patch = n0
+        c.cf_fn    = n1
+    }
+    c.cf_patch[idx] = patch_off
+    c.cf_fn[idx]    = fn_id
+    c.cf_cnt        = idx + 1
+}
+
+add_rf(*Ctx c, i64 patch_off, i64 ro_off, i64 reg) {
+    i64 idx = c.rf_cnt
+    if idx >= i64(c.rf_patch.len) {
+        i64 ncap = next_cap(i64(c.rf_patch.len), 4096, idx + 1)
+        []i64 n0 = mem.alloc_i64(c.arena, u64(ncap))
+        []i64 n1 = mem.alloc_i64(c.arena, u64(ncap))
+        []i64 n2 = mem.alloc_i64(c.arena, u64(ncap))
+        for i in 0..<idx {
+            n0[i] = c.rf_patch[i]
+            n1[i] = c.rf_ro[i]
+            n2[i] = c.rf_reg[i]
+        }
+        c.rf_patch = n0
+        c.rf_ro    = n1
+        c.rf_reg   = n2
+    }
+    c.rf_patch[idx] = patch_off
+    c.rf_ro[idx]    = ro_off
+    c.rf_reg[idx]   = reg
+    c.rf_cnt        = idx + 1
+}
+
+add_bf(*Ctx c, i64 patch_off, i64 bss_off, i64 reg) {
+    i64 idx = c.bf_cnt
+    if idx >= i64(c.bf_patch.len) {
+        i64 ncap = next_cap(i64(c.bf_patch.len), 512, idx + 1)
+        []i64 n0 = mem.alloc_i64(c.arena, u64(ncap))
+        []i64 n1 = mem.alloc_i64(c.arena, u64(ncap))
+        []i64 n2 = mem.alloc_i64(c.arena, u64(ncap))
+        for i in 0..<idx {
+            n0[i] = c.bf_patch[i]
+            n1[i] = c.bf_off[i]
+            n2[i] = c.bf_reg[i]
+        }
+        c.bf_patch = n0
+        c.bf_off   = n1
+        c.bf_reg   = n2
+    }
+    c.bf_patch[idx] = patch_off
+    c.bf_off[idx]   = bss_off
+    c.bf_reg[idx]   = reg
+    c.bf_cnt        = idx + 1
+}
+
+ensure_out(*Ctx c, i64 need) {
+    if need <= i64(c.g_out.len) { return }
+    i64 ncap = next_cap(i64(c.g_out.len), 131072, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    for i in 0..<c.g_out_len { nb[i] = c.g_out[i] }
+    c.g_out = nb
+}
+
+ensure_sec(*Ctx c, i64 need) {
+    i64 cap = i64(c.g_sec.len)
+    if need <= cap { return }
+    i64 ncap = next_cap(cap, 262144, need)
+    []u8 nb = mem.alloc_bytes(c.arena, u64(ncap))
+    for i in 0..<cap { nb[i] = c.g_sec[i] }
+    c.g_sec = nb
+}
+
+ensure_ir(*Ctx c, i64 used, i64 need) {
+    if need <= i64(c.ir_buf.len) { return }
+    i64 ncap = next_cap(i64(c.ir_buf.len), 2097152, need)
+    []i64 nb = mem.alloc_i64(c.arena, u64(ncap))
+    for i in 0..<used { nb[i] = c.ir_buf[i] }
+    c.ir_buf = nb
+}
+
 e8(*Ctx c, i64 b) {
-    c.code[c.code_len] = u8(b & 255)
-    c.code_len += 1
+    i64 p = c.code_len
+    if p >= i64(c.code.len) { ensure_code(c, p + 1) }
+    c.code[p] = u8(b & 255)
+    c.code_len = p + 1
 }
 
 e32(*Ctx c, i64 v) {
     i64 p = c.code_len
+    if p + 4 > i64(c.code.len) { ensure_code(c, p + 4) }
     c.code[p]     = u8(v & 255)
     c.code[p + 1] = u8((v >> 8) & 255)
     c.code[p + 2] = u8((v >> 16) & 255)
@@ -263,6 +475,7 @@ e32(*Ctx c, i64 v) {
 
 e64(*Ctx c, i64 v) {
     i64 p = c.code_len
+    if p + 8 > i64(c.code.len) { ensure_code(c, p + 8) }
     c.code[p]     = u8(v & 255)
     c.code[p + 1] = u8((v >> 8) & 255)
     c.code[p + 2] = u8((v >> 16) & 255)
@@ -289,6 +502,7 @@ patch_rel32(*Ctx c, i64 patch_off, i64 target) {
 i64 ro_add_str(*Ctx c, ascii s) {
     i64 off = c.ro_len
     i64 n = i64(s.len)
+    if off + n > i64(c.rodata.len) { ensure_ro(c, off + n) }
     for i in 0..<n {
         c.rodata[c.ro_len] = u8(s[i])
         c.ro_len += 1
@@ -298,14 +512,17 @@ i64 ro_add_str(*Ctx c, ascii s) {
 
 i64 ro_add_cstr(*Ctx c, ascii s) {
     i64 off = ro_add_str(c, s)
+    if c.ro_len >= i64(c.rodata.len) { ensure_ro(c, c.ro_len + 1) }
     c.rodata[c.ro_len] = u8(0)
     c.ro_len += 1
     return off
 }
 
 out_u8(*Ctx c, i64 b) {
-    c.g_out[c.g_out_len] = u8(b & 255)
-    c.g_out_len += 1
+    i64 p = c.g_out_len
+    if p >= i64(c.g_out.len) { ensure_out(c, p + 1) }
+    c.g_out[p] = u8(b & 255)
+    c.g_out_len = p + 1
 }
 
 out_u32(*Ctx c, i64 v) {
@@ -317,6 +534,7 @@ out_u32(*Ctx c, i64 v) {
 
 out_str(*Ctx c, ascii s) {
     i64 n = i64(s.len)
+    if c.g_out_len + n > i64(c.g_out.len) { ensure_out(c, c.g_out_len + n) }
     for i in 0..<n {
         c.g_out[c.g_out_len] = u8(s[i])
         c.g_out_len += 1
@@ -324,6 +542,7 @@ out_str(*Ctx c, ascii s) {
 }
 
 out_span(*Ctx c, i64 off, i64 len) {
+    if c.g_out_len + len > i64(c.g_out.len) { ensure_out(c, c.g_out_len + len) }
     for i in 0..<len {
         c.g_out[c.g_out_len] = c.src[off + i]
         c.g_out_len += 1

@@ -96,6 +96,7 @@ i64 find_module(*ctx.Ctx c, i64 off, i64 len) {
 
 private add_tok(*ctx.Ctx c, i64 kind, i64 off, i64 len, i64 val, i64 mod_id) {
     i64 idx = c.tk_cnt
+    if idx >= i64(c.tk_kind.len) { ctx.ensure_tok(c, idx + 1) }
     c.tk_kind[idx] = kind
     c.tk_off[idx]  = off
     c.tk_len[idx]  = len
@@ -400,6 +401,7 @@ private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
 }
 
 private record_mod_path(*ctx.Ctx c, ascii path, i64 mod_id) {
+    if mod_id >= i64(c.mod_poff.len) { ctx.ensure_mod(c, mod_id + 1) }
     i64 poff = mod_id * 256
     i64 plen = i64(path.len)
     if plen > 256 { plen = 256 }
@@ -417,6 +419,7 @@ private load_module_file(*ctx.Ctx c, *mem.Arena arena, ascii path, i64 mod_id) {
     if rlen == 0 { ctx.fail_file(c, mod_id, "empty or unreadable input module") }
 
     i64 soff = c.src_len
+    ctx.ensure_src(c, soff + rlen + 1)
     c.mod_soff[mod_id] = soff
     for i in 0..<rlen {
         c.src[soff + i] = raw[i]
@@ -432,6 +435,7 @@ private load_module_file(*ctx.Ctx c, *mem.Arena arena, ascii path, i64 mod_id) {
     while k + 1 < tk_end {
         if c.tk_kind[k] == ctx.TK_IMPORT and c.tk_kind[k + 1] == ctx.TK_IDENT {
             // Collect optional slash-separated path: seg0 ('/' seg1)*
+            ctx.ensure_path(c, c.dir_len + 8)
             i64 p = 0
             for j in 0..<c.dir_len {
                 c.path_buf[p] = c.dir_buf[j]
@@ -447,6 +451,7 @@ private load_module_file(*ctx.Ctx c, *mem.Arena arena, ascii path, i64 mod_id) {
             while true {
                 seg_off = c.tk_off[ck]
                 seg_len = c.tk_len[ck]
+                ctx.ensure_path(c, p + seg_len + 8)
                 for j in 0..<seg_len {
                     c.path_buf[p] = c.src[seg_off + j]
                     p += 1
@@ -464,14 +469,18 @@ private load_module_file(*ctx.Ctx c, *mem.Arena arena, ascii path, i64 mod_id) {
                 i64 ex = find_module(c, seg_off, seg_len)
                 if ex < 0 {
                     i64 cid = c.mod_cnt
+                    ctx.ensure_mod(c, cid + 1)
                     c.mod_cnt = cid + 1
                     i64 mn_off = cid * 64
-                    for j in 0..<seg_len {
+                    i64 nlen = seg_len
+                    if nlen > 64 { nlen = 64 }
+                    for j in 0..<nlen {
                         c.mod_names[mn_off + j] = c.src[seg_off + j]
                     }
                     c.mod_noff[cid] = mn_off
-                    c.mod_nlen[cid] = seg_len
+                    c.mod_nlen[cid] = nlen
 
+                    ctx.ensure_path(c, p + 5)
                     c.path_buf[p]     = u8(46)
                     c.path_buf[p + 1] = u8(108)
                     c.path_buf[p + 2] = u8(97)
@@ -499,6 +508,7 @@ load_graph(*ctx.Ctx c, *mem.Arena arena, ascii entry_path) {
         if ch == 47 or ch == 92 { last_slash = i }
     }
     if last_slash >= 0 {
+        ctx.ensure_dir(c, last_slash + 1)
         for i in 0..<last_slash {
             c.dir_buf[i] = u8(entry_path[i])
         }

@@ -146,8 +146,9 @@ i64 ir_new_slot(*ctx.Ctx c) {
 
 i64 ir_emit(*ctx.Ctx c, i64 op, i64 dst, i64 ty, i64 a, i64 b) {
     i64 idx = c.ir_buf[IB_INST_CNT]
-    c.ir_buf[IB_INST_CNT] = idx + 1
     i64 base = IB_IN_BASE + idx * 8
+    if base + 8 > i64(c.ir_buf.len) { ctx.ensure_ir(c, base, base + 8) }
+    c.ir_buf[IB_INST_CNT] = idx + 1
     c.ir_buf[base]     = op
     c.ir_buf[base + 1] = dst
     c.ir_buf[base + 2] = ty

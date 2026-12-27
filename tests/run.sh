@@ -300,6 +300,43 @@ if command -v wine >/dev/null 2>&1; then
 fi
 
 echo "=== 5. Fuzzer ==="
+# Growable compiler buffer stress test (>32 modules, >1 MiB source, >262k tokens, >128 KiB rodata)
+mkdir -p "$TMP/grow_mod"
+grow_exp="$(python3 - "$TMP/grow_mod" << 'PY'
+import os, sys
+d = sys.argv[1]
+pad = "a" * 200
+expected = 0
+for m in range(36):
+    lines = []
+    for k in range(25):
+        sval = f"{pad}_{m}_{k}"
+        expected += 1 + len(sval) + 30
+        lines.append(f'i64 f_{m}_{k}(i64 x) {{')
+        lines.append(f'    ascii s = "{sval}"')
+        lines.append(f'    i64 acc = x + i64(s.len)')
+        for j in range(30):
+            lines.append(f'    acc = acc + {j} - {j} + 1')
+        lines.append('    return acc')
+        lines.append('}')
+    with open(os.path.join(d, f'm{m}.lang'), 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+main_lines = [f'import m{m}' for m in range(36)]
+main_lines.append('main() {')
+main_lines.append('    i64 total = 0')
+for m in range(36):
+    for k in range(25):
+        main_lines.append(f'    total += m{m}.f_{m}_{k}(1)')
+main_lines.append('    println(total)')
+main_lines.append('}')
+with open(os.path.join(d, 'main.lang'), 'w') as f:
+    f.write('\n'.join(main_lines) + '\n')
+print(expected)
+PY
+)"
+"$LANG" build "$TMP/grow_mod/main.lang" -O0 -o "$TMP/grow_bin" >/dev/null
+grow_out="$("$TMP/grow_bin")"
+if [ "$grow_out" = "$grow_exp" ]; then ok "growable compiler buffers (36 modules, >1 MiB src, >262k tokens)"; else bad "growable buffers test failed: got=$grow_out exp=$grow_exp"; fi
 "$LANG" build "$ROOT/tests/core.lang" -O0 -o "$TMP/core_o0" >/dev/null
 "$TMP/core_o0" > "$TMP/core_o0.out"
 if cmp -s "$TMP/tests_core_lang.c.out" "$TMP/core_o0.out"; then ok "-O0 fast compile (tests/core.lang)"; else bad "-O0 tests/core.lang mismatch"; fi

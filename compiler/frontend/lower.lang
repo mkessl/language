@@ -251,11 +251,13 @@ private i64 low_emit_string(*ctx.Ctx c, i64 tok_idx, bool is_utf32) {
                 elif e == 48     { b = 0 }
                 else             { b = e }
             }
+            if c.ro_len >= i64(c.rodata.len) { ctx.ensure_ro(c, c.ro_len + 1) }
             c.rodata[c.ro_len] = u8(b & 255)
             c.ro_len += 1
             i += 1
         }
         i64 blen = c.ro_len - ro_off
+        if c.ro_len >= i64(c.rodata.len) { ctx.ensure_ro(c, c.ro_len + 1) }
         c.rodata[c.ro_len] = u8(0)
         c.ro_len += 1
         i64 ptr = ir.ir_alloca(c, types.T_ASCII)
@@ -266,6 +268,7 @@ private i64 low_emit_string(*ctx.Ctx c, i64 tok_idx, bool is_utf32) {
     }
 
     // Align ro_len to 4 for UTF-32 u32 array
+    ctx.ensure_ro(c, c.ro_len + (se - so) * 4 + 8)
     while (c.ro_len & 3) != 0 {
         c.rodata[c.ro_len] = u8(0)
         c.ro_len += 1

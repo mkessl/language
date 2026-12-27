@@ -148,11 +148,12 @@ private pe_out_u64(*ctx.Ctx c, i64 v) {
 private pe_add_imp_str(*ctx.Ctx c, i64 slot, i64 idata_rva, i64 str_off, ascii name) {
     i64 cur = c.g_pool[99650]
     c.g_pool[99660 + slot] = idata_rva + str_off + cur
+    i64 n = i64(name.len)
+    ctx.ensure_sec(c, cur + n + 4)
     // 2-byte hint (0) + name + NUL + even-align
     c.g_sec[cur]     = u8(0)
     c.g_sec[cur + 1] = u8(0)
     cur += 2
-    i64 n = i64(name.len)
     for i in 0..<n {
         c.g_sec[cur] = u8(name[i])
         cur += 1

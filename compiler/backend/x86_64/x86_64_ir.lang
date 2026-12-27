@@ -1077,9 +1077,7 @@ private xg_emit_call(*ctx.Ctx c, i64 ib) {
     }
 
     i64 p = x86_64.x_call(c)
-    c.cf_patch[c.cf_cnt] = p
-    c.cf_fn[c.cf_cnt]    = fid
-    c.cf_cnt += 1
+    ctx.add_cf(c, p, fid)
     if stack_bytes > 0 { x86_64.x_add_ri(c, ctx.RSP, stack_bytes) }
     if dst >= 0 { xg_store_v(c, dst, ctx.RAX) }
 }
@@ -2052,6 +2050,7 @@ x64_compile_ir(*ctx.Ctx c, *mem.Arena arena, ascii asm_path) {
         tools.tools_assemble_asm(c, arena, asm_path)
     }
     i64 n = c.ir_buf[ir.IB_FN_CNT]
+    ctx.ensure_fn_code(c, n)
     for fid in 0..<n {
         xg_emit_func(c, fid)
     }

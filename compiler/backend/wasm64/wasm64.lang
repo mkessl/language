@@ -29,8 +29,10 @@ const i64 WP_V_ALLOFF = 128672  // val_id -> frame offset (if >= 0, is alloca)
 // ===== Low-level Wasm Binary Writers (into c.code for bodies, c.g_sec for sections, c.g_out for final .wasm) =====
 
 private wb_u8(*ctx.Ctx c, i64 b) {
-    c.code[c.code_len] = u8(b & 255)
-    c.code_len += 1
+    i64 p = c.code_len
+    if p >= i64(c.code.len) { ctx.ensure_code(c, p + 1) }
+    c.code[p] = u8(b & 255)
+    c.code_len = p + 1
 }
 
 private wb_uleb(*ctx.Ctx c, i64 v) {
@@ -108,6 +110,7 @@ private ws_reset(*ctx.Ctx c) { c.g_pool[99700] = 0 }
 
 private ws_u8(*ctx.Ctx c, i64 b) {
     i64 p = c.g_pool[99700]
+    if p >= i64(c.g_sec.len) { ctx.ensure_sec(c, p + 1) }
     c.g_sec[p] = u8(b & 255)
     c.g_pool[99700] = p + 1
 }

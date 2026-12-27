@@ -36,8 +36,6 @@ const i64 RG_VISALL = 120000
 const i64 RG_SLOC   = 140000
 const i64 RG_LBLOFF = 150000
 const i64 RG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind, 0]
-const i64 RG_RFREG  = 200000 // up to 16384 rodata reloc dest regs
-const i64 RG_BFREG  = 220000 // up to 1024 bss reloc dest regs
 
 // ===== RISC-V 64 32-bit Instruction Encoder =====
 
@@ -231,19 +229,13 @@ private rv_tail_at(*ctx.Ctx c, i64 target) {
 }
 
 private rv_lea_ro(*ctx.Ctx c, i64 rd, i64 ro_off) {
-    c.rf_patch[c.rf_cnt] = c.code_len
-    c.rf_ro[c.rf_cnt]    = ro_off
-    c.g_pool[RG_RFREG + c.rf_cnt] = rd
-    c.rf_cnt += 1
+    ctx.add_rf(c, c.code_len, ro_off, rd)
     rv_w(c, rv_u(0, rd, 0x17))
     rv_addi(c, rd, rd, 0)
 }
 
 private rv_lea_bss(*ctx.Ctx c, i64 rd, i64 boff) {
-    c.bf_patch[c.bf_cnt] = c.code_len
-    c.bf_off[c.bf_cnt]   = boff
-    c.g_pool[RG_BFREG + c.bf_cnt] = rd
-    c.bf_cnt += 1
+    ctx.add_bf(c, c.code_len, boff, rd)
     rv_w(c, rv_u(0, rd, 0x17))
     rv_addi(c, rd, rd, 0)
 }
@@ -942,9 +934,7 @@ private rv_emit_runtime(*ctx.Ctx c) {
         rv_store(c, RV_T0, 16, RV_T5, 8)
     }
     i64 cm = rv_call_ph(c)
-    c.cf_patch[c.cf_cnt] = cm
-    c.cf_fn[c.cf_cnt]    = c.main_fn_id
-    c.cf_cnt += 1
+    ctx.add_cf(c, cm, c.main_fn_id)
     rv_li(c, RV_A0, 0)
     rv_tail_at(c, c.rt_os_exit)
 }
@@ -1549,9 +1539,7 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
                 }
             }
             i64 p = rv_call_ph(c)
-            c.cf_patch[c.cf_cnt] = p
-            c.cf_fn[c.cf_cnt]    = aux
-            c.cf_cnt += 1
+            ctx.add_cf(c, p, aux)
             if dst >= 0 { rv_store_v(c, dst, RV_A0) }
             continue
         }
@@ -1616,6 +1604,7 @@ rv64_compile_and_emit(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     c.main_fn_id = c.ir_buf[ir.IB_MAIN_FN]
     rv_emit_runtime(c)
     i64 n = c.ir_buf[ir.IB_FN_CNT]
+    ctx.ensure_fn_code(c, n)
     for fid in 0..<n {
         rv_emit_func(c, fid)
     }
@@ -1630,10 +1619,10 @@ rv64_compile_and_emit(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     i64 bss_off  = ((ro_off + c.ro_len) + 4095) & -4096
 
     for i in 0..<c.rf_cnt {
-        rv_patch_auipc(c, c.rf_patch[i], c.g_pool[RG_RFREG + i], code_off, ro_off + c.rf_ro[i])
+        rv_patch_auipc(c, c.rf_patch[i], c.rf_reg[i], code_off, ro_off + c.rf_ro[i])
     }
     for i in 0..<c.bf_cnt {
-        rv_patch_auipc(c, c.bf_patch[i], c.g_pool[RG_BFREG + i], code_off, bss_off + c.bf_off[i])
+        rv_patch_auipc(c, c.bf_patch[i], c.bf_reg[i], code_off, bss_off + c.bf_off[i])
     }
 
     format.fmt_emit_binary(c, arena, out_path)

@@ -36,16 +36,17 @@ import os
 import time
 
 private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
+    c.arena     = arena
     c.src       = mem.alloc_bytes(arena, 1048576)
     c.dir_buf   = mem.alloc_bytes(arena, 4096)
     c.path_buf  = mem.alloc_bytes(arena, 4096)
-    c.mod_names = mem.alloc_bytes(arena, 8192)
-    c.mod_noff  = mem.alloc_i64(arena, 64)
-    c.mod_nlen  = mem.alloc_i64(arena, 64)
-    c.mod_paths = mem.alloc_bytes(arena, 16384)
-    c.mod_poff  = mem.alloc_i64(arena, 64)
-    c.mod_plen  = mem.alloc_i64(arena, 64)
-    c.mod_soff  = mem.alloc_i64(arena, 64)
+    c.mod_names = mem.alloc_bytes(arena, 2048)
+    c.mod_noff  = mem.alloc_i64(arena, 32)
+    c.mod_nlen  = mem.alloc_i64(arena, 32)
+    c.mod_paths = mem.alloc_bytes(arena, 8192)
+    c.mod_poff  = mem.alloc_i64(arena, 32)
+    c.mod_plen  = mem.alloc_i64(arena, 32)
+    c.mod_soff  = mem.alloc_i64(arena, 32)
 
     c.tk_kind   = mem.alloc_i64(arena, 262144)
     c.tk_off    = mem.alloc_i64(arena, 262144)
@@ -53,25 +54,27 @@ private init_ctx(*ctx.Ctx c, *mem.Arena arena) {
     c.tk_val    = mem.alloc_i64(arena, 262144)
     c.tk_mod    = mem.alloc_i64(arena, 262144)
 
-    c.code      = mem.alloc_bytes(arena, 4194304)
-    c.rodata    = mem.alloc_bytes(arena, 524288)
+    c.code      = mem.alloc_bytes(arena, 1048576)
+    c.rodata    = mem.alloc_bytes(arena, 131072)
     c.ro_len    = 1
 
     c.fn_code_off = mem.alloc_i64(arena, 4096)
 
-    c.cf_patch  = mem.alloc_i64(arena, 65536)
-    c.cf_fn     = mem.alloc_i64(arena, 65536)
-    c.rf_patch  = mem.alloc_i64(arena, 16384)
-    c.rf_ro     = mem.alloc_i64(arena, 16384)
+    c.cf_patch  = mem.alloc_i64(arena, 32768)
+    c.cf_fn     = mem.alloc_i64(arena, 32768)
+    c.rf_patch  = mem.alloc_i64(arena, 8192)
+    c.rf_ro     = mem.alloc_i64(arena, 8192)
+    c.rf_reg    = mem.alloc_i64(arena, 8192)
     c.bf_patch  = mem.alloc_i64(arena, 1024)
     c.bf_off    = mem.alloc_i64(arena, 1024)
+    c.bf_reg    = mem.alloc_i64(arena, 1024)
 
     c.phase_t   = mem.alloc_i64(arena, 8)
     c.sym_ht    = mem.alloc_i64(arena, 24576)
     c.g_pool    = mem.alloc_i64(arena, 524288)
-    c.g_out     = mem.alloc_bytes(arena, 524288)
+    c.g_out     = mem.alloc_bytes(arena, 262144)
     c.g_sec     = mem.alloc_bytes(arena, 262144)
-    c.ir_buf    = mem.alloc_i64(arena, 8388608)
+    c.ir_buf    = mem.alloc_i64(arena, 4194304)
     c.ty_buf    = mem.alloc_i64(arena, 131072)
 }
 
@@ -147,7 +150,7 @@ private print_usage() {
 }
 
 main() {
-    mem.Arena arena = mem.arena_create(268435456)
+    mem.Arena arena = mem.arena_create(536870912)
     u64 argc = os.argc()
     if argc < 2 {
         print_usage()

@@ -165,6 +165,7 @@ private i64 asm_parse_mem(*ctx.Ctx c, ascii s, i64 lo, i64 hi) {
 private i64 asm_save_str(*ctx.Ctx c, ascii s, i64 lo, i64 hi) {
     i64 off = ASM_STR_BASE + c.g_pool[ASM_STR_LEN]
     i64 n = hi - lo
+    ctx.ensure_sec(c, off + n)
     for i in 0..<n {
         c.g_sec[off + i] = u8(s[lo + i])
     }

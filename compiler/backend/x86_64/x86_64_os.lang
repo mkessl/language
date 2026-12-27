@@ -899,9 +899,7 @@ private emit_win64_runtime(*ctx.Ctx c) {
     ctx.e8(c, 228)
     ctx.e8(c, 240) // and rsp, -16
     i64 cm = x86_64.x_call(c)
-    c.cf_patch[c.cf_cnt] = cm
-    c.cf_fn[c.cf_cnt]    = c.main_fn_id
-    c.cf_cnt += 1
+    ctx.add_cf(c, cm, c.main_fn_id)
     x86_64.x_mov_ri(c, ctx.RDI, 0)
     x86_64.x_call_at(c, c.rt_os_exit)
 }
@@ -935,9 +933,7 @@ private emit_freestanding_x64_runtime(*ctx.Ctx c) {
 
     c.rt_start = c.code_len
     i64 cm = x86_64.x_call(c)
-    c.cf_patch[c.cf_cnt] = cm
-    c.cf_fn[c.cf_cnt]    = c.main_fn_id
-    c.cf_cnt += 1
+    ctx.add_cf(c, cm, c.main_fn_id)
     x86_64.x_ret(c)
 }
 
