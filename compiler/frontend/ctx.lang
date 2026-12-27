@@ -73,6 +73,12 @@ const i64 TK_DOTDOT     = 68
 const i64 TK_QUESTION   = 69
 const i64 TK_QQ         = 70
 const i64 TK_DEFER      = 71
+const i64 TK_PERCENT_EQ = 72
+const i64 TK_AMP_EQ     = 73
+const i64 TK_PIPE_EQ    = 74
+const i64 TK_CARET_EQ   = 75
+const i64 TK_SHL_EQ     = 76
+const i64 TK_SHR_EQ     = 77
 
 // Target architectures & OSes
 const i64 ARCH_X86_64       = 0

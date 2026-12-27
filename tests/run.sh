@@ -170,6 +170,8 @@ expect_fail "sw_int_tymis"  "main() { i64 x = 1
 switch x { 'a' { println(1) }
 _ { println(0) } } }"
 
+compile_fail bit_flt_asgn "main() { f64 x = 1.5
+x |= 1.0 }"
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e

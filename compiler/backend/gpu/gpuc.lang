@@ -485,9 +485,15 @@ private i64 gpu_parse_stmt(*ctx.Ctx c) {
             if aop != ctx.TK_ASSIGN {
                 i64 prev = gpu_add_expr(c, GE_BUF_LOAD, pty, pi, idx, 0)
                 i64 bo = GB_ADD
-                if aop == ctx.TK_MINUS_EQ    { bo = GB_SUB }
-                elif aop == ctx.TK_STAR_EQ   { bo = GB_MUL }
-                elif aop == ctx.TK_SLASH_EQ  { bo = GB_DIV }
+                if aop == ctx.TK_MINUS_EQ      { bo = GB_SUB }
+                elif aop == ctx.TK_STAR_EQ     { bo = GB_MUL }
+                elif aop == ctx.TK_SLASH_EQ    { bo = GB_DIV }
+                elif aop == ctx.TK_PERCENT_EQ  { bo = GB_MOD }
+                elif aop == ctx.TK_AMP_EQ      { bo = GB_AND }
+                elif aop == ctx.TK_PIPE_EQ     { bo = GB_OR }
+                elif aop == ctx.TK_CARET_EQ    { bo = GB_XOR }
+                elif aop == ctx.TK_SHL_EQ      { bo = GB_SHL }
+                elif aop == ctx.TK_SHR_EQ      { bo = GB_SHR }
                 rhs = gpu_add_expr(c, GE_BINARY, pty, prev, rhs, bo)
             }
             return gpu_add_stmt(c, GST_BUF_STORE, pi, idx, rhs, 0)
@@ -502,9 +508,15 @@ private i64 gpu_parse_stmt(*ctx.Ctx c) {
             if aop != ctx.TK_ASSIGN {
                 i64 prev = gpu_add_expr(c, GE_VAR, lty, li, 0, 0)
                 i64 bo = GB_ADD
-                if aop == ctx.TK_MINUS_EQ    { bo = GB_SUB }
-                elif aop == ctx.TK_STAR_EQ   { bo = GB_MUL }
-                elif aop == ctx.TK_SLASH_EQ  { bo = GB_DIV }
+                if aop == ctx.TK_MINUS_EQ      { bo = GB_SUB }
+                elif aop == ctx.TK_STAR_EQ     { bo = GB_MUL }
+                elif aop == ctx.TK_SLASH_EQ    { bo = GB_DIV }
+                elif aop == ctx.TK_PERCENT_EQ  { bo = GB_MOD }
+                elif aop == ctx.TK_AMP_EQ      { bo = GB_AND }
+                elif aop == ctx.TK_PIPE_EQ     { bo = GB_OR }
+                elif aop == ctx.TK_CARET_EQ    { bo = GB_XOR }
+                elif aop == ctx.TK_SHL_EQ      { bo = GB_SHL }
+                elif aop == ctx.TK_SHR_EQ      { bo = GB_SHR }
                 rhs = gpu_add_expr(c, GE_BINARY, lty, prev, rhs, bo)
             }
             return gpu_add_stmt(c, GST_ASSIGN, li, rhs, 0, 0)

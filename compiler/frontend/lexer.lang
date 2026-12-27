@@ -147,10 +147,6 @@ private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
     elif ch == 93    { sk = ctx.TK_RBRACKET }
     elif ch == 123   { sk = ctx.TK_LBRACE }
     elif ch == 125   { sk = ctx.TK_RBRACE }
-    elif ch == 38    { sk = ctx.TK_AMP }
-    elif ch == 124   { sk = ctx.TK_PIPE }
-    elif ch == 94    { sk = ctx.TK_CARET }
-    elif ch == 37    { sk = ctx.TK_PERCENT }
     elif ch == 126   { sk = ctx.TK_TILDE }
     if sk != 0 {
         add_tok(c, sk, i, 1, 0, mod_id)
@@ -216,8 +212,13 @@ private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
             k = ctx.TK_LE
             ln = 2
         } elif ch1 == 60 {
-            k = ctx.TK_SHL
-            ln = 2
+            if i + 2 < end_off and i64(c.src[i + 2]) == 61 {
+                k = ctx.TK_SHL_EQ
+                ln = 3
+            } else {
+                k = ctx.TK_SHL
+                ln = 2
+            }
         } else {
             k = ctx.TK_LT
         }
@@ -226,10 +227,43 @@ private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
             k = ctx.TK_GE
             ln = 2
         } elif ch1 == 62 {
-            k = ctx.TK_SHR
-            ln = 2
+            if i + 2 < end_off and i64(c.src[i + 2]) == 61 {
+                k = ctx.TK_SHR_EQ
+                ln = 3
+            } else {
+                k = ctx.TK_SHR
+                ln = 2
+            }
         } else {
             k = ctx.TK_GT
+        }
+    } elif ch == 37 {
+        if ch1 == 61 {
+            k = ctx.TK_PERCENT_EQ
+            ln = 2
+        } else {
+            k = ctx.TK_PERCENT
+        }
+    } elif ch == 38 {
+        if ch1 == 61 {
+            k = ctx.TK_AMP_EQ
+            ln = 2
+        } else {
+            k = ctx.TK_AMP
+        }
+    } elif ch == 124 {
+        if ch1 == 61 {
+            k = ctx.TK_PIPE_EQ
+            ln = 2
+        } else {
+            k = ctx.TK_PIPE
+        }
+    } elif ch == 94 {
+        if ch1 == 61 {
+            k = ctx.TK_CARET_EQ
+            ln = 2
+        } else {
+            k = ctx.TK_CARET
         }
     } elif ch == 33 {
         if ch1 == 61 {

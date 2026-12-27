@@ -505,6 +505,37 @@ main() {
     }
     assert(bseq == 521)
 
+    // Compound bitwise and modulo assignments
+    i64 cm = 0x35
+    cm |= 0x0A
+    assert(cm == 0x3F)
+    cm &= 0x1D
+    assert(cm == 0x1D)
+    cm ^= 0x0F
+    assert(cm == 0x12)
+    cm <<= 3
+    assert(cm == 0x90)
+    cm >>= 2
+    assert(cm == 0x24)
+    cm %= 10
+    assert(cm == 6)
+
+    u64 cu = u64(0xFF00)
+    cu >>= u64(4)
+    cu |= u64(0x000F)
+    cu &= u64(0x0FF3)
+    cu ^= u64(0x00F0)
+    cu <<= u64(1)
+    cu %= u64(1000)
+    assert(cu == u64(686))
+
+    Vec2 cv = { x = 15, y = 40 }
+    cv.x |= 16
+    cv.x &= 29
+    cv.y >>= 2
+    cv.y %= 7
+    assert(cv.x == 29 and cv.y == 3)
+
     mem.arena_destroy(&a)
     println("core_ok")
 }

@@ -2217,7 +2217,11 @@ private low_stmt(*ctx.Ctx c) {
     i64 is_lv = c.g_pool[decl.LS_IS_LVAL]
     i64 lv_ptr = c.g_pool[decl.LS_LVAL_PTR]
     i64 ak = decl.ld_peek(c)
-    if ak == ctx.TK_ASSIGN or ak == ctx.TK_PLUS_EQ or ak == ctx.TK_MINUS_EQ or ak == ctx.TK_STAR_EQ or ak == ctx.TK_SLASH_EQ {
+    bool is_asgn = (ak == ctx.TK_ASSIGN or ak == ctx.TK_PLUS_EQ or ak == ctx.TK_MINUS_EQ or ak == ctx.TK_STAR_EQ or ak == ctx.TK_SLASH_EQ)
+    if ak == ctx.TK_PERCENT_EQ or ak == ctx.TK_AMP_EQ or ak == ctx.TK_PIPE_EQ or ak == ctx.TK_CARET_EQ or ak == ctx.TK_SHL_EQ or ak == ctx.TK_SHR_EQ {
+        is_asgn = true
+    }
+    if is_asgn {
         if is_lv == 0 { ctx.fail_cur(c, "cannot assign to non-lvalue") }
         c.pos += 1
         i64 rhs = low_expr(c, lty)
@@ -2234,9 +2238,20 @@ private low_stmt(*ctx.Ctx c) {
             }
         } else {
             i64 op = ir.OP_ADD
-            if ak == ctx.TK_MINUS_EQ    { op = ir.OP_SUB }
-            elif ak == ctx.TK_STAR_EQ   { op = ir.OP_MUL }
-            elif ak == ctx.TK_SLASH_EQ  { op = ir.OP_DIV }
+            if ak == ctx.TK_MINUS_EQ      { op = ir.OP_SUB }
+            elif ak == ctx.TK_STAR_EQ     { op = ir.OP_MUL }
+            elif ak == ctx.TK_SLASH_EQ    { op = ir.OP_DIV }
+            elif ak == ctx.TK_PERCENT_EQ  { op = ir.OP_MOD }
+            elif ak == ctx.TK_AMP_EQ      { op = ir.OP_AND }
+            elif ak == ctx.TK_PIPE_EQ     { op = ir.OP_OR }
+            elif ak == ctx.TK_CARET_EQ    { op = ir.OP_XOR }
+            elif ak == ctx.TK_SHL_EQ      { op = ir.OP_SHL }
+            elif ak == ctx.TK_SHR_EQ      { op = ir.OP_SHR }
+            if op != ir.OP_ADD and op != ir.OP_SUB and op != ir.OP_MUL and op != ir.OP_DIV {
+                if !types.ty_is_int(c, types.ty_unwrap(c, lty)) {
+                    ctx.fail_cur(c, "bitwise or modulo compound assignment requires integer type")
+                }
+            }
             i64 dst = ir.ir_new_val(c)
             ir.ir_emit(c, op, dst, lty, lhs, rhs)
             ir.ir_store(c, lty, lv_ptr, dst, 0)
