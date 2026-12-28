@@ -565,50 +565,145 @@ private opt_single_store_slots(*ctx.Ctx c, i64 fid) {
     i64 is = c.ir_buf[fb + 7]
     i64 ic = c.ir_buf[fb + 8]
     i64 vc = c.ir_buf[fb + 9]
+    i64 lc = c.ir_buf[fb + 10]
     i64 sc = c.ir_buf[fb + 15]
     if ic <= 0 or sc <= 0 or sc >= 4000 or vc >= 15000 { return }
 
-    i64 entry_end = ic
-    for k in 0..<ic {
-        i64 op = c.ir_buf[ir.IB_IN_BASE + (is + k) * 8]
-        if op == ir.OP_LABEL or op == ir.OP_JMP or op == ir.OP_BR {
-            entry_end = k
-            break
-        }
+    // OPT_A0[v]: def block id; OPT_A1[v]: def inst index (-1 if none)
+    // OPT_A3[l]: label inst index (when lc < 4000)
+    // OPT_A4[s]: store count; OPT_A4[4096+s]: store inst index
+    // OPT_A5[s]: store val;   OPT_A5[4096+s]: store block id
+    // OPT_A6[s]: max load inst index; OPT_A6[4096+s]: max load block id; OPT_A6[8192+i]: cross-block candidates
+    for v in 0..<vc { c.g_pool[OPT_A1 + v] = -1 }
+    for s in 0..<sc {
+        c.g_pool[OPT_A4 + s]        = 0
+        c.g_pool[OPT_A4 + 4096 + s] = -1
+        c.g_pool[OPT_A5 + s]        = -1
+        c.g_pool[OPT_A5 + 4096 + s] = -1
+        c.g_pool[OPT_A6 + s]        = -1
+        c.g_pool[OPT_A6 + 4096 + s] = -1
+    }
+    if lc < 4000 {
+        for l in 0..<lc { c.g_pool[OPT_A3 + l] = -1 }
     }
 
-    // Single pass: count stores and disqualify any slot loaded before its entry-block store
-    for s in 0..<sc {
-        c.g_pool[OPT_A4 + s] = 0
-        c.g_pool[OPT_A5 + s] = -1
-    }
+    i64 entry_end = ic
+    i64 blk = 0
     for k in 0..<ic {
         i64 b = ir.IB_IN_BASE + (is + k) * 8
         i64 op = c.ir_buf[b]
+        if op == ir.OP_NOP { continue }
+        if op == ir.OP_LABEL {
+            if entry_end == ic { entry_end = k }
+            blk += 1
+            i64 lid = c.ir_buf[b + 6]
+            if lid >= 0 and lid < lc and lc < 4000 { c.g_pool[OPT_A3 + lid] = k }
+            continue
+        }
+        if (op == ir.OP_JMP or op == ir.OP_BR) and entry_end == ic {
+            entry_end = k
+        }
+        i64 dst = c.ir_buf[b + 1]
+        if dst >= 0 and dst < vc {
+            c.g_pool[OPT_A0 + dst] = blk
+            c.g_pool[OPT_A1 + dst] = k
+        }
         if op == ir.OP_SLOT_STORE {
             i64 sl = c.ir_buf[b + 6]
             if sl >= 0 and sl < sc {
-                if k >= entry_end {
-                    c.g_pool[OPT_A4 + sl] = 99
+                i64 cnt = c.g_pool[OPT_A4 + sl]
+                if cnt == 0 {
+                    c.g_pool[OPT_A4 + sl]        = 1
+                    c.g_pool[OPT_A4 + 4096 + sl] = k
+                    c.g_pool[OPT_A5 + sl]        = c.ir_buf[b + 3]
+                    c.g_pool[OPT_A5 + 4096 + sl] = blk
                 } else {
-                    c.g_pool[OPT_A4 + sl] += 1
-                    c.g_pool[OPT_A5 + sl] = c.ir_buf[b + 3]
+                    c.g_pool[OPT_A4 + sl] = 99
                 }
             }
         } elif op == ir.OP_SLOT_LOAD {
             i64 sl = c.ir_buf[b + 6]
-            if sl >= 0 and sl < sc and c.g_pool[OPT_A4 + sl] == 0 {
-                c.g_pool[OPT_A4 + sl] = 99
+            if sl >= 0 and sl < sc {
+                if c.g_pool[OPT_A4 + sl] == 0 {
+                    c.g_pool[OPT_A4 + sl] = 99
+                } elif c.g_pool[OPT_A4 + sl] == 1 {
+                    c.g_pool[OPT_A6 + sl]        = k
+                    c.g_pool[OPT_A6 + 4096 + sl] = blk
+                }
             }
         }
     }
 
+    i64 cross_cnt = 0
     bool any = false
     for s in 0..<sc {
-        if c.g_pool[OPT_A4 + s] == 1 and c.g_pool[OPT_A5 + s] >= 0 {
+        if c.g_pool[OPT_A4 + s] != 1 {
+            c.g_pool[OPT_A4 + s] = 0
+            continue
+        }
+        i64 sv  = c.g_pool[OPT_A5 + s]
+        i64 sk  = c.g_pool[OPT_A4 + 4096 + s]
+        i64 sb  = c.g_pool[OPT_A5 + 4096 + s]
+        i64 mlk = c.g_pool[OPT_A6 + s]
+        i64 mlb = c.g_pool[OPT_A6 + 4096 + s]
+        if sv < 0 or sv >= vc {
+            c.g_pool[OPT_A4 + s] = 0
+            continue
+        }
+        i64 dk = c.g_pool[OPT_A1 + sv]
+        if dk < 0 or dk >= sk {
+            c.g_pool[OPT_A4 + s] = 0
+            continue
+        }
+        if sk < entry_end {
             any = true
+            continue
+        }
+        // Non-entry single-store slot: require def dominates store and at least one load after store
+        if mlk <= sk or (dk >= entry_end and c.g_pool[OPT_A0 + sv] != sb) {
+            c.g_pool[OPT_A4 + s] = 0
+            continue
+        }
+        if mlb == sb {
+            // Same basic block: zero labels between sk and mlk -> strictly dominated
+            any = true
+        } elif lc < 4000 {
+            c.g_pool[OPT_A6 + 8192 + cross_cnt] = s
+            cross_cnt += 1
         } else {
             c.g_pool[OPT_A4 + s] = 0
+        }
+    }
+
+    // Disqualify any cross-block candidate whose (sk..mlk] region has an external jump entry
+    if cross_cnt > 0 {
+        for k in 0..<ic {
+            i64 b = ir.IB_IN_BASE + (is + k) * 8
+            i64 op = c.ir_buf[b]
+            if op != ir.OP_JMP and op != ir.OP_BR { continue }
+            i64 tc = 1
+            if op == ir.OP_BR { tc = 2 }
+            for ti in 0..<tc {
+                i64 tl = c.ir_buf[b + 6 + ti]
+                if tl >= 0 and tl < lc {
+                    i64 lpos = c.g_pool[OPT_A3 + tl]
+                    if lpos >= 0 {
+                        for ci in 0..<cross_cnt {
+                            i64 cs = c.g_pool[OPT_A6 + 8192 + ci]
+                            if c.g_pool[OPT_A4 + cs] == 1 {
+                                i64 csk  = c.g_pool[OPT_A4 + 4096 + cs]
+                                i64 cmlk = c.g_pool[OPT_A6 + cs]
+                                if lpos > csk and lpos <= cmlk and (k < csk or k > cmlk) {
+                                    c.g_pool[OPT_A4 + cs] = 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ci in 0..<cross_cnt {
+            if c.g_pool[OPT_A4 + c.g_pool[OPT_A6 + 8192 + ci]] == 1 { any = true }
         }
     }
     if !any { return }
@@ -1082,11 +1177,16 @@ private opt_block_cse(*ctx.Ctx c, i64 fid) {
 
     // OPT_A4[0..sc-1]: current SSA val known in slot s within this basic block (-1 if unknown)
     // OPT_A5[0..511]: 64-slot direct-mapped CSE hash table (8 i64s/slot: op, ty, a, b, aux1, dst, epoch, 0)
+    // OPT_A5[512..1023]: 64-slot direct-mapped OP_LOAD CSE table (8 i64s/slot: a, aux1, ty, dst, epoch, 0, 0, 0)
     // OPT_A5[1024..1151]: 64-entry bounds table (2 i64s/entry: idx, len)
     // OPT_A5[2048..6143]: dirty slot list for O(dirty) reset per block
     bool has_alias = false
-    i64 cse_epoch = 1
-    for ci in 0..<64 { c.g_pool[OPT_A5 + ci * 8 + 6] = 0 }
+    i64 cse_epoch  = 1
+    i64 load_epoch = 1
+    for ci in 0..<64 {
+        c.g_pool[OPT_A5 + ci * 8 + 6] = 0
+        c.g_pool[OPT_A5 + 512 + ci * 8 + 4] = 0
+    }
     i64 bnd_cnt = 0
     i64 dirty_cnt = 0
     for s in 0..<sc { c.g_pool[OPT_A4 + s] = -1 }
@@ -1106,6 +1206,7 @@ private opt_block_cse(*ctx.Ctx c, i64 fid) {
             }
             dirty_cnt = 0
             cse_epoch += 1
+            load_epoch += 1
             bnd_cnt = 0
             continue
         }
@@ -1125,6 +1226,7 @@ private opt_block_cse(*ctx.Ctx c, i64 fid) {
                     }
                 }
             }
+            load_epoch += 1
             continue
         }
         if has_alias {
@@ -1141,6 +1243,32 @@ private opt_block_cse(*ctx.Ctx c, i64 fid) {
         i64 a    = c.ir_buf[b + 3]
         i64 bv   = c.ir_buf[b + 4]
         i64 aux1 = c.ir_buf[b + 6]
+
+        if op == ir.OP_STORE or op == ir.OP_MEMCPY or op == ir.OP_MEMZERO or op == ir.OP_SPAWN or op == ir.OP_BUILTIN or op == ir.OP_PRINT {
+            load_epoch += 1
+            continue
+        }
+        if op == ir.OP_LOAD {
+            if dst >= 0 and a >= 0 {
+                i64 lslot = ((a * 31) ^ (aux1 * 17) ^ (ty * 7)) & 63
+                i64 lb = OPT_A5 + 512 + lslot * 8
+                if c.g_pool[lb + 4] == load_epoch and c.g_pool[lb] == a and c.g_pool[lb + 1] == aux1 and c.g_pool[lb + 2] == ty {
+                    if !has_alias {
+                        opt_init_a2(c, vc)
+                        has_alias = true
+                    }
+                    c.g_pool[OPT_A2 + dst] = c.g_pool[lb + 3]
+                    c.ir_buf[b] = ir.OP_NOP
+                } else {
+                    c.g_pool[lb]     = a
+                    c.g_pool[lb + 1] = aux1
+                    c.g_pool[lb + 2] = ty
+                    c.g_pool[lb + 3] = dst
+                    c.g_pool[lb + 4] = load_epoch
+                }
+            }
+            continue
+        }
 
         if op == ir.OP_SLOT_STORE {
             if aux1 >= 0 and aux1 < sc {
@@ -2397,9 +2525,11 @@ private bool opt_inv_is_hoistable(*ctx.Ctx c, i64 b, i64 vc, i64 h, bool seen_st
     return false
 }
 
-private i64 opt_inv_collect_hoists(*ctx.Ctx c, i64 is, i64 h, i64 back, i64 vc) {
+private i64 opt_inv_collect_hoists(*ctx.Ctx c, i64 is, i64 h, i64 back, i64 vc, bool mem_clean) {
     i64 hcnt = 0
     bool seen_store = false
+    bool seen_trap  = false
+    i64 safe_base = -1
     for k in (h + 1)..<back {
         i64 b = ir.IB_IN_BASE + (is + k) * 8
         i64 op = c.ir_buf[b]
@@ -2407,8 +2537,28 @@ private i64 opt_inv_collect_hoists(*ctx.Ctx c, i64 is, i64 h, i64 back, i64 vc) 
         if op == ir.OP_LABEL or op == ir.OP_BR or op == ir.OP_JMP or op == ir.OP_RET or op == ir.OP_TRAP or op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_SPAWN or op == ir.OP_PRINT or op == ir.OP_BUILTIN {
             break
         }
+        if op == ir.OP_BOUNDS or op == ir.OP_DIV or op == ir.OP_MOD {
+            seen_trap = true
+            continue
+        }
         if op == ir.OP_STORE or op == ir.OP_SLOT_STORE {
             seen_store = true
+            continue
+        }
+        if op == ir.OP_LOAD and mem_clean {
+            i64 la = c.ir_buf[b + 3]
+            if la >= 0 and la < vc and c.g_pool[OPT_A1 + la] >= 0 and c.g_pool[OPT_A1 + la] < h {
+                if !seen_trap {
+                    if safe_base < 0 { safe_base = la }
+                    if hcnt < 64 {
+                        c.g_pool[OPT_A5 + hcnt] = k
+                        hcnt += 1
+                    }
+                } elif la == safe_base and hcnt < 64 {
+                    c.g_pool[OPT_A5 + hcnt] = k
+                    hcnt += 1
+                }
+            }
             continue
         }
         if opt_inv_is_hoistable(c, b, vc, h, seen_store) and hcnt < 64 {
@@ -2442,7 +2592,15 @@ private bool opt_inv_licm_once(*ctx.Ctx c, i64 fid) {
         if need_pre and c.g_pool[OPT_A3 + h_lbl] != 2 { continue }
         if !need_pre and c.g_pool[OPT_A3 + h_lbl] != 1 { continue }
 
-        i64 hcnt = opt_inv_collect_hoists(c, is, h, back, vc)
+        bool mem_clean = true
+        for mk in (h + 1)..<back {
+            i64 mop = c.ir_buf[ir.IB_IN_BASE + (is + mk) * 8]
+            if mop == ir.OP_STORE or mop == ir.OP_MEMCPY or mop == ir.OP_MEMZERO or mop == ir.OP_CALL or mop == ir.OP_CALL_EXT or mop == ir.OP_SPAWN or mop == ir.OP_BUILTIN or mop == ir.OP_PRINT {
+                mem_clean = false
+                break
+            }
+        }
+        i64 hcnt = opt_inv_collect_hoists(c, is, h, back, vc, mem_clean)
         if hcnt == 0 { continue }
 
         ir.ir_ensure(c, ic + 128)
