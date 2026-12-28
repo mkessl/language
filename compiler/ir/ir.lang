@@ -144,10 +144,15 @@ i64 ir_new_slot(*ctx.Ctx c) {
     return s
 }
 
+ir_ensure(*ctx.Ctx c, i64 extra) {
+    i64 base = IB_IN_BASE + c.ir_buf[IB_INST_CNT] * 8
+    i64 need = base + extra * 8
+    if need > i64(c.ir_buf.len) { ctx.ensure_ir(c, base, need) }
+}
+
 i64 ir_emit(*ctx.Ctx c, i64 op, i64 dst, i64 ty, i64 a, i64 b) {
     i64 idx = c.ir_buf[IB_INST_CNT]
     i64 base = IB_IN_BASE + idx * 8
-    if base + 8 > i64(c.ir_buf.len) { ctx.ensure_ir(c, base, base + 8) }
     c.ir_buf[IB_INST_CNT] = idx + 1
     c.ir_buf[base]     = op
     c.ir_buf[base + 1] = dst
@@ -615,6 +620,7 @@ private ir_opt_tco(*ctx.Ctx c, i64 fid) {
 
     i64 tco_lbl = c.ir_buf[fb + 10]
     c.ir_buf[fb + 10] = tco_lbl + 1
+    ir_ensure(c, ic * 2 + 128)
     i64 new_is = c.ir_buf[IB_INST_CNT]
     i64 vc = c.ir_buf[fb + 9]
 
@@ -1010,6 +1016,7 @@ private ir_opt_scev(*ctx.Ctx c, i64 fid) {
             continue
         }
 
+        ir_ensure(c, ic + 64)
         i64 new_is = c.ir_buf[IB_INST_CNT]
         c.ir_buf[IB_CUR_VCNT] = vc
         c.ir_buf[IB_CUR_LCNT] = c.ir_buf[fb + 10]

@@ -256,6 +256,7 @@ private opt_scalarize_16b(*ctx.Ctx c, i64 fid) {
     }
 
     // Rebuild function instructions, replacing each write with entry loads and aliasing reads
+    ir.ir_ensure(c, ic * 3 + 128)
     i64 new_is = c.ir_buf[ir.IB_INST_CNT]
     // Copy write-kind out of OPT_A2 into OPT_A4[v] BEFORE clearing OPT_A2 for aliases
     for v in 0..<vc {
@@ -530,6 +531,7 @@ private opt_sroa_struct(*ctx.Ctx c, i64 fid) {
     }
     if ok_cnt == 0 { return }
 
+    ir.ir_ensure(c, ic * 4 + 256)
     i64 new_is = c.ir_buf[ir.IB_INST_CNT]
     c.ir_buf[ir.IB_CUR_VCNT] = vc
     opt_sroa_rewrite(c, is, ic, lim)
@@ -662,6 +664,7 @@ private opt_inline_into(*ctx.Ctx c, i64 fid) {
     }
     if !has_cand { return }
 
+    ir.ir_ensure(c, ic + 4096)
     i64 new_is = c.ir_buf[ir.IB_INST_CNT]
     i64 budget = 0
     for k in 0..<ic {
@@ -1286,6 +1289,7 @@ private bool opt_licm_once(*ctx.Ctx c, i64 fid) {
         if hoist_cnt == 0 { continue }
 
         // Mark hoisted indices in OPT_A5[1024..]
+        ir.ir_ensure(c, ic + 128)
         i64 new_is = c.ir_buf[ir.IB_INST_CNT]
         opt_copy_range(c, is, 0, h)
         for hi in 0..<hoist_cnt {
@@ -1494,6 +1498,7 @@ private bool opt_bce_once(*ctx.Ctx c, i64 fid) {
 
         // Emit preheader guarded bounds check right before h, then remove the per-iter OP_BOUNDS
         // Guard only activates if the loop actually executes >= 1 time (iv_init < lim or iv_init <= lim).
+        ir.ir_ensure(c, ic + 256)
         i64 new_is = c.ir_buf[ir.IB_INST_CNT]
         c.ir_buf[ir.IB_CUR_VCNT] = vc
         c.ir_buf[ir.IB_CUR_LCNT] = lc
@@ -1722,6 +1727,7 @@ private opt_assoc_tre(*ctx.Ctx c, i64 fid) {
     //     n_sl = nxt
     //     if nxt > C { jmp L_tre }
     //   return acc_sl + n_sl (or ret_c)
+    ir.ir_ensure(c, ic + 256)
     i64 new_is = c.ir_buf[ir.IB_INST_CNT]
     c.ir_buf[ir.IB_CUR_VCNT] = 0
     c.ir_buf[ir.IB_CUR_LCNT] = 0
@@ -2096,6 +2102,7 @@ private bool opt_loop_invert_once(*ctx.Ctx c, i64 fid) {
         }
 
         // Rotate: entry guard [h+1..br_k], body [body_k..back), latch [h+1..br_k] -> br ? body_lbl : exit_lbl, rest [back+1..ic).
+        ir.ir_ensure(c, ic * 2 + 128)
         i64 new_is = c.ir_buf[ir.IB_INST_CNT]
         c.ir_buf[ir.IB_CUR_VCNT] = vc
         opt_copy_range(c, is, 0, h)
@@ -2232,6 +2239,7 @@ private bool opt_sink_cold_ret_once(*ctx.Ctx c, i64 fid) {
 
         if !opt_has_back_edge_before(c, is, ic, lc, af + 1, k) { continue }
 
+        ir.ir_ensure(c, ic + 64)
         i64 new_is = c.ir_buf[ir.IB_INST_CNT]
         opt_copy_range(c, is, 0, rs)
         opt_copy_range(c, is, re + 1, ic)
@@ -2382,6 +2390,7 @@ private bool opt_inv_licm_once(*ctx.Ctx c, i64 fid) {
         i64 hcnt = opt_inv_collect_hoists(c, is, h, back, vc)
         if hcnt == 0 { continue }
 
+        ir.ir_ensure(c, ic + 128)
         i64 new_is = c.ir_buf[ir.IB_INST_CNT]
         c.ir_buf[ir.IB_CUR_LCNT] = lc
         if need_pre {
@@ -2603,6 +2612,7 @@ private bool opt_inv_bce_once(*ctx.Ctx c, i64 fid) {
         i64 bnd_k = opt_inv_find_off_bce(c, is, h, back, epk, vc)
         if bnd_k < 0 { continue }
 
+        ir.ir_ensure(c, ic + 128)
         i64 new_is = c.ir_buf[ir.IB_INST_CNT]
         c.ir_buf[ir.IB_CUR_VCNT] = vc
         c.ir_buf[ir.IB_CUR_LCNT] = lc

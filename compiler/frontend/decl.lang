@@ -513,7 +513,10 @@ bool ld_is_var_decl(*ctx.Ctx c) {
     if c.tk_kind[c.pos] == ctx.TK_IDENT {
         if c.pos + 1 >= c.tk_cnt { return false }
         i64 k1 = c.tk_kind[c.pos + 1]
-        if k1 != ctx.TK_IDENT and k1 != ctx.TK_LT and k1 != ctx.TK_BANG and k1 != ctx.TK_DOT {
+        if k1 == ctx.TK_IDENT {
+            return c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 2] == ctx.TK_ASSIGN
+        }
+        if k1 != ctx.TK_LT and k1 != ctx.TK_BANG and k1 != ctx.TK_DOT {
             return false
         }
         if k1 == ctx.TK_DOT {
