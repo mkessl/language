@@ -408,6 +408,7 @@ private rv_emit_os_run(*ctx.Ctx c) {
 // ===== RISC-V 64 Multi-OS Runtime =====
 
 private rv_emit_runtime(*ctx.Ctx c) {
+    ctx.ensure_code(c, c.code_len + 32768)
     c.ro_nl    = ctx.ro_add_str(c, "\n")
     c.ro_space = ctx.ro_add_str(c, " ")
     i64 ro_minus = ctx.ro_add_str(c, "-")
@@ -1220,6 +1221,7 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
     i64 fp_off = stk + 8
     i64 frame_sz = types.ty_align_up(stk + 16, 16)
 
+    if c.code_len + 8192 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
     rv_add_imm(c, RV_SP, RV_SP, 0 - frame_sz)
     rv_store(c, RV_SP, ra_off, RV_RA, 8)
     rv_store(c, RV_SP, fp_off, RV_FP, 8)
@@ -1241,6 +1243,7 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
     c.g_pool[159999] = 0
 
     for k in 0..<ic {
+        if c.code_len + 4096 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
         i64 b   = ir.IB_IN_BASE + (is + k) * 8
         i64 op  = c.ir_buf[b]
         i64 dst = c.ir_buf[b + 1]

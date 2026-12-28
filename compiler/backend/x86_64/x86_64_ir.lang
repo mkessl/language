@@ -9,17 +9,17 @@ import backend/x86_64/x86_64_ra
 import tools/tools
 import mem
 
-// Per-function branch/label/cold-stub scratch in c.g_pool[150000..195000] & [464990..476000]
+// Per-function branch/label/cold-stub scratch in c.g_pool[119996..129000] & [150000..195000]
 const i64 XG_LBLOFF   = 150000 // lbl_off[l] (up to 4096 labels)
 const i64 XG_LBLSEEN  = 154200 // 1 if label l already emitted
 const i64 XG_JFIX     = 160000 // jfix[i*2+0]=patch_off, [+1]=target_lbl (up to 16384 fixups)
 const i64 XG_JCNT     = 159999
-const i64 XG_OVF_CNT  = 464996
-const i64 XG_BND_CNT  = 464997
-const i64 XG_DIV_CNT  = 464998
-const i64 XG_OVF_FIX  = 465000 // up to 3000 overflow branch fixups
-const i64 XG_BND_FIX  = 468000 // up to 3000 bounds branch fixups
-const i64 XG_DIV_FIX  = 471000 // up to 3000 div0 branch fixups
+const i64 XG_OVF_CNT  = 119996
+const i64 XG_BND_CNT  = 119997
+const i64 XG_DIV_CNT  = 119998
+const i64 XG_OVF_FIX  = 120000 // up to 3000 overflow branch fixups
+const i64 XG_BND_FIX  = 123000 // up to 3000 bounds branch fixups
+const i64 XG_DIV_FIX  = 126000 // up to 3000 div0 branch fixups
 
 private xg_add_jfix(*ctx.Ctx c, i64 patch_off, i64 lbl) {
     i64 cnt = c.g_pool[XG_JCNT]
@@ -1232,12 +1232,8 @@ private i64 xg_find_cmov_end(*ctx.Ctx c, i64 is, i64 ic, i64 k) {
     if ts >= ic or c.ir_buf[ir.IB_IN_BASE + (is + ts) * 8] != ir.OP_LABEL or c.ir_buf[ir.IB_IN_BASE + (is + ts) * 8 + 6] != t_lbl {
         return -1
     }
-    for j in 0..<ic {
-        if j == k { continue }
-        i64 jb  = ir.IB_IN_BASE + (is + j) * 8
-        i64 jop = c.ir_buf[jb]
-        if jop == ir.OP_JMP and c.ir_buf[jb + 6] == t_lbl { return -1 }
-        if jop == ir.OP_BR and (c.ir_buf[jb + 6] == t_lbl or c.ir_buf[jb + 7] == t_lbl) { return -1 }
+    if t_lbl < 0 or t_lbl >= 4096 or c.g_pool[x86_64_ra.RA_LBL_REFS + t_lbl] != 1 {
+        return -1
     }
 
     i64 scan = ts + 1
@@ -1513,6 +1509,7 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
     c.fn_code_off[fid] = c.code_len
 
     x86_64_ra.ra_run_func(c, fid)
+    if c.code_len + 8192 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
 
     i64 is = c.ir_buf[fb + 7]
     i64 ic = c.ir_buf[fb + 8]
@@ -1566,7 +1563,8 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
         // Move incoming parameters to their assigned homes (conflict-free by x86_64_ra).
         i64 reg_base = 0
         if has_sret { reg_base = 1 }
-        for k in 0..<ic {
+        i64 pend = c.g_pool[x86_64_ra.RA_META + x86_64_ra.RM_PARAM_END]
+        for k in 0..<pend {
             i64 b = ir.IB_IN_BASE + (is + k) * 8
             i64 op = c.ir_buf[b]
             if op == ir.OP_SRET_PTR {
@@ -1600,6 +1598,7 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
 
     i64 k = k_start
     while k < ic {
+        if c.code_len + 4096 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
         i64 b   = ir.IB_IN_BASE + (is + k) * 8
         i64 op  = c.ir_buf[b]
         i64 dst = c.ir_buf[b + 1]
@@ -2015,6 +2014,7 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
     }
 
     // Emit cold out-of-line panic stubs at end of function (zero hot-path jmp/call overhead)
+    if c.code_len + 4096 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
     i64 ovf_cnt = c.g_pool[XG_OVF_CNT]
     if ovf_cnt > 0 {
         i64 tgt = c.code_len
@@ -2045,11 +2045,22 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
 
 x64_compile_ir(*ctx.Ctx c, *mem.Arena arena, ascii asm_path) {
     c.main_fn_id = c.ir_buf[ir.IB_MAIN_FN]
+    i64 n = c.ir_buf[ir.IB_FN_CNT]
+    i64 live_ic = 0
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            live_ic += c.ir_buf[fb + 8]
+        }
+    }
+    i64 est_bytes = live_ic * 6 + 32768
+    if c.fast_mode != 0 { est_bytes = live_ic * 14 + 32768 }
+    ctx.ensure_code(c, est_bytes)
     x86_64_os.x64_emit_os_runtime(c)
     if i64(asm_path.len) > 0 {
         tools.tools_assemble_asm(c, arena, asm_path)
     }
-    i64 n = c.ir_buf[ir.IB_FN_CNT]
     ctx.ensure_fn_code(c, n)
     for fid in 0..<n {
         xg_emit_func(c, fid)

@@ -898,8 +898,10 @@ emit_elf64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     b_u64(elf, 216, 4096)
     b_u64(elf, 224, 4096)
 
+    []u8 code_dst = elf[code_off..<code_end]
+    []u8 code_src = c.code[0..<c.code_len]
     for i in 0..<c.code_len {
-        elf[code_off + i] = c.code[i]
+        code_dst[i] = code_src[i]
     }
     for i in 0..<c.ro_len {
         elf[ro_off + i] = c.rodata[i]
@@ -1995,7 +1997,9 @@ emit_elf64_dyn(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     b_u64(elf, 328, dynamic_len)
     b_u64(elf, 336, 8)
 
-    for i in 0..<c.code_len { elf[code_off + i] = c.code[i] }
+    []u8 code_dst = elf[code_off..<code_end]
+    []u8 code_src = c.code[0..<c.code_len]
+    for i in 0..<c.code_len { code_dst[i] = code_src[i] }
     for i in 0..<c.ro_len   { elf[ro_off + i] = c.rodata[i] }
     for i in 0..<c.g_out_len { elf[dyn_base + i] = c.g_out[i] }
 

@@ -452,6 +452,7 @@ private a64_emit_os_run(*ctx.Ctx c) {
 // ===== ARM64 Multi-OS Runtime =====
 
 private a64_emit_runtime(*ctx.Ctx c) {
+    ctx.ensure_code(c, c.code_len + 32768)
     c.ro_nl    = ctx.ro_add_str(c, "\n")
     c.ro_space = ctx.ro_add_str(c, " ")
     i64 ro_minus = ctx.ro_add_str(c, "-")
@@ -1234,6 +1235,7 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
     i64 frame_sz = types.ty_align_up(stk, 16)
 
     // Prologue
+    if c.code_len + 8192 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
     a64_stp_pre(c, A64_FP, A64_LR)
     a64_mov_rr(c, A64_FP, A64_SP)
     if frame_sz > 0 { a64_add_imm(c, A64_SP, A64_SP, 0 - frame_sz) }
@@ -1254,6 +1256,7 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
     c.g_pool[159999] = 0
 
     for k in 0..<ic {
+        if c.code_len + 4096 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
         i64 b   = ir.IB_IN_BASE + (is + k) * 8
         i64 op  = c.ir_buf[b]
         i64 dst = c.ir_buf[b + 1]

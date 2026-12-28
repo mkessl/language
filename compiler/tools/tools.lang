@@ -285,6 +285,7 @@ private asm_emit_line(*ctx.Ctx c, ascii s, i64 lo, i64 hi) {
     }
 
     // Split mnemonic and operands
+    if c.code_len + 256 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 16384) }
     i64 mend = lo
     while mend < hi and !asm_is_sp(i64(u8(s[mend]))) { mend += 1 }
     i64 rlo = asm_trim_lo(s, mend, hi)

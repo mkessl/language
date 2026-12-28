@@ -464,14 +464,12 @@ ensure_ir(*Ctx c, i64 used, i64 need) {
 
 e8(*Ctx c, i64 b) {
     i64 p = c.code_len
-    if p >= i64(c.code.len) { ensure_code(c, p + 1) }
     c.code[p] = u8(b & 255)
     c.code_len = p + 1
 }
 
 e32(*Ctx c, i64 v) {
     i64 p = c.code_len
-    if p + 4 > i64(c.code.len) { ensure_code(c, p + 4) }
     c.code[p]     = u8(v & 255)
     c.code[p + 1] = u8((v >> 8) & 255)
     c.code[p + 2] = u8((v >> 16) & 255)
@@ -481,7 +479,6 @@ e32(*Ctx c, i64 v) {
 
 e64(*Ctx c, i64 v) {
     i64 p = c.code_len
-    if p + 8 > i64(c.code.len) { ensure_code(c, p + 8) }
     c.code[p]     = u8(v & 255)
     c.code[p + 1] = u8((v >> 8) & 255)
     c.code[p + 2] = u8((v >> 16) & 255)

@@ -938,6 +938,7 @@ private emit_freestanding_x64_runtime(*ctx.Ctx c) {
 }
 
 x64_emit_os_runtime(*ctx.Ctx c) {
+    ctx.ensure_code(c, c.code_len + 32768)
     if c.target_os == ctx.OS_LINUX {
         x86_64.emit_runtime(c)
         x86_64.emit_runtime_ext(c)

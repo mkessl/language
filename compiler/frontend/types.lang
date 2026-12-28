@@ -124,42 +124,40 @@ i64 ty_ext1(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8 + 4] }
 i64 ty_ext2(*ctx.Ctx c, i64 id)  { return c.ty_buf[TB_TY_BASE + id * 8 + 5] }
 
 bool ty_is_int(*ctx.Ctx c, i64 id) {
-    i64 k = ty_kind(c, id)
+    i64 k = c.ty_buf[TB_TY_BASE + id * 8]
     return k == TYK_INT or k == TYK_UINT
 }
 
 bool ty_is_signed(*ctx.Ctx c, i64 id) {
-    return ty_kind(c, id) == TYK_INT
+    return c.ty_buf[TB_TY_BASE + id * 8] == TYK_INT
 }
 
 bool ty_is_float(*ctx.Ctx c, i64 id) {
-    return ty_kind(c, id) == TYK_FLOAT
+    return c.ty_buf[TB_TY_BASE + id * 8] == TYK_FLOAT
 }
 
 bool ty_is_num(*ctx.Ctx c, i64 id) {
-    i64 k = ty_kind(c, id)
+    i64 k = c.ty_buf[TB_TY_BASE + id * 8]
     return k == TYK_INT or k == TYK_UINT or k == TYK_FLOAT
 }
 
 bool ty_is_slice_like(*ctx.Ctx c, i64 id) {
-    i64 k = ty_kind(c, id)
+    i64 k = c.ty_buf[TB_TY_BASE + id * 8]
     return k == TYK_SLICE or k == TYK_ASCII or k == TYK_UTF32
 }
 
 bool ty_is_agg(*ctx.Ctx c, i64 id) {
-    i64 k = ty_kind(c, id)
-    if k == TYK_STRUCT or k == TYK_UNION or k == TYK_ARRAY or k == TYK_SLICE or k == TYK_ASCII or k == TYK_UTF32 or k == TYK_ARENA or k == TYK_OPT or k == TYK_RESULT {
-        return true
+    i64 k = c.ty_buf[TB_TY_BASE + id * 8]
+    while k == TYK_DISTINCT {
+        id = c.ty_buf[TB_TY_BASE + id * 8 + 3]
+        k = c.ty_buf[TB_TY_BASE + id * 8]
     }
-    if k == TYK_DISTINCT {
-        return ty_is_agg(c, ty_elem(c, id))
-    }
-    return false
+    return k == TYK_STRUCT or k == TYK_UNION or k == TYK_ARRAY or k == TYK_SLICE or k == TYK_ASCII or k == TYK_UTF32 or k == TYK_ARENA or k == TYK_OPT or k == TYK_RESULT
 }
 
 i64 ty_unwrap(*ctx.Ctx c, i64 id) {
-    while ty_kind(c, id) == TYK_DISTINCT {
-        id = ty_elem(c, id)
+    while c.ty_buf[TB_TY_BASE + id * 8] == TYK_DISTINCT {
+        id = c.ty_buf[TB_TY_BASE + id * 8 + 3]
     }
     return id
 }
