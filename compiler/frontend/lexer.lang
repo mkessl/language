@@ -4,15 +4,11 @@ import frontend/ctx
 import mem
 import fs
 
-private bool is_ident_start(i64 ch) {
-    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or ch == 95
-}
-
 private i64 lex_keyword(*ctx.Ctx c, i64 so, i64 ln) {
     if ln < 2 or ln > 8 { return ctx.TK_IDENT }
     i64 ch0 = i64(c.src[so])
+    i64 ch1 = i64(c.src[so + 1])
     if ln == 2 {
-        i64 ch1 = i64(c.src[so + 1])
         if ch0 == 105 {
             if ch1 == 102 { return ctx.TK_IF }
             if ch1 == 110 { return ctx.TK_IN }
@@ -22,47 +18,53 @@ private i64 lex_keyword(*ctx.Ctx c, i64 so, i64 ln) {
         return ctx.TK_IDENT
     }
     if ln == 3 {
-        if ch0 == 102 and ctx.span_eq_str(c, so, 3, "for") { return ctx.TK_FOR }
-        if ch0 == 97  and ctx.span_eq_str(c, so, 3, "and") { return ctx.TK_AND }
+        i64 ch2 = i64(c.src[so + 2])
+        if ch0 == 102 and ch1 == 111 and ch2 == 114 { return ctx.TK_FOR }
+        if ch0 == 97  and ch1 == 110 and ch2 == 100 { return ctx.TK_AND }
         return ctx.TK_IDENT
     }
     if ln == 4 {
+        i64 ch2 = i64(c.src[so + 2])
+        i64 ch3 = i64(c.src[so + 3])
         if ch0 == 101 {
-            if ctx.span_eq_str(c, so, 4, "elif") { return ctx.TK_ELIF }
-            if ctx.span_eq_str(c, so, 4, "else") { return ctx.TK_ELSE }
-            if ctx.span_eq_str(c, so, 4, "enum") { return ctx.TK_ENUM }
+            if ch1 == 108 {
+                if ch2 == 105 and ch3 == 102 { return ctx.TK_ELIF }
+                if ch2 == 115 and ch3 == 101 { return ctx.TK_ELSE }
+            } elif ch1 == 110 and ch2 == 117 and ch3 == 109 {
+                return ctx.TK_ENUM
+            }
         } elif ch0 == 116 {
-            if ctx.span_eq_str(c, so, 4, "true") { return ctx.TK_TRUE }
-            if ctx.span_eq_str(c, so, 4, "type") { return ctx.TK_TYPE }
-        } elif ch0 == 110 and ctx.span_eq_str(c, so, 4, "none") {
+            if ch1 == 114 and ch2 == 117 and ch3 == 101 { return ctx.TK_TRUE }
+            if ch1 == 121 and ch2 == 112 and ch3 == 101 { return ctx.TK_TYPE }
+        } elif ch0 == 110 and ch1 == 111 and ch2 == 110 and ch3 == 101 {
             return ctx.TK_NONE
         }
         return ctx.TK_IDENT
     }
     if ln == 5 {
-        if ch0 == 99  and ctx.span_eq_str(c, so, 5, "const") { return ctx.TK_CONST }
-        if ch0 == 119 and ctx.span_eq_str(c, so, 5, "while") { return ctx.TK_WHILE }
-        if ch0 == 98  and ctx.span_eq_str(c, so, 5, "break") { return ctx.TK_BREAK }
-        if ch0 == 102 and ctx.span_eq_str(c, so, 5, "false") { return ctx.TK_FALSE }
-        if ch0 == 117 and ctx.span_eq_str(c, so, 5, "union") { return ctx.TK_UNION }
-        if ch0 == 100 and ctx.span_eq_str(c, so, 5, "defer") { return ctx.TK_DEFER }
+        if ch0 == 99  and ch1 == 111 and ctx.span_eq_str(c, so, 5, "const") { return ctx.TK_CONST }
+        if ch0 == 119 and ch1 == 104 and ctx.span_eq_str(c, so, 5, "while") { return ctx.TK_WHILE }
+        if ch0 == 98  and ch1 == 114 and ctx.span_eq_str(c, so, 5, "break") { return ctx.TK_BREAK }
+        if ch0 == 102 and ch1 == 97  and ctx.span_eq_str(c, so, 5, "false") { return ctx.TK_FALSE }
+        if ch0 == 117 and ch1 == 110 and ctx.span_eq_str(c, so, 5, "union") { return ctx.TK_UNION }
+        if ch0 == 100 and ch1 == 101 and ctx.span_eq_str(c, so, 5, "defer") { return ctx.TK_DEFER }
         return ctx.TK_IDENT
     }
     if ln == 6 {
-        if ch0 == 105 and ctx.span_eq_str(c, so, 6, "import") { return ctx.TK_IMPORT }
+        if ch0 == 105 and ch1 == 109 and ctx.span_eq_str(c, so, 6, "import") { return ctx.TK_IMPORT }
         if ch0 == 115 {
-            if ctx.span_eq_str(c, so, 6, "struct") { return ctx.TK_STRUCT }
-            if ctx.span_eq_str(c, so, 6, "switch") { return ctx.TK_SWITCH }
+            if ch1 == 116 and ctx.span_eq_str(c, so, 6, "struct") { return ctx.TK_STRUCT }
+            if ch1 == 119 and ctx.span_eq_str(c, so, 6, "switch") { return ctx.TK_SWITCH }
         }
-        if ch0 == 114 and ctx.span_eq_str(c, so, 6, "return") { return ctx.TK_RETURN }
-        if ch0 == 101 and ctx.span_eq_str(c, so, 6, "extern") { return ctx.TK_EXTERN }
+        if ch0 == 114 and ch1 == 101 and ctx.span_eq_str(c, so, 6, "return") { return ctx.TK_RETURN }
+        if ch0 == 101 and ch1 == 120 and ctx.span_eq_str(c, so, 6, "extern") { return ctx.TK_EXTERN }
         return ctx.TK_IDENT
     }
     if ln == 7 {
-        if ch0 == 112 and ctx.span_eq_str(c, so, 7, "private") { return ctx.TK_PRIVATE }
+        if ch0 == 112 and ch1 == 114 and ctx.span_eq_str(c, so, 7, "private") { return ctx.TK_PRIVATE }
         return ctx.TK_IDENT
     }
-    if ch0 == 99 and ctx.span_eq_str(c, so, 8, "continue") { return ctx.TK_CONTINUE }
+    if ch0 == 99 and ch1 == 111 and ctx.span_eq_str(c, so, 8, "continue") { return ctx.TK_CONTINUE }
     return ctx.TK_IDENT
 }
 
@@ -77,26 +79,38 @@ private bool is_builtin_mod(*ctx.Ctx c, i64 off, i64 len) {
 }
 
 i64 find_module(*ctx.Ctx c, i64 off, i64 len) {
-    for i in 0..<c.mod_cnt {
-        i64 mlen = c.mod_nlen[i]
-        if mlen == len {
+    if len <= 0 { return -1 }
+    u8 ch0 = c.src[off]
+    i64 mc = c.mod_cnt
+    for i in 0..<mc {
+        if c.mod_nlen[i] == len {
             i64 moff = c.mod_noff[i]
-            bool eq = true
-            for j in 0..<len {
-                if c.mod_names[moff + j] != c.src[off + j] {
-                    eq = false
-                    break
+            if c.mod_names[moff] == ch0 {
+                bool eq = true
+                for j in 1..<len {
+                    if c.mod_names[moff + j] != c.src[off + j] {
+                        eq = false
+                        break
+                    }
                 }
+                if eq { return i }
             }
-            if eq { return i }
         }
     }
     return -1
 }
 
+private add_tok0(*ctx.Ctx c, i64 kind, i64 off, i64 len, i64 mod_id) {
+    i64 idx = c.tk_cnt
+    c.tk_kind[idx] = kind
+    c.tk_off[idx]  = off
+    c.tk_len[idx]  = len
+    c.tk_mod[idx]  = mod_id
+    c.tk_cnt = idx + 1
+}
+
 private add_tok(*ctx.Ctx c, i64 kind, i64 off, i64 len, i64 val, i64 mod_id) {
     i64 idx = c.tk_cnt
-    if idx >= i64(c.tk_kind.len) { ctx.ensure_tok(c, idx + 1) }
     c.tk_kind[idx] = kind
     c.tk_off[idx]  = off
     c.tk_len[idx]  = len
@@ -149,7 +163,7 @@ private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
     elif ch == 125   { sk = ctx.TK_RBRACE }
     elif ch == 126   { sk = ctx.TK_TILDE }
     if sk != 0 {
-        add_tok(c, sk, i, 1, 0, mod_id)
+        add_tok0(c, sk, i, 1, mod_id)
         return i + 1
     }
 
@@ -289,30 +303,192 @@ private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
     } else {
         ctx.fail_off(c, mod_id, i, "unexpected character in source")
     }
-    add_tok(c, k, i, ln, 0, mod_id)
+    add_tok0(c, k, i, ln, mod_id)
     return i + ln
 }
 
-private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
-    i64 i = start_off
-    while i < end_off {
-        i64 ch = i64(c.src[i])
-        if ch == 32 or ch == 9 or ch == 13 {
+private i64 lex_number(*ctx.Ctx c, i64 so, i64 end_off, i64 mod_id) {
+    i64 i = so
+    i64 ch = i64(c.src[so])
+    i64 val = 0
+    if ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 120 or i64(c.src[i + 1]) == 88) {
+        i += 2
+        while i < end_off {
+            i64 d = i64(c.src[i])
+            if d == 95 {
+                i += 1
+            } elif d >= 48 and d <= 57 {
+                val = (val << 4) | (d - 48)
+                i += 1
+            } elif d >= 65 and d <= 70 {
+                val = (val << 4) | (d - 55)
+                i += 1
+            } elif d >= 97 and d <= 102 {
+                val = (val << 4) | (d - 87)
+                i += 1
+            } else {
+                break
+            }
+        }
+    } elif ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 98 or i64(c.src[i + 1]) == 66) {
+        i += 2
+        while i < end_off {
+            i64 d = i64(c.src[i])
+            if d == 95 {
+                i += 1
+            } elif d == 48 or d == 49 {
+                val = (val << 1) | (d - 48)
+                i += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        bool is_flt = false
+        u64 uval = u64(0)
+        i64 d_cnt = 0
+        while i < end_off {
+            i64 d = i64(c.src[i])
+            if d == 95 {
+                i += 1
+            } elif d >= 48 and d <= 57 {
+                if d_cnt < 19 {
+                    uval = uval * u64(10) + u64(d - 48)
+                } elif d_cnt == 19 {
+                    i64 uv = i64(uval)
+                    if uv >= 0 and (uv < 1844674407370955161 or (uv == 1844674407370955161 and d <= 53)) {
+                        uval = uval * u64(10) + u64(d - 48)
+                    }
+                }
+                if d_cnt > 0 or d != 48 { d_cnt += 1 }
+                i += 1
+            } else {
+                break
+            }
+        }
+        val = i64(uval)
+        if i + 1 < end_off and i64(c.src[i]) == 46 and i64(c.src[i + 1]) >= 48 and i64(c.src[i + 1]) <= 57 {
+            is_flt = true
             i += 1
             while i < end_off {
-                i64 w = i64(c.src[i])
-                if w == 32 or w == 9 or w == 13 { i += 1 }
-                else { break }
+                i64 d = i64(c.src[i])
+                if d == 95 or (d >= 48 and d <= 57) {
+                    i += 1
+                } else {
+                    break
+                }
             }
+        }
+        if is_flt {
+            i64 fbits = ctx.parse_f64_bits(c, so, i - so)
+            add_tok(c, ctx.TK_FLOAT, so, i - so, fbits, mod_id)
+            return i
+        }
+    }
+    add_tok(c, ctx.TK_INT, so, i - so, val, mod_id)
+    return i
+}
+
+private i64 lex_chunk(*ctx.Ctx c, i64 start_off, i64 limit, i64 end_off, i64 mod_id) {
+    []u8 src = c.src[0..<end_off]
+    i64 i = start_off
+    i64 t = c.tk_cnt
+    while i < limit {
+        i64 ch = i64(src[i])
+        if ch <= 32 {
+            if ch == 32 or ch == 9 or ch == 13 {
+                i += 1
+                while i < end_off {
+                    i64 w = i64(src[i])
+                    if w == 32 or w == 9 or w == 13 { i += 1 }
+                    else { break }
+                }
+                continue
+            }
+            if ch == 10 {
+                c.tk_kind[t] = ctx.TK_NL
+                c.tk_off[t]  = i
+                c.tk_len[t]  = 1
+                c.tk_mod[t]  = mod_id
+                t += 1
+                i += 1
+                continue
+            }
+            c.tk_cnt = t
+            ctx.fail_off(c, mod_id, i, "unexpected control character in source")
+        }
+        if (ch >= 97 and ch <= 122) or ch == 95 or (ch >= 65 and ch <= 90) {
+            i64 so = i
+            i += 1
+            while i < end_off {
+                i64 ic = i64(src[i])
+                if (ic >= 97 and ic <= 122) or ic == 95 or (ic >= 48 and ic <= 57) or (ic >= 65 and ic <= 90) {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            i64 ln = i - so
+            i64 kind = ctx.TK_IDENT
+            if ch >= 97 and ln >= 2 and ln <= 8 { kind = lex_keyword(c, so, ln) }
+            c.tk_kind[t] = kind
+            c.tk_off[t]  = so
+            c.tk_len[t]  = ln
+            c.tk_mod[t]  = mod_id
+            t += 1
             continue
         }
-        if ch == 10 {
-            add_tok(c, ctx.TK_NL, i, 1, 0, mod_id)
+        i64 sk = 0
+        if ch == 40      { sk = ctx.TK_LPAREN }
+        elif ch == 41    { sk = ctx.TK_RPAREN }
+        elif ch == 44    { sk = ctx.TK_COMMA }
+        elif ch == 91    { sk = ctx.TK_LBRACKET }
+        elif ch == 93    { sk = ctx.TK_RBRACKET }
+        elif ch == 123   { sk = ctx.TK_LBRACE }
+        elif ch == 125   { sk = ctx.TK_RBRACE }
+        elif ch == 46 and (i + 1 >= end_off or i64(src[i + 1]) != 46) { sk = ctx.TK_DOT }
+        elif ch == 61 and (i + 1 >= end_off or i64(src[i + 1]) != 61) { sk = ctx.TK_ASSIGN }
+        elif ch == 43 and (i + 1 >= end_off or (i64(src[i + 1]) != 61 and i64(src[i + 1]) != 37)) { sk = ctx.TK_PLUS }
+        elif ch == 45 and (i + 1 >= end_off or (i64(src[i + 1]) != 61 and i64(src[i + 1]) != 37)) { sk = ctx.TK_MINUS }
+        if sk != 0 {
+            c.tk_kind[t] = sk
+            c.tk_off[t]  = i
+            c.tk_len[t]  = 1
+            c.tk_mod[t]  = mod_id
+            t += 1
             i += 1
             continue
         }
-        if ch == 47 and i + 1 < end_off and i64(c.src[i + 1]) == 47 {
-            while i < end_off and i64(c.src[i]) != 10 {
+        if ch >= 48 and ch <= 57 {
+            i64 so = i
+            i64 val = ch - 48
+            i += 1
+            if i >= end_off {
+                c.tk_kind[t] = ctx.TK_INT
+                c.tk_off[t]  = so
+                c.tk_len[t]  = 1
+                c.tk_val[t]  = val
+                c.tk_mod[t]  = mod_id
+                t += 1
+                continue
+            }
+            i64 nc = i64(src[i])
+            if (nc < 48 or nc > 57) and nc != 95 and nc != 46 and nc != 120 and nc != 88 and nc != 98 and nc != 66 {
+                c.tk_kind[t] = ctx.TK_INT
+                c.tk_off[t]  = so
+                c.tk_len[t]  = 1
+                c.tk_val[t]  = val
+                c.tk_mod[t]  = mod_id
+                t += 1
+                continue
+            }
+            c.tk_cnt = t
+            i = lex_number(c, so, end_off, mod_id)
+            t = c.tk_cnt
+            continue
+        }
+        if ch == 47 and i + 1 < end_off and i64(src[i + 1]) == 47 {
+            while i < end_off and i64(src[i]) != 10 {
                 i += 1
             }
             continue
@@ -320,118 +496,42 @@ private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
         if ch == 34 {
             i64 so = i
             i += 1
-            while i < end_off and i64(c.src[i]) != 34 {
-                if i64(c.src[i]) == 92 { i += 1 }
+            while i < end_off and i64(src[i]) != 34 {
+                if i64(src[i]) == 92 { i += 1 }
                 i += 1
             }
             if i < end_off { i += 1 }
-            add_tok(c, ctx.TK_STR, so, i - so, 0, mod_id)
+            c.tk_kind[t] = ctx.TK_STR
+            c.tk_off[t]  = so
+            c.tk_len[t]  = i - so
+            c.tk_mod[t]  = mod_id
+            t += 1
             continue
         }
         if ch == 39 {
+            c.tk_cnt = t
             i = lex_char(c, i, end_off, mod_id)
+            t = c.tk_cnt
             continue
         }
-        if ch >= 48 and ch <= 57 {
-            i64 so = i
-            i64 val = 0
-            if ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 120 or i64(c.src[i + 1]) == 88) {
-                i += 2
-                while i < end_off {
-                    i64 d = i64(c.src[i])
-                    if d == 95 {
-                        i += 1
-                    } elif d >= 48 and d <= 57 {
-                        val = (val << 4) | (d - 48)
-                        i += 1
-                    } elif d >= 65 and d <= 70 {
-                        val = (val << 4) | (d - 55)
-                        i += 1
-                    } elif d >= 97 and d <= 102 {
-                        val = (val << 4) | (d - 87)
-                        i += 1
-                    } else {
-                        break
-                    }
-                }
-            } elif ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 98 or i64(c.src[i + 1]) == 66) {
-                i += 2
-                while i < end_off {
-                    i64 d = i64(c.src[i])
-                    if d == 95 {
-                        i += 1
-                    } elif d == 48 or d == 49 {
-                        val = (val << 1) | (d - 48)
-                        i += 1
-                    } else {
-                        break
-                    }
-                }
-            } else {
-                bool is_flt = false
-                u64 uval = u64(0)
-                i64 d_cnt = 0
-                while i < end_off {
-                    i64 d = i64(c.src[i])
-                    if d == 95 {
-                        i += 1
-                    } elif d >= 48 and d <= 57 {
-                        if d_cnt < 19 {
-                            uval = uval * u64(10) + u64(d - 48)
-                        } elif d_cnt == 19 {
-                            i64 uv = i64(uval)
-                            if uv >= 0 and (uv < 1844674407370955161 or (uv == 1844674407370955161 and d <= 53)) {
-                                uval = uval * u64(10) + u64(d - 48)
-                            }
-                        }
-                        if d_cnt > 0 or d != 48 { d_cnt += 1 }
-                        i += 1
-                    } else {
-                        break
-                    }
-                }
-                val = i64(uval)
-                if i + 1 < end_off and i64(c.src[i]) == 46 and i64(c.src[i + 1]) >= 48 and i64(c.src[i + 1]) <= 57 {
-                    is_flt = true
-                    i += 1
-                    while i < end_off {
-                        i64 d = i64(c.src[i])
-                        if d == 95 or (d >= 48 and d <= 57) {
-                            i += 1
-                        } else {
-                            break
-                        }
-                    }
-                }
-                if is_flt {
-                    i64 fbits = ctx.parse_f64_bits(c, so, i - so)
-                    add_tok(c, ctx.TK_FLOAT, so, i - so, fbits, mod_id)
-                    continue
-                }
-            }
-            add_tok(c, ctx.TK_INT, so, i - so, val, mod_id)
-            continue
-        }
-        if is_ident_start(ch) {
-            i64 so = i
-            i += 1
-            while i < end_off {
-                i64 ic = i64(c.src[i])
-                if (ic >= 97 and ic <= 122) or (ic >= 65 and ic <= 90) or (ic >= 48 and ic <= 57) or ic == 95 {
-                    i += 1
-                } else {
-                    break
-                }
-            }
-            i64 ln = i - so
-            i64 kind = lex_keyword(c, so, ln)
-            add_tok(c, kind, so, ln, 0, mod_id)
-            continue
-        }
-
+        c.tk_cnt = t
         i = lex_punct(c, i, end_off, mod_id)
+        t = c.tk_cnt
     }
-    add_tok(c, ctx.TK_NL, end_off, 0, 0, mod_id)
+    c.tk_cnt = t
+    return i
+}
+
+private lex_range(*ctx.Ctx c, i64 start_off, i64 end_off, i64 mod_id) {
+    i64 i = start_off
+    while i < end_off {
+        i64 limit = i + 4096
+        if limit > end_off { limit = end_off }
+        ctx.ensure_tok(c, c.tk_cnt + 4098)
+        i = lex_chunk(c, i, limit, end_off, mod_id)
+    }
+    ctx.ensure_tok(c, c.tk_cnt + 2)
+    add_tok0(c, ctx.TK_NL, end_off, 0, mod_id)
 }
 
 private record_mod_path(*ctx.Ctx c, ascii path, i64 mod_id) {
