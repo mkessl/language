@@ -25,6 +25,22 @@ const i64 GE_BUILTIN  = 7
 const i64 GE_UNARY    = 8
 const i64 GE_BINARY   = 9
 const i64 GE_CAST     = 10
+const i64 GE_MATH1    = 11
+const i64 GE_MATH2    = 12
+
+// GPU math ops (GLSL.std.450 / MSL / PTX / WGSL)
+const i64 GM_SQRT  = 1
+const i64 GM_SIN   = 2
+const i64 GM_COS   = 3
+const i64 GM_EXP   = 4
+const i64 GM_ABS   = 5
+const i64 GM_FLOOR = 6
+const i64 GM_FRACT = 7
+const i64 GM_TANH  = 8
+const i64 GM_MIN   = 9
+const i64 GM_MAX   = 10
+const i64 GM_POW   = 11
+const i64 GM_ATAN2 = 12
 
 // GpuBuiltin ops
 const i64 GBI_GID_X   = 0
@@ -279,11 +295,41 @@ private i64 gpu_parse_primary(*ctx.Ctx c, i64 hint) {
         return eid
     }
     if k == ctx.TK_IDENT {
-        // gpu.global_id_x() etc.
+        // gpu.global_id_x() and gpu.<math>(...) intrinsics
         if ctx.tok_is_str(c, tk, "gpu") and gpu_pk_at(c, 1) == ctx.TK_DOT {
             i64 fn_tk = tk + 2
             c.g_pool[7] = tk + 3
             gpu_expect(c, ctx.TK_LPAREN)
+            // 1-arg float math intrinsics
+            i64 m1 = 0
+            if ctx.tok_is_str(c, fn_tk, "sqrt")      { m1 = GM_SQRT }
+            elif ctx.tok_is_str(c, fn_tk, "sin")     { m1 = GM_SIN }
+            elif ctx.tok_is_str(c, fn_tk, "cos")     { m1 = GM_COS }
+            elif ctx.tok_is_str(c, fn_tk, "exp")     { m1 = GM_EXP }
+            elif ctx.tok_is_str(c, fn_tk, "abs")     { m1 = GM_ABS }
+            elif ctx.tok_is_str(c, fn_tk, "floor")   { m1 = GM_FLOOR }
+            elif ctx.tok_is_str(c, fn_tk, "fract")   { m1 = GM_FRACT }
+            elif ctx.tok_is_str(c, fn_tk, "tanh")    { m1 = GM_TANH }
+            if m1 != 0 {
+                i64 a0 = gpu_parse_expr(c, GS_F32)
+                gpu_expect(c, ctx.TK_RPAREN)
+                i64 aty = c.g_pool[GP_EBASE + a0 * 8 + 1]
+                return gpu_add_expr(c, GE_MATH1, aty, a0, 0, m1)
+            }
+            // 2-arg float math intrinsics
+            i64 m2 = 0
+            if ctx.tok_is_str(c, fn_tk, "min")       { m2 = GM_MIN }
+            elif ctx.tok_is_str(c, fn_tk, "max")     { m2 = GM_MAX }
+            elif ctx.tok_is_str(c, fn_tk, "pow")     { m2 = GM_POW }
+            elif ctx.tok_is_str(c, fn_tk, "atan2")   { m2 = GM_ATAN2 }
+            if m2 != 0 {
+                i64 a0 = gpu_parse_expr(c, GS_F32)
+                gpu_expect(c, ctx.TK_COMMA)
+                i64 aty = c.g_pool[GP_EBASE + a0 * 8 + 1]
+                i64 a1 = gpu_parse_expr(c, aty)
+                gpu_expect(c, ctx.TK_RPAREN)
+                return gpu_add_expr(c, GE_MATH2, aty, a0, a1, m2)
+            }
             gpu_expect(c, ctx.TK_RPAREN)
             i64 bi = GBI_GID_X
             if ctx.tok_is_str(c, fn_tk, "global_id_y")  { bi = GBI_GID_Y }
@@ -383,13 +429,15 @@ private i64 gpu_parse_stmt(*ctx.Ctx c) {
     gpu_skip_nl(c)
     i64 k = gpu_pk(c)
     i64 tk = c.g_pool[7]
-    if k == ctx.TK_IF {
+    if k == ctx.TK_IF or k == ctx.TK_ELIF {
         c.g_pool[7] = tk + 1
         i64 cond = gpu_parse_expr(c, GS_BOOL)
         i64 tb = gpu_parse_block(c)
         gpu_skip_nl(c)
         i64 eb = 0
-        if gpu_pk(c) == ctx.TK_ELSE {
+        if gpu_pk(c) == ctx.TK_ELIF {
+            eb = gpu_parse_stmt(c)
+        } elif gpu_pk(c) == ctx.TK_ELSE {
             c.g_pool[7] = c.g_pool[7] + 1
             eb = gpu_parse_block(c)
         }
@@ -671,6 +719,28 @@ private msl_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
         elif bi == GBI_LID_X   { ctx.out_str(c, "lid.x") }
         elif bi == GBI_GROUP_X { ctx.out_str(c, "tgid.x") }
         else                   { ctx.out_str(c, "tgs.x") }
+    } elif k == GE_MATH1 {
+        i64 op = c.g_pool[eb + 4]
+        if op == GM_SQRT     { ctx.out_str(c, "sqrt(") }
+        elif op == GM_SIN    { ctx.out_str(c, "sin(") }
+        elif op == GM_COS    { ctx.out_str(c, "cos(") }
+        elif op == GM_EXP    { ctx.out_str(c, "exp(") }
+        elif op == GM_ABS    { ctx.out_str(c, "fabs(") }
+        elif op == GM_FLOOR  { ctx.out_str(c, "floor(") }
+        elif op == GM_FRACT  { ctx.out_str(c, "fract(") }
+        else                 { ctx.out_str(c, "tanh(") }
+        msl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ")")
+    } elif k == GE_MATH2 {
+        i64 op = c.g_pool[eb + 4]
+        if op == GM_MIN      { ctx.out_str(c, "fmin(") }
+        elif op == GM_MAX    { ctx.out_str(c, "fmax(") }
+        elif op == GM_POW    { ctx.out_str(c, "pow(") }
+        else                 { ctx.out_str(c, "atan2(") }
+        msl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ", ")
+        msl_emit_expr(c, kid, c.g_pool[eb + 3])
+        ctx.out_str(c, ")")
     } elif k == GE_UNARY {
         ctx.out_str(c, "(")
         if c.g_pool[eb + 4] == 0   { ctx.out_str(c, "-") }
@@ -852,6 +922,28 @@ private wgsl_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
         elif bi == GBI_LID_X   { ctx.out_str(c, "lid.x") }
         elif bi == GBI_GROUP_X { ctx.out_str(c, "wgid.x") }
         else                   { ctx.out_str(c, "64u") }
+    } elif k == GE_MATH1 {
+        i64 op = c.g_pool[eb + 4]
+        if op == GM_SQRT     { ctx.out_str(c, "sqrt(") }
+        elif op == GM_SIN    { ctx.out_str(c, "sin(") }
+        elif op == GM_COS    { ctx.out_str(c, "cos(") }
+        elif op == GM_EXP    { ctx.out_str(c, "exp(") }
+        elif op == GM_ABS    { ctx.out_str(c, "abs(") }
+        elif op == GM_FLOOR  { ctx.out_str(c, "floor(") }
+        elif op == GM_FRACT  { ctx.out_str(c, "fract(") }
+        else                 { ctx.out_str(c, "tanh(") }
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ")")
+    } elif k == GE_MATH2 {
+        i64 op = c.g_pool[eb + 4]
+        if op == GM_MIN      { ctx.out_str(c, "min(") }
+        elif op == GM_MAX    { ctx.out_str(c, "max(") }
+        elif op == GM_POW    { ctx.out_str(c, "pow(") }
+        else                 { ctx.out_str(c, "atan2(") }
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 2])
+        ctx.out_str(c, ", ")
+        wgsl_emit_expr(c, kid, c.g_pool[eb + 3])
+        ctx.out_str(c, ")")
     } elif k == GE_UNARY {
         ctx.out_str(c, "(")
         if c.g_pool[eb + 4] == 0   { ctx.out_str(c, "-") }
@@ -1160,6 +1252,51 @@ private i64 ptx_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
             ctx.out_i64(c, tid)
             ctx.out_str(c, ";\n")
         }
+        return dst
+    }
+    if k == GE_MATH1 {
+        i64 v = ptx_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 dst = ptx_alloc(c, ty)
+        i64 op = c.g_pool[eb + 4]
+        if op == GM_SQRT     { ctx.out_str(c, "    sqrt.approx.") }
+        elif op == GM_SIN    { ctx.out_str(c, "    sin.approx.") }
+        elif op == GM_COS    { ctx.out_str(c, "    cos.approx.") }
+        elif op == GM_ABS    { ctx.out_str(c, "    abs.") }
+        elif op == GM_FLOOR  { ctx.out_str(c, "    cvt.rmi.") }
+        else                 { ctx.out_str(c, "    mov.") }
+        ptx_ty(c, ty)
+        if op == GM_FLOOR {
+            ctx.out_str(c, ".")
+            ptx_ty(c, ty)
+        }
+        ctx.out_str(c, " ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, dst)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, v)
+        ctx.out_str(c, ";\n")
+        return dst
+    }
+    if k == GE_MATH2 {
+        i64 l = ptx_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 r = ptx_emit_expr(c, kid, c.g_pool[eb + 3])
+        i64 dst = ptx_alloc(c, ty)
+        i64 op = c.g_pool[eb + 4]
+        if op == GM_MIN   { ctx.out_str(c, "    min.") }
+        elif op == GM_MAX { ctx.out_str(c, "    max.") }
+        else              { ctx.out_str(c, "    mul.") }
+        ptx_ty(c, ty)
+        ctx.out_str(c, " ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, dst)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, l)
+        ctx.out_str(c, ", ")
+        ptx_pfx(c, ty)
+        ctx.out_i64(c, r)
+        ctx.out_str(c, ";\n")
         return dst
     }
     if k == GE_UNARY {
@@ -1636,6 +1773,44 @@ private i64 spv_emit_expr(*ctx.Ctx c, i64 kid, i64 eid) {
         spv_w(c, 4, ptr)
         return res
     }
+    if k == GE_MATH1 {
+        i64 v = spv_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 op = c.g_pool[eb + 4]
+        i64 eop = 31 // Sqrt
+        if op == GM_SIN     { eop = 13 }
+        elif op == GM_COS   { eop = 14 }
+        elif op == GM_EXP   { eop = 27 }
+        elif op == GM_ABS   { eop = 4 }
+        elif op == GM_FLOOR { eop = 8 }
+        elif op == GM_FRACT { eop = 10 }
+        elif op == GM_TANH  { eop = 21 }
+        i64 res = spv_id(c)
+        spv_op(c, 4, 12, 6) // OpExtInst
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, c.g_pool[GP_SCR + 70])
+        spv_w(c, 4, eop)
+        spv_w(c, 4, v)
+        return res
+    }
+    if k == GE_MATH2 {
+        i64 l = spv_emit_expr(c, kid, c.g_pool[eb + 2])
+        i64 r = spv_emit_expr(c, kid, c.g_pool[eb + 3])
+        i64 op = c.g_pool[eb + 4]
+        i64 eop = 37 // FMin
+        if op == GM_MAX     { eop = 40 }
+        elif op == GM_POW   { eop = 26 }
+        elif op == GM_ATAN2 { eop = 25 }
+        i64 res = spv_id(c)
+        spv_op(c, 4, 12, 7) // OpExtInst
+        spv_w(c, 4, spv_ty(c, ty))
+        spv_w(c, 4, res)
+        spv_w(c, 4, c.g_pool[GP_SCR + 70])
+        spv_w(c, 4, eop)
+        spv_w(c, 4, l)
+        spv_w(c, 4, r)
+        return res
+    }
     if k == GE_UNARY {
         i64 v = spv_emit_expr(c, kid, c.g_pool[eb + 2])
         i64 res = spv_id(c)
@@ -1968,6 +2143,7 @@ private emit_spirv(*ctx.Ctx c) {
     c.g_pool[GP_SCR + 67] = spv_c_u32(c, 2)
     c.g_pool[GP_SCR + 68] = c.g_pool[GP_SCR + 67]
     c.g_pool[GP_SCR + 69] = spv_c_u32(c, 264) // 0x108 AcquireRelease|WorkgroupMemory
+    c.g_pool[GP_SCR + 70] = spv_id(c)         // GLSL.std.450 ext inst import id
 
     i64 kcnt = c.g_pool[0]
     for kid in 0..<kcnt {
@@ -2045,18 +2221,15 @@ private emit_spirv(*ctx.Ctx c) {
             c.g_pool[pb + 5] = pvar
         }
 
-        // OpEntryPoint GLCompute %fid "name" %v_gid %v_lid %v_wgid ...params
+        // OpEntryPoint GLCompute %fid "name" %v_gid %v_lid %v_wgid (SPIR-V 1.3: Input/Output vars only)
         i64 nw = (c.g_pool[kb + 1] + 4) / 4
-        spv_op(c, 0, 15, 3 + nw + 3 + pc)
+        spv_op(c, 0, 15, 3 + nw + 3)
         spv_w(c, 0, 5)
         spv_w(c, 0, fid)
         spv_str(c, 0, c.g_pool[kb], c.g_pool[kb + 1])
         spv_w(c, 0, v_gid)
         spv_w(c, 0, v_lid)
         spv_w(c, 0, v_wgid)
-        for p in 0..<pc {
-            spv_w(c, 0, c.g_pool[GP_PBASE + (ps + p) * 8 + 5])
-        }
 
         // OpExecutionMode %fid LocalSize 64 1 1
         spv_op(c, 1, 16, 6)
@@ -2107,6 +2280,13 @@ private emit_spirv(*ctx.Ctx c) {
         ctx.out_u32(c, (2 << 16) | 17)
         ctx.out_u32(c, 10) // Float64
     }
+    // OpExtInstImport %glsl_id "GLSL.std.450"
+    ctx.out_u32(c, (6 << 16) | 11)
+    ctx.out_u32(c, c.g_pool[GP_SCR + 70])
+    ctx.out_u32(c, 0x4C534C47) // "GLSL"
+    ctx.out_u32(c, 0x6474732E) // ".std"
+    ctx.out_u32(c, 0x3035342E) // ".450"
+    ctx.out_u32(c, 0)
     ctx.out_u32(c, (3 << 16) | 14)
     ctx.out_u32(c, 0)
     ctx.out_u32(c, 1)

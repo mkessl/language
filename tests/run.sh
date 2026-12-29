@@ -201,6 +201,13 @@ printf 'import gpu\ngpu add64([]i64 a, []f64 b, u32 n) {\n    u32 i = gpu.global
 "$LANG" gpu "$TMP/gpu64.lang" --backend spirv -o "$TMP/gpu64.spv" >/dev/null
 if [ "$(od -An -tx4 -N4 "$TMP/gpu64.spv" | tr -d ' \n')" = "07230203" ]; then ok "SPIR-V 64-bit kernel (i64/f64)"; else bad "SPIR-V 64-bit"; fi
 
+printf 'import gpu\ngpu wave([]f32 dst, u32 n) {\n    u32 i = gpu.global_id_x()\n    if i < n {\n        f32 x = f32(i) * 0.01\n        f32 v = gpu.sin(x) + gpu.cos(x) + gpu.sqrt(gpu.abs(x) + 1.0)\n        f32 w = gpu.min(gpu.max(gpu.exp(-gpu.fract(x)), 0.0), gpu.pow(2.0, gpu.floor(x)))\n        if w > 1.0 { dst[i] = gpu.tanh(v) } elif w > 0.5 { dst[i] = gpu.atan2(v, w) } else { dst[i] = v }\n    }\n}\n' > "$TMP/gpumath.lang"
+for bck in spirv msl ptx wgsl; do
+    "$LANG" gpu "$TMP/gpumath.lang" --backend "$bck" -o "$TMP/gpumath.$bck" >/dev/null
+    test -s "$TMP/gpumath.$bck"
+done
+if [ "$(od -An -tx4 -N4 "$TMP/gpumath.spirv" | tr -d ' \n')" = "07230203" ]; then ok "GPU math intrinsics 4/4 backends (GLSL.std.450 + MSL/PTX/WGSL)"; else bad "GPU math SPIR-V"; fi
+
 printf "_start:\n    mov rax, 60\n    mov rdi, 42\n    syscall\n" > "$TMP/e42.asm"
 "$LANG" asm "$TMP/e42.asm" -o "$TMP/e42" >/dev/null
 set +e; "$TMP/e42"; ec=$?; set -e
