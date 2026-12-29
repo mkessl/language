@@ -36,6 +36,8 @@ const i64 RG_VISALL = 120000
 const i64 RG_SLOC   = 140000
 const i64 RG_LBLOFF = 150000
 const i64 RG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind, 0]
+const i64 RV_RT_THREAD_SPAWN = 99504
+const i64 RV_RT_THREAD_JOIN  = 99505
 
 // ===== RISC-V 64 32-bit Instruction Encoder =====
 
@@ -85,6 +87,7 @@ private rv_slli(*ctx.Ctx c, i64 rd, i64 rs1, i64 sh)  { rv_w(c, rv_i(sh & 63, rs
 private rv_srli(*ctx.Ctx c, i64 rd, i64 rs1, i64 sh)  { rv_w(c, rv_i(sh & 63, rs1, 5, rd, 0x13)) }
 private rv_srai(*ctx.Ctx c, i64 rd, i64 rs1, i64 sh)  { rv_w(c, rv_i(0x400 | (sh & 63), rs1, 5, rd, 0x13)) }
 private rv_ret(*ctx.Ctx c)                            { rv_w(c, rv_i(0, RV_RA, 0, RV_ZERO, 0x67)) }
+private rv_jalr(*ctx.Ctx c, i64 rd, i64 rs1)          { rv_w(c, rv_i(0, rs1, 0, rd, 0x67)) }
 
 private rv_ecall(*ctx.Ctx c, i64 nr) {
     rv_li(c, RV_A7, nr)
@@ -406,6 +409,90 @@ private rv_emit_os_run(*ctx.Ctx c) {
 }
 
 // ===== RISC-V 64 Multi-OS Runtime =====
+
+private rv_emit_threads(*ctx.Ctx c) {
+    // __rt_thread_spawn(a0=fn_addr, a1=arg) -> a0=tcb
+    c.g_pool[RV_RT_THREAD_SPAWN] = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        rv_li(c, RV_A0, 0)
+        rv_ret(c)
+        c.g_pool[RV_RT_THREAD_JOIN] = c.code_len
+        rv_ret(c)
+        return
+    }
+    rv_addi(c, RV_SP, RV_SP, -32)
+    rv_store(c, RV_SP, 24, RV_RA, 8)
+    rv_store(c, RV_SP, 16, RV_S1, 8)
+    rv_store(c, RV_SP, 8, RV_S2, 8)
+    rv_mv(c, RV_S1, RV_A0)
+    rv_mv(c, RV_S2, RV_A1)
+    // mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    rv_li(c, RV_A0, 0)
+    rv_li(c, RV_A1, 65536)
+    rv_li(c, RV_A2, 3)
+    rv_li(c, RV_A3, 34)
+    rv_li(c, RV_A4, -1)
+    rv_li(c, RV_A5, 0)
+    rv_ecall(c, 222)
+    // tcb = stack_base + 65472 (16-byte aligned; stack grows downward below tcb)
+    rv_add_imm(c, RV_A1, RV_A0, 65472)
+    rv_store(c, RV_A1, 0, RV_A0, 8)
+    rv_store(c, RV_A1, 8, RV_S1, 8)
+    rv_store(c, RV_A1, 16, RV_S2, 8)
+    rv_li(c, RV_T0, 1)
+    rv_store(c, RV_A1, 24, RV_T0, 4)
+    rv_mv(c, RV_S1, RV_A1)
+    // clone(flags=0x250F00, child_stack=tcb, ptid=0, tls=0, ctid=&tcb+24)
+    rv_li(c, RV_A0, 0x250F00)
+    rv_li(c, RV_A2, 0)
+    rv_li(c, RV_A3, 0)
+    rv_addi(c, RV_A4, RV_A1, 24)
+    rv_ecall(c, 220)
+    i64 is_par = c.code_len
+    rv_w(c, 0) // bne a0, zero, parent
+    // Child thread: SP == tcb
+    rv_load(c, RV_S1, RV_SP, 8, 8, false)
+    rv_load(c, RV_A0, RV_SP, 16, 8, false)
+    rv_jalr(c, RV_RA, RV_S1)
+    rv_li(c, RV_A0, 0)
+    rv_ecall(c, 93) // __NR_exit
+    // Parent thread
+    ctx.patch32(c, is_par, rv_encode_b(1, RV_A0, RV_ZERO, c.code_len - is_par))
+    rv_mv(c, RV_A0, RV_S1)
+    rv_load(c, RV_S2, RV_SP, 8, 8, false)
+    rv_load(c, RV_S1, RV_SP, 16, 8, false)
+    rv_load(c, RV_RA, RV_SP, 24, 8, false)
+    rv_addi(c, RV_SP, RV_SP, 32)
+    rv_ret(c)
+
+    // __rt_thread_join(a0=tcb)
+    c.g_pool[RV_RT_THREAD_JOIN] = c.code_len
+    rv_addi(c, RV_SP, RV_SP, -16)
+    rv_store(c, RV_SP, 8, RV_RA, 8)
+    rv_store(c, RV_SP, 0, RV_S1, 8)
+    rv_mv(c, RV_S1, RV_A0)
+    i64 j_lp = c.code_len
+    rv_w(c, 0x0330000F) // fence rw, rw
+    rv_load(c, RV_A2, RV_S1, 24, 4, false)
+    i64 j_dn = c.code_len
+    rv_w(c, 0) // beq a2, zero, done
+    rv_addi(c, RV_A0, RV_S1, 24)
+    rv_li(c, RV_A1, 0) // FUTEX_WAIT
+    rv_li(c, RV_A3, 0)
+    rv_li(c, RV_A4, 0)
+    rv_li(c, RV_A5, 0)
+    rv_ecall(c, 98) // __NR_futex
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, j_lp)
+    ctx.patch32(c, j_dn, rv_encode_b(0, RV_A2, RV_ZERO, c.code_len - j_dn))
+    rv_w(c, 0x0330000F) // fence rw, rw
+    rv_load(c, RV_A0, RV_S1, 0, 8, false)
+    rv_li(c, RV_A1, 65536)
+    rv_ecall(c, 215) // __NR_munmap
+    rv_load(c, RV_S1, RV_SP, 0, 8, false)
+    rv_load(c, RV_RA, RV_SP, 8, 8, false)
+    rv_addi(c, RV_SP, RV_SP, 16)
+    rv_ret(c)
+}
 
 private rv_emit_runtime(*ctx.Ctx c) {
     ctx.ensure_code(c, c.code_len + 32768)
@@ -920,6 +1007,7 @@ private rv_emit_runtime(*ctx.Ctx c) {
 
     rv_emit_print_utf32(c)
     rv_emit_os_run(c)
+    rv_emit_threads(c)
 
     // _start
     c.rt_start = c.code_len
@@ -1070,10 +1158,10 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
         rv_load_v(c, RV_T1, bv)
         rv_load_v(c, RV_T4, cv)
         i64 cas_lp = c.code_len
-        rv_w(c, rv_r(0x13, 0, RV_T0, 3, RV_T5, 0x2F))     // lr.d.aqrl t5, (t0)
+        rv_w(c, rv_r(0x0B, 0, RV_T0, 3, RV_T5, 0x2F))     // lr.d.aqrl t5, (t0)
         i64 cas_fail = c.code_len
         rv_w(c, 0)
-        rv_w(c, rv_r(0x1B, RV_T4, RV_T0, 3, RV_T6, 0x2F)) // sc.d.aqrl t6, t4, (t0)
+        rv_w(c, rv_r(0x0F, RV_T4, RV_T0, 3, RV_T6, 0x2F)) // sc.d.aqrl t6, t4, (t0)
         rv_w(c, rv_encode_b(1, RV_T6, RV_ZERO, cas_lp - c.code_len))
         rv_li(c, RV_T0, 1)
         i64 cas_end = rv_jal_ph(c, RV_ZERO)
@@ -1090,7 +1178,9 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_OS_CSTR {
         ctx.fail("os.cstr is not supported on riscv64 yet")
     } elif bop == ir.BI_SYNC_JOIN {
-        ctx.fail("sync.join is not supported on riscv64 yet")
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.join is not supported on freestanding") }
+        rv_load_v(c, RV_A0, a)
+        rv_call_at(c, c.g_pool[RV_RT_THREAD_JOIN])
     } else {
         if dst >= 0 {
             rv_li(c, RV_T0, 0)
@@ -1529,7 +1619,14 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
             ctx.fail("extern FFI is not supported on riscv64 yet")
         }
         if op == ir.OP_SPAWN {
-            ctx.fail("sync.spawn is not supported on riscv64 yet")
+            if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.spawn is not supported on freestanding") }
+            rv_load_v(c, RV_A1, a)
+            ctx.add_cf(c, c.code_len, 0 - aux - 1)
+            rv_w(c, rv_u(0, RV_A0, 0x17))
+            rv_addi(c, RV_A0, RV_A0, 0)
+            rv_call_at(c, c.g_pool[RV_RT_THREAD_SPAWN])
+            rv_store_v(c, dst, RV_A0)
+            continue
         }
         if op == ir.OP_CALL {
             i64 rb = 0
@@ -1615,14 +1712,19 @@ rv64_compile_and_emit(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
         rv_emit_func(c, fid)
     }
 
-    for i in 0..<c.cf_cnt {
-        rv_patch_call(c, c.cf_patch[i], RV_RA, c.fn_code_off[c.cf_fn[i]])
-    }
-
     i64 code_off = 240
     if c.target_os == ctx.OS_FREESTANDING { code_off = 0 }
     i64 ro_off   = ((code_off + c.code_len) + 4095) & -4096
     i64 bss_off  = ((ro_off + c.ro_len) + 4095) & -4096
+
+    for i in 0..<c.cf_cnt {
+        i64 fid = c.cf_fn[i]
+        if fid >= 0 {
+            rv_patch_call(c, c.cf_patch[i], RV_RA, c.fn_code_off[fid])
+        } else {
+            rv_patch_auipc(c, c.cf_patch[i], RV_A0, code_off, code_off + c.fn_code_off[0 - fid - 1])
+        }
+    }
 
     for i in 0..<c.rf_cnt {
         rv_patch_auipc(c, c.rf_patch[i], c.rf_reg[i], code_off, ro_off + c.rf_ro[i])

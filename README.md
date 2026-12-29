@@ -33,7 +33,7 @@ After one self-recompilation, all three produce bit-for-bit identical binaries (
 | --- | --- | --- |
 | `x86_64-linux` | Main | Optimizer, safety checks, threads, C FFI |
 | `x86_64-windows` | Self-hosting | Optimizer, safety checks, threads, file I/O; no FFI |
-| `arm64-linux`, `riscv64-linux` | Self-hosting | No register allocator, FFI, or threads |
+| `arm64-linux`, `riscv64-linux` | Self-hosting | Threads; no register allocator or FFI |
 | `wasm64-wasi` | Partial | Runs on Node; CLI args and file I/O; no threads or FFI |
 | `*-freestanding` | Minimal | Flat binary or import-free `.wasm`, no OS runtime |
 | GPU (`spirv`, `msl`, `ptx`, `wgsl`) | Codegen only | Emits compute shaders, no host dispatch |
