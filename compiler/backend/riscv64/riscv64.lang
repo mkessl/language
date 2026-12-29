@@ -1042,6 +1042,9 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_TIME_NOW_NS {
         rv_call_at(c, c.rt_time_now_ns)
         rv_store_v(c, dst, RV_A0)
+    } elif bop == ir.BI_JIT_EXEC {
+        rv_li(c, RV_A0, -1)
+        rv_store_v(c, dst, RV_A0)
     } elif bop == ir.BI_TIME_CYCLES {
         rv_w(c, 0xC0002573)
         rv_store_v(c, dst, RV_A0)

@@ -1477,6 +1477,9 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
                 } elif bop == ir.BI_TIME_NOW_NS {
                     wb_call(c, rt_base + 8)
                     wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_JIT_EXEC {
+                    wb_i64(c, -1)
+                    wb_lset(c, vbase + dst)
                 } elif bop == ir.BI_OS_ARGC {
                     wb_call(c, rt_base + 10)
                     wb_lset(c, vbase + dst)

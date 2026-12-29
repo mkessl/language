@@ -15,6 +15,7 @@ const i64 RT_PANIC_OVF    = 99506
 const i64 RT_PANIC_DIV0   = 99507
 const i64 RT_PANIC_BND    = 99508
 const i64 RT_PANIC_ASSERT = 99509
+const i64 RT_JIT_EXEC     = 99510
 const i64 CC_O            = 0
 
 // ===== x86-64 Machine-Code Encoder =====
@@ -1789,6 +1790,170 @@ emit_runtime_ext(*ctx.Ctx c) {
     x_syscall(c)
     x_pop(c, ctx.R12)
     x_ret(c)
+
+    // __rt_jit_exec(rdi = &[]u8 img, rsi = ro_off, rdx = entry_meta) -> rax (0 ok, -1 err)
+    // entry_meta: bits 0..31 = entry_off, bits 32..47 = file_arg_idx, bits 48..63 = run_arg_start
+    c.g_pool[RT_JIT_EXEC] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.RBX)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_push(c, ctx.R15)
+    x_sub_ri(c, ctx.RSP, 8)
+    x_load(c, ctx.R12, ctx.RDI, 0, 8)
+    x_load(c, ctx.R13, ctx.RDI, 8, 8)
+    x_mov_rr(c, ctx.R14, ctx.RSI)
+    x_mov_rr(c, ctx.R15, ctx.RDX)
+
+    // rbx = total_sz = align4096(img.len) + 4096 (last page = .bss)
+    x_mov_rr(c, ctx.RBX, ctx.R13)
+    x_add_ri(c, ctx.RBX, 4095)
+    x_and_ri(c, ctx.RBX, -4096)
+    x_add_ri(c, ctx.RBX, 4096)
+
+    // mmap(0, total_sz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    x_mov_ri(c, ctx.RDI, 0)
+    x_mov_rr(c, ctx.RSI, ctx.RBX)
+    x_mov_ri(c, ctx.RDX, 3)
+    x_mov_ri(c, ctx.R10, 34)
+    x_mov_ri(c, ctx.R8, -1)
+    x_mov_ri(c, ctx.R9, 0)
+    x_mov_ri(c, ctx.RAX, 9)
+    x_syscall(c)
+    x_cmp_ri(c, ctx.RAX, 0)
+    i64 jit_fail = x_jcc(c, ctx.CC_L)
+
+    // Copy img[0..<img.len] into jit_base (r12 = jit_base)
+    x_mov_rr(c, ctx.RDI, ctx.RAX)
+    x_mov_rr(c, ctx.RSI, ctx.R12)
+    x_mov_rr(c, ctx.RCX, ctx.R13)
+    x_mov_rr(c, ctx.R12, ctx.RAX)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+
+    // Populate JIT .bss at rdx = r12 + rbx - 4096 with argc, argv, envp from host .bss
+    x_mov_rr(c, ctx.RDX, ctx.R12)
+    x_add_rr(c, ctx.RDX, ctx.RBX)
+    x_sub_ri(c, ctx.RDX, 4096)
+    x_lea_bss(c, ctx.RSI, 0)
+    x_load(c, ctx.RAX, ctx.RSI, 16, 8)
+    x_store(c, ctx.RDX, 16, ctx.RAX, 8)
+    x_lea(c, ctx.R8, ctx.RDX, 256)
+    x_store(c, ctx.RDX, 8, ctx.R8, 8)
+    x_load(c, ctx.R9, ctx.RSI, 8, 8)
+    x_mov_rr(c, ctx.R10, ctx.R15)
+    x_shr_ri(c, ctx.R10, 32)
+    x_and_ri(c, ctx.R10, 65535)
+    x_shl_ri(c, ctx.R10, 3)
+    x_add_rr(c, ctx.R10, ctx.R9)
+    x_load(c, ctx.RAX, ctx.R10, 0, 8)
+    x_store(c, ctx.R8, 0, ctx.RAX, 8)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_mov_rr(c, ctx.R11, ctx.R15)
+    x_shr_ri(c, ctx.R11, 48)
+    x_test_rr(c, ctx.R11, ctx.R11)
+    i64 jit_args_dn0 = x_jcc(c, ctx.CC_E)
+    x_load(c, ctx.R10, ctx.RSI, 0, 8)
+    i64 jit_arg_lp = c.code_len
+    x_cmp_rr(c, ctx.R11, ctx.R10)
+    i64 jit_args_dn1 = x_jcc(c, ctx.CC_GE)
+    x_cmp_ri(c, ctx.RCX, 450)
+    i64 jit_args_dn2 = x_jcc(c, ctx.CC_GE)
+    x_mov_rr(c, ctx.RAX, ctx.R11)
+    x_shl_ri(c, ctx.RAX, 3)
+    x_add_rr(c, ctx.RAX, ctx.R9)
+    x_load(c, ctx.RAX, ctx.RAX, 0, 8)
+    x_mov_rr(c, ctx.RDI, ctx.RCX)
+    x_shl_ri(c, ctx.RDI, 3)
+    x_add_rr(c, ctx.RDI, ctx.R8)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 8)
+    x_add_ri(c, ctx.RCX, 1)
+    x_add_ri(c, ctx.R11, 1)
+    i64 jit_arg_bk = x_jmp(c)
+    ctx.patch_rel32(c, jit_arg_bk, jit_arg_lp)
+    ctx.patch_rel32(c, jit_args_dn0, c.code_len)
+    ctx.patch_rel32(c, jit_args_dn1, c.code_len)
+    ctx.patch_rel32(c, jit_args_dn2, c.code_len)
+    x_store(c, ctx.RDX, 0, ctx.RCX, 8)
+    x_shl_ri(c, ctx.RCX, 3)
+    x_add_rr(c, ctx.RCX, ctx.R8)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RCX, 0, ctx.RAX, 8)
+
+    // W^X: mprotect(jit_base, ro_off, PROT_READ|PROT_EXEC = 5)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_mov_rr(c, ctx.RSI, ctx.R14)
+    x_mov_ri(c, ctx.RDX, 5)
+    x_mov_ri(c, ctx.RAX, 10)
+    x_syscall(c)
+
+    // W^X: mprotect(jit_base + ro_off, bss_off - ro_off, PROT_READ = 1)
+    x_mov_rr(c, ctx.RSI, ctx.RBX)
+    x_sub_ri(c, ctx.RSI, 4096)
+    x_sub_rr(c, ctx.RSI, ctx.R14)
+    x_cmp_ri(c, ctx.RSI, 0)
+    i64 jit_ro_skip = x_jcc(c, ctx.CC_LE)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_add_rr(c, ctx.RDI, ctx.R14)
+    x_mov_ri(c, ctx.RDX, 1)
+    x_mov_ri(c, ctx.RAX, 10)
+    x_syscall(c)
+    ctx.patch_rel32(c, jit_ro_skip, c.code_len)
+
+    // Call jit_base + (entry_meta & 0xFFFFFFFF)
+    x_mov_rr(c, ctx.RAX, ctx.R15)
+    x_mov_ri(c, ctx.RCX, 4294967295)
+    x_and_rr(c, ctx.RAX, ctx.RCX)
+    x_add_rr(c, ctx.RAX, ctx.R12)
+    ctx.e8(c, 255)
+    ctx.e8(c, 208)
+
+    // munmap(jit_base, total_sz) and return 0
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_mov_rr(c, ctx.RSI, ctx.RBX)
+    x_mov_ri(c, ctx.RAX, 11)
+    x_syscall(c)
+    x_mov_ri(c, ctx.RAX, 0)
+    i64 jit_done = x_jmp(c)
+    ctx.patch_rel32(c, jit_fail, c.code_len)
+    x_mov_ri(c, ctx.RAX, -1)
+    ctx.patch_rel32(c, jit_done, c.code_len)
+    x_add_ri(c, ctx.RSP, 8)
+    x_pop(c, ctx.R15)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBX)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+}
+
+i64 jit_exec_ir(*ctx.Ctx c, *mem.Arena arena, i64 file_idx, i64 run_arg_start) {
+    i64 ro_off  = (c.code_len + 4095) & -4096
+    i64 ro_end  = ro_off + c.ro_len
+    i64 bss_off = (ro_end + 4095) & -4096
+
+    for i in 0..<c.cf_cnt {
+        ctx.patch_rel32(c, c.cf_patch[i], c.fn_code_off[c.cf_fn[i]])
+    }
+    for i in 0..<c.rf_cnt {
+        ctx.patch_rel32(c, c.rf_patch[i], ro_off + c.rf_ro[i])
+    }
+    for i in 0..<c.bf_cnt {
+        ctx.patch_rel32(c, c.bf_patch[i], bss_off + c.bf_off[i])
+    }
+
+    []u8 img = mem.alloc_bytes(arena, u64(ro_end))
+    []u8 code_dst = img[0..<c.code_len]
+    []u8 code_src = c.code[0..<c.code_len]
+    for i in 0..<c.code_len { code_dst[i] = code_src[i] }
+    for i in 0..<c.ro_len   { img[ro_off + i] = c.rodata[i] }
+
+    i64 entry_off  = c.fn_code_off[c.main_fn_id]
+    i64 entry_meta = (entry_off & 4294967295) | ((file_idx & 65535) << 32) | ((run_arg_start & 65535) << 48)
+    return mem.jit_exec(img, ro_off, entry_meta)
 }
 
 // ===== Dynamic ELF64 Emitter (PT_INTERP + PT_DYNAMIC + .dynstr + .dynsym + .hash + .rela.dyn -> GOT) =====

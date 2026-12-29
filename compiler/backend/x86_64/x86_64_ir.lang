@@ -953,6 +953,17 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         xg_store_v(c, dst, ctx.RAX)
         return
     }
+    if bop == ir.BI_JIT_EXEC {
+        if c.target_os == ctx.OS_LINUX {
+            xg_load_triple(c, a, b, cv)
+            x86_64.x_call_at(c, c.g_pool[x86_64.RT_JIT_EXEC])
+            xg_store_v(c, dst, ctx.RAX)
+        } else {
+            x86_64.x_mov_ri(c, ctx.RAX, -1)
+            xg_store_v(c, dst, ctx.RAX)
+        }
+        return
+    }
     if bop == ir.BI_TIME_CYCLES {
         x86_64.x_rdtsc(c)
         x86_64.x_shl_ri(c, ctx.RDX, 32)

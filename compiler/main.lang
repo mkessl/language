@@ -185,7 +185,7 @@ private i64 exec_run_bin(*ctx.Ctx c, *mem.Arena arena, ascii run_bin, u64 run_ar
 
 private print_usage() {
     println("Usage: lang <command> [options]")
-    println("  lang run   <file.lang> [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks] [-- args...]")
+    println("  lang run   <file.lang> [--jit] [-O0|-O2] [--asm f.asm] [--ir] [--time] [--no-checks] [-- args...]")
     println("  lang build <file.lang> [-o out] [-O0|-O2] [--target arch-os] [--asm f.asm] [--ir] [--time] [--no-checks]")
     println("  lang check <file.lang>")
     println("  lang gpu   <file.lang> [--backend spirv|msl|ptx|wgsl] [-o out]")
@@ -226,13 +226,23 @@ main() {
     ascii gpu_backend = "spirv"
     u64 arg_start     = 3
     u64 run_arg_start = argc
+    u64 file_arg_idx  = 2
+    i64 use_jit       = 0
 
     if a1 == "build" {
         mode = 0
         in_path = os.arg(&arena, 2)
     } elif a1 == "run" {
         mode = 1
-        in_path = os.arg(&arena, 2)
+        ascii a2 = os.arg(&arena, 2)
+        if a2 == "--jit" and argc >= 4 {
+            use_jit = 1
+            file_arg_idx = 3
+            in_path = os.arg(&arena, 3)
+            arg_start = 4
+        } else {
+            in_path = a2
+        }
     } elif a1 == "check" {
         mode = 2
         in_path = os.arg(&arena, 2)
@@ -282,6 +292,8 @@ main() {
             c.show_time = 1
         } elif fl == "--no-checks" {
             c.no_checks = 1
+        } elif fl == "--jit" {
+            use_jit = 1
         } elif fl == "-O0" {
             c.fast_mode = 1
         } elif fl == "-O2" {
@@ -348,6 +360,23 @@ main() {
     }
 
     if mode == 1 {
+        if use_jit != 0 {
+            if c.target_arch != ctx.ARCH_X86_64 or c.target_os != ctx.OS_LINUX {
+                ctx.fail("--jit is only supported on x86_64-linux")
+            }
+            if c.ir_buf[6] > 0 {
+                ctx.fail("--jit does not support extern C FFI")
+            }
+            x86_64_ir.x64_compile_ir(&c, &arena, asm_path)
+            tp = mark_phase(&c, 4, tp)
+            if c.show_time != 0 { print_phase_times(&c, t0) }
+            i64 jit_arg_start = 0
+            if run_arg_start < argc { jit_arg_start = i64(run_arg_start) }
+            i64 jrc = x86_64.jit_exec_ir(&c, &arena, i64(file_arg_idx), jit_arg_start)
+            mem.arena_destroy(&arena)
+            if jrc != 0 { os.exit(jrc) }
+            return
+        }
         ascii run_bin = "/tmp/lang_run"
         if c.target_os == ctx.OS_WINDOWS { run_bin = "lang_run.exe" }
         if c.target_arch == ctx.ARCH_ARM64 {

@@ -171,6 +171,13 @@ static Type parse_builtin_mod_call(Compiler *c, const char *mod, const char *fn)
             em_addr_fp(c, tmp);
             return (Type){ is_i64 ? TY_SLICE_I64 : TY_SLICE_U8, -1 };
         }
+        if (strcmp(fn, "jit_exec") == 0) {
+            parse_expr(c); expect(c, TK_COMMA);
+            parse_expr(c); expect(c, TK_COMMA);
+            parse_expr(c); expect(c, TK_RP);
+            em_imm(c, 0);
+            return (Type){ TY_I64, -1 };
+        }
     }
     if (strcmp(mod, "fs") == 0) {
         if (strcmp(fn, "read_bytes") == 0) {

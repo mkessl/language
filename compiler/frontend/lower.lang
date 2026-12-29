@@ -458,6 +458,21 @@ private i64 low_builtin_mod_call(*ctx.Ctx c, i64 mod_tk, i64 fn_tk) {
             c.g_pool[decl.LS_EXPR_TY] = sl_ty
             return dst
         }
+        if ctx.tok_is_str(c, fn_tk, "jit_exec") {
+            i64 a0 = low_expr(c, types.ty_slice(c, types.T_U8))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_I64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a2 = low_expr(c, types.T_I64)
+            a2 = low_coerce(c, a2, c.g_pool[decl.LS_EXPR_TY], types.T_I64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_I64, a0, a1)
+            ir.ir_set_c_aux(c, bi, a2, ir.BI_JIT_EXEC, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_I64
+            return dst
+        }
         ctx.fail_cur(c, "unknown mem.* builtin")
     }
 

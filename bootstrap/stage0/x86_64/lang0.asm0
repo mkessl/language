@@ -1953,6 +1953,7 @@
 :kw_oexit    "exit\0"
 :kw_orun     "run\0"
 :kw_now_ns   "now_ns\0"
+:kw_jexec    "jit_exec\0"
 :kw_time     "time\0"
 :kw_sync     "sync\0"
 :kw_gpu      "gpu\0"
@@ -3938,6 +3939,11 @@
     .CALL %tok_is
     .TEST_RAX_RAX
     .JNE %ppr_time
+    # mem.jit_exec (stage0 stub returning 0; stage2 emits real W^X mmap JIT)
+    .MOV_RDI_I64 $kw_mem
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_mem
 
     # User module prefix: mod.CONST or mod.func(...)
     .LEA_RDI_ST ~256
@@ -4181,6 +4187,29 @@
     .CALL %expect
     .LD_RDI_ST ~976             # rt_time_now_ns
     .JMP %em_call_rel
+
+:ppr_mem
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31
+    .CALL %expect
+    .MOV_RDI_I64 $kw_jexec
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33
+    .CALL %expect
+    .CALL %parse_slice_arg
+    .MOV_EDI_I32 ~32
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~32
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34
+    .CALL %expect
+    .MOV_EAX_I32 ~0xC031        # xor eax, eax
+    .JMP %em2
 
 :ppr_fs
     .CALL %next_tok

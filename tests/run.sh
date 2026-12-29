@@ -319,6 +319,14 @@ main() {
 EOF
 run_args_out="$("$LANG" run "$TMP/run_args.lang" -O0 -- "hello world" "it's" '$RAW')"
 if [ "$run_args_out" = "run_args_ok" ]; then ok "lang run -- quoted args with spaces/quotes/dollar"; else bad "lang run -- quoted args mismatch: $run_args_out"; fi
+"$LANG" run --jit "$ROOT/examples/mandelbrot.lang" -O0 > "$TMP/jit_mandel.out"
+if cmp -s "$TMP/examples_mandelbrot_lang.c.out" "$TMP/jit_mandel.out"; then ok "lang run --jit (examples/mandelbrot.lang)"; else bad "lang run --jit mandelbrot mismatch"; fi
+jit_core_out="$("$LANG" run --jit "$ROOT/tests/core.lang")"
+if [ "$jit_core_out" = "core_ok" ]; then ok "lang run --jit (tests/core.lang)"; else bad "lang run --jit core mismatch: $jit_core_out"; fi
+"$LANG" run --jit "$ROOT/tests/threads.lang" >/dev/null
+ok "lang run --jit (tests/threads.lang)"
+jit_args_out="$("$LANG" run --jit "$TMP/run_args.lang" -O0 -- "hello world" "it's" '$RAW')"
+if [ "$jit_args_out" = "run_args_ok" ]; then ok "lang run --jit -- CLI args forwarding"; else bad "lang run --jit args mismatch: $jit_args_out"; fi
 
 if command -v wine >/dev/null 2>&1; then
     WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/core_x86_64-windows" >/dev/null 2>&1

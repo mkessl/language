@@ -1073,6 +1073,9 @@ private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_TIME_NOW_NS {
         a64_bl_at(c, c.rt_time_now_ns)
         a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_JIT_EXEC {
+        a64_mov_imm(c, A64_X0, -1)
+        a64_store_v(c, dst, A64_X0)
     } elif bop == ir.BI_TIME_CYCLES {
         a64_w(c, 0xD53BE020 | A64_X0)
         a64_store_v(c, dst, A64_X0)
