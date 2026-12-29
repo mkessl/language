@@ -4,6 +4,7 @@ import frontend/ctx
 import frontend/types
 import ir/ir
 import backend/format/format
+import backend/riscv64/riscv64_ra
 import mem
 
 // RISC-V 64 Registers
@@ -1421,17 +1422,46 @@ private rv_emit_runtime(*ctx.Ctx c) {
 
 private rv_load_v(*ctx.Ctx c, i64 reg, i64 v) {
     if v < 0 { return }
-    i64 off = c.g_pool[RG_VOFF + v]
-    if c.g_pool[RG_VISALL + v] != 0 {
+    if c.g_pool[riscv64_ra.RRA_VIMM + v] != 0 {
+        rv_li(c, reg, c.g_pool[riscv64_ra.RRA_VIVAL + v])
+        return
+    }
+    i64 hr = c.g_pool[riscv64_ra.RRA_VREG + v]
+    if hr >= 0 {
+        rv_mv(c, reg, hr)
+        return
+    }
+    i64 off = c.g_pool[riscv64_ra.RRA_VOFF + v]
+    if c.g_pool[riscv64_ra.RRA_VISALL + v] != 0 {
         rv_add_imm(c, reg, RV_SP, off)
     } else {
         rv_load(c, reg, RV_SP, off, 8, false)
     }
 }
 
+private i64 rv_as_reg(*ctx.Ctx c, i64 v, i64 fallback) {
+    if v >= 0 and c.g_pool[riscv64_ra.RRA_VIMM + v] == 0 and c.g_pool[riscv64_ra.RRA_VREG + v] >= 0 {
+        return c.g_pool[riscv64_ra.RRA_VREG + v]
+    }
+    rv_load_v(c, fallback, v)
+    return fallback
+}
+
+private i64 rv_dst_reg(*ctx.Ctx c, i64 dst, i64 fallback) {
+    if dst >= 0 and c.g_pool[riscv64_ra.RRA_VREG + dst] >= 0 {
+        return c.g_pool[riscv64_ra.RRA_VREG + dst]
+    }
+    return fallback
+}
+
 private rv_store_v(*ctx.Ctx c, i64 v, i64 reg) {
-    if v < 0 { return }
-    rv_store(c, RV_SP, c.g_pool[RG_VOFF + v], reg, 8)
+    if v < 0 or c.g_pool[riscv64_ra.RRA_UCNT + v] == 0 { return }
+    i64 hr = c.g_pool[riscv64_ra.RRA_VREG + v]
+    if hr >= 0 {
+        rv_mv(c, hr, reg)
+        return
+    }
+    rv_store(c, RV_SP, c.g_pool[riscv64_ra.RRA_VOFF + v], reg, 8)
 }
 
 private rv_add_jfix(*ctx.Ctx c, i64 poff, i64 lbl, i64 kind) {
@@ -1643,42 +1673,43 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
     }
 }
 
-private rv_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
+private rv_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap, i64 dr, i64 ra) {
     bool sgn = types.ty_is_signed(c, ty)
     i64 sz = types.ty_size(c, ty)
     bool chk = (c.no_checks == 0 and wrap == 0)
+    i64 rb = c.g_pool[159998]
     i64 ok = 0
     if op == ir.OP_ADD {
         if chk and sz == 8 {
             if sgn {
-                rv_add(c, RV_T4, RV_T0, RV_T1)
-                rv_xor(c, RV_T5, RV_T4, RV_T0)
-                rv_xor(c, RV_T6, RV_T4, RV_T1)
+                rv_add(c, RV_T4, ra, rb)
+                rv_xor(c, RV_T5, RV_T4, ra)
+                rv_xor(c, RV_T6, RV_T4, rb)
                 rv_and(c, RV_T5, RV_T5, RV_T6)
-                rv_mv(c, RV_T0, RV_T4)
+                rv_mv(c, dr, RV_T4)
                 ok = c.code_len
                 rv_w(c, 0)
                 rv_call_at(c, c.rt_panic)
                 ctx.patch32(c, ok, rv_encode_b(5, RV_T5, RV_ZERO, c.code_len - ok))
             } else {
-                rv_add(c, RV_T4, RV_T0, RV_T1)
+                rv_add(c, RV_T4, ra, rb)
                 ok = c.code_len
                 rv_w(c, 0)
                 rv_call_at(c, c.rt_panic)
-                ctx.patch32(c, ok, rv_encode_b(7, RV_T4, RV_T0, c.code_len - ok))
-                rv_mv(c, RV_T0, RV_T4)
+                ctx.patch32(c, ok, rv_encode_b(7, RV_T4, ra, c.code_len - ok))
+                rv_mv(c, dr, RV_T4)
             }
             return
         }
-        rv_add(c, RV_T0, RV_T0, RV_T1)
+        rv_add(c, dr, ra, rb)
     } elif op == ir.OP_SUB {
         if chk and sz == 8 {
             if sgn {
-                rv_sub(c, RV_T4, RV_T0, RV_T1)
-                rv_xor(c, RV_T5, RV_T0, RV_T1)
-                rv_xor(c, RV_T6, RV_T0, RV_T4)
+                rv_sub(c, RV_T4, ra, rb)
+                rv_xor(c, RV_T5, ra, rb)
+                rv_xor(c, RV_T6, ra, RV_T4)
                 rv_and(c, RV_T5, RV_T5, RV_T6)
-                rv_mv(c, RV_T0, RV_T4)
+                rv_mv(c, dr, RV_T4)
                 ok = c.code_len
                 rv_w(c, 0)
                 rv_call_at(c, c.rt_panic)
@@ -1687,26 +1718,26 @@ private rv_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
                 ok = c.code_len
                 rv_w(c, 0)
                 rv_call_at(c, c.rt_panic)
-                ctx.patch32(c, ok, rv_encode_b(7, RV_T0, RV_T1, c.code_len - ok))
-                rv_sub(c, RV_T0, RV_T0, RV_T1)
+                ctx.patch32(c, ok, rv_encode_b(7, ra, rb, c.code_len - ok))
+                rv_sub(c, dr, ra, rb)
             }
             return
         }
-        rv_sub(c, RV_T0, RV_T0, RV_T1)
+        rv_sub(c, dr, ra, rb)
     } else {
         if chk and sz == 8 {
-            rv_mul(c, RV_T4, RV_T0, RV_T1)
+            rv_mul(c, RV_T4, ra, rb)
             if sgn {
-                rv_mulh(c, RV_T5, RV_T0, RV_T1)
-                rv_mv(c, RV_T0, RV_T4)
+                rv_mulh(c, RV_T5, ra, rb)
+                rv_mv(c, dr, RV_T4)
                 rv_srai(c, RV_T6, RV_T4, 63)
                 ok = c.code_len
                 rv_w(c, 0)
                 rv_call_at(c, c.rt_panic)
                 ctx.patch32(c, ok, rv_encode_b(0, RV_T5, RV_T6, c.code_len - ok))
             } else {
-                rv_mulhu(c, RV_T5, RV_T0, RV_T1)
-                rv_mv(c, RV_T0, RV_T4)
+                rv_mulhu(c, RV_T5, ra, rb)
+                rv_mv(c, dr, RV_T4)
                 ok = c.code_len
                 rv_w(c, 0)
                 rv_call_at(c, c.rt_panic)
@@ -1714,15 +1745,15 @@ private rv_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
             }
             return
         }
-        rv_mul(c, RV_T0, RV_T0, RV_T1)
+        rv_mul(c, dr, ra, rb)
     }
     if chk and sz < 8 {
-        rv_mv(c, RV_T4, RV_T0)
+        rv_mv(c, RV_T4, dr)
         rv_norm_int(c, RV_T4, ty)
         ok = c.code_len
         rv_w(c, 0)
         rv_call_at(c, c.rt_panic)
-        ctx.patch32(c, ok, rv_encode_b(0, RV_T0, RV_T4, c.code_len - ok))
+        ctx.patch32(c, ok, rv_encode_b(0, dr, RV_T4, c.code_len - ok))
     }
 }
 
@@ -1739,40 +1770,27 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
     i64 sc = c.ir_buf[fb + 15]
     bool has_sret = types.ty_is_agg(c, c.ir_buf[fb + 4])
 
-    i64 stk = 0
-    for s in 0..<sc {
-        c.g_pool[RG_SLOC + s] = stk
-        stk += 8
-    }
-    for v in 0..<vc {
-        c.g_pool[RG_VOFF + v]   = 0
-        c.g_pool[RG_VISALL + v] = 0
-    }
-    for k in 0..<ic {
-        i64 b = ir.IB_IN_BASE + (is + k) * 8
-        i64 op = c.ir_buf[b]
-        i64 dst = c.ir_buf[b + 1]
-        if op == ir.OP_NOP or dst < 0 { continue }
-        if op == ir.OP_ALLOCA {
-            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
-            c.g_pool[RG_VOFF + dst]   = stk
-            c.g_pool[RG_VISALL + dst] = 1
-            stk += sz
-        } else {
-            c.g_pool[RG_VOFF + dst]   = stk
-            c.g_pool[RG_VISALL + dst] = 0
-            stk += 8
-        }
-    }
+    riscv64_ra.rra_run(c, is, ic, vc, lc, sc)
+    i64 cmask = c.g_pool[riscv64_ra.RRA_META + riscv64_ra.RRM_CALLEE_MASK]
+    i64 stk   = c.g_pool[riscv64_ra.RRA_META + riscv64_ra.RRM_STK_END]
     i64 ra_off = stk
-    i64 fp_off = stk + 8
-    i64 frame_sz = types.ty_align_up(stk + 16, 16)
+    stk += 8
+    i64 sv_base = stk
+    for r in 0..<12 {
+        if (cmask & (1 << r)) != 0 { stk += 8 }
+    }
+    i64 frame_sz = types.ty_align_up(stk, 16)
 
     if c.code_len + 8192 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
     rv_add_imm(c, RV_SP, RV_SP, 0 - frame_sz)
     rv_store(c, RV_SP, ra_off, RV_RA, 8)
-    rv_store(c, RV_SP, fp_off, RV_FP, 8)
-    rv_add_imm(c, RV_FP, RV_SP, frame_sz)
+    i64 sv_cur = sv_base
+    for r in 0..<12 {
+        if (cmask & (1 << r)) != 0 {
+            rv_store(c, RV_SP, sv_cur, riscv64_ra.rra_callee_reg(r), 8)
+            sv_cur += 8
+        }
+    }
 
     i64 pbase = 0
     if has_sret { pbase = 1 }
@@ -1805,222 +1823,249 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_CONST_I or op == ir.OP_CONST_F {
-            rv_li(c, RV_T0, aux)
-            rv_store_v(c, dst, RV_T0)
+            if dst >= 0 and (c.g_pool[riscv64_ra.RRA_VIMM + dst] != 0 or c.g_pool[riscv64_ra.RRA_UCNT + dst] == 0) { continue }
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
+            rv_li(c, dr, aux)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_CONST_STR {
-            rv_load_v(c, RV_T1, a)
+            i64 ra = rv_as_reg(c, a, RV_T1)
             rv_lea_ro(c, RV_T0, aux)
-            rv_store(c, RV_T1, 0, RV_T0, 8)
+            rv_store(c, ra, 0, RV_T0, 8)
             rv_li(c, RV_T0, c.ir_buf[b + 7])
-            rv_store(c, RV_T1, 8, RV_T0, 8)
+            rv_store(c, ra, 8, RV_T0, 8)
             continue
         }
         if op == ir.OP_SLOT_LOAD {
-            rv_load(c, RV_T0, RV_SP, c.g_pool[RG_SLOC + aux], 8, false)
-            rv_store_v(c, dst, RV_T0)
+            if dst >= 0 and c.g_pool[riscv64_ra.RRA_UCNT + dst] == 0 { continue }
+            i64 sr = c.g_pool[riscv64_ra.RRA_SREG + aux]
+            if sr >= 0 {
+                rv_store_v(c, dst, sr)
+            } else {
+                i64 dr = rv_dst_reg(c, dst, RV_T0)
+                rv_load(c, dr, RV_SP, c.g_pool[riscv64_ra.RRA_SOFF + aux], 8, false)
+                rv_store_v(c, dst, dr)
+            }
             continue
         }
         if op == ir.OP_SLOT_STORE {
-            rv_load_v(c, RV_T0, a)
-            rv_store(c, RV_SP, c.g_pool[RG_SLOC + aux], RV_T0, 8)
+            i64 sr = c.g_pool[riscv64_ra.RRA_SREG + aux]
+            if sr >= 0 {
+                rv_load_v(c, sr, a)
+            } else {
+                i64 ra = rv_as_reg(c, a, RV_T0)
+                rv_store(c, RV_SP, c.g_pool[riscv64_ra.RRA_SOFF + aux], ra, 8)
+            }
             continue
         }
         if op == ir.OP_LOAD {
-            rv_load_v(c, RV_T1, a)
-            rv_load(c, RV_T0, RV_T1, aux, types.ty_size(c, ty), types.ty_is_signed(c, ty))
-            rv_store_v(c, dst, RV_T0)
+            i64 ra = rv_as_reg(c, a, RV_T1)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
+            rv_load(c, dr, ra, aux, types.ty_size(c, ty), types.ty_is_signed(c, ty))
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_STORE {
-            rv_load_v(c, RV_T1, a)
-            rv_load_v(c, RV_T0, bv)
-            rv_store(c, RV_T1, aux, RV_T0, types.ty_size(c, ty))
+            i64 ra = rv_as_reg(c, a, RV_T1)
+            i64 rb = rv_as_reg(c, bv, RV_T0)
+            rv_store(c, ra, aux, rb, types.ty_size(c, ty))
             continue
         }
         if op == ir.OP_MEMCPY {
-            rv_load_v(c, RV_T0, a)
-            rv_load_v(c, RV_T1, bv)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 rb = rv_as_reg(c, bv, RV_T1)
             i64 rem = aux
             i64 off = 0
             while rem >= 8 {
-                rv_load(c, RV_T4, RV_T1, off, 8, false)
-                rv_store(c, RV_T0, off, RV_T4, 8)
+                rv_load(c, RV_T4, rb, off, 8, false)
+                rv_store(c, ra, off, RV_T4, 8)
                 off += 8
                 rem -= 8
             }
             while rem > 0 {
-                rv_load(c, RV_T4, RV_T1, off, 1, false)
-                rv_store(c, RV_T0, off, RV_T4, 1)
+                rv_load(c, RV_T4, rb, off, 1, false)
+                rv_store(c, ra, off, RV_T4, 1)
                 off += 1
                 rem -= 1
             }
             continue
         }
         if op == ir.OP_MEMZERO {
-            rv_load_v(c, RV_T0, a)
+            i64 ra = rv_as_reg(c, a, RV_T0)
             i64 rem = aux
             i64 off = 0
             while rem >= 8 {
-                rv_store(c, RV_T0, off, RV_ZERO, 8)
+                rv_store(c, ra, off, RV_ZERO, 8)
                 off += 8
                 rem -= 8
             }
             while rem > 0 {
-                rv_store(c, RV_T0, off, RV_ZERO, 1)
+                rv_store(c, ra, off, RV_ZERO, 1)
                 off += 1
                 rem -= 1
             }
             continue
         }
         if op == ir.OP_PTR_OFF {
-            rv_load_v(c, RV_T0, a)
-            rv_add_imm(c, RV_T0, RV_T0, aux)
-            rv_store_v(c, dst, RV_T0)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
+            rv_add_imm(c, dr, ra, aux)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_PTR_ADD {
-            rv_load_v(c, RV_T0, a)
-            rv_load_v(c, RV_T1, bv)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 rb = rv_as_reg(c, bv, RV_T1)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
             rv_li(c, RV_T4, aux)
-            rv_mul(c, RV_T1, RV_T1, RV_T4)
-            rv_add(c, RV_T0, RV_T0, RV_T1)
-            rv_store_v(c, dst, RV_T0)
+            rv_mul(c, RV_T1, rb, RV_T4)
+            rv_add(c, dr, ra, RV_T1)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op >= ir.OP_ADD and op <= ir.OP_SHR {
-            rv_load_v(c, RV_T0, a)
-            rv_load_v(c, RV_T1, bv)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 rb = rv_as_reg(c, bv, RV_T1)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
             if types.ty_is_float(c, ty) {
-                rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53)) // FMV.D.X f0, t0
-                rv_w(c, rv_r(0x79, 0, RV_T1, 0, 1, 0x53)) // FMV.D.X f1, t1
+                rv_w(c, rv_r(0x79, 0, ra, 0, 0, 0x53)) // FMV.D.X f0, ra
+                rv_w(c, rv_r(0x79, 0, rb, 0, 1, 0x53)) // FMV.D.X f1, rb
                 if op == ir.OP_ADD   { rv_w(c, rv_r(0x01, 1, 0, 7, 0, 0x53)) }
                 elif op == ir.OP_SUB { rv_w(c, rv_r(0x05, 1, 0, 7, 0, 0x53)) }
                 elif op == ir.OP_MUL { rv_w(c, rv_r(0x09, 1, 0, 7, 0, 0x53)) }
                 else                 { rv_w(c, rv_r(0x0D, 1, 0, 7, 0, 0x53)) }
-                rv_w(c, rv_r(0x71, 0, 0, 0, RV_T0, 0x53)) // FMV.X.D t0, f0
-                rv_store_v(c, dst, RV_T0)
+                rv_w(c, rv_r(0x71, 0, 0, 0, dr, 0x53)) // FMV.X.D dr, f0
+                rv_store_v(c, dst, dr)
                 continue
             }
             bool sgn = types.ty_is_signed(c, ty)
             if op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL {
-                rv_emit_ovf_arith(c, op, ty, aux)
+                c.g_pool[159998] = rb
+                rv_emit_ovf_arith(c, op, ty, aux, dr, ra)
             } elif op == ir.OP_DIV {
                 if c.no_checks == 0 {
                     i64 dz_ok = c.code_len
-                    rv_w(c, 0) // bne t1, zero, dz_ok
+                    rv_w(c, 0) // bne rb, zero, dz_ok
                     rv_call_at(c, c.rt_panic)
-                    ctx.patch32(c, dz_ok, rv_encode_b(1, RV_T1, RV_ZERO, c.code_len - dz_ok))
+                    ctx.patch32(c, dz_ok, rv_encode_b(1, rb, RV_ZERO, c.code_len - dz_ok))
                 }
-                if sgn { rv_div(c, RV_T0, RV_T0, RV_T1) }
-                else   { rv_divu(c, RV_T0, RV_T0, RV_T1) }
+                if sgn { rv_div(c, dr, ra, rb) }
+                else   { rv_divu(c, dr, ra, rb) }
             } elif op == ir.OP_MOD {
                 if c.no_checks == 0 {
                     i64 dz_ok = c.code_len
-                    rv_w(c, 0) // bne t1, zero, dz_ok
+                    rv_w(c, 0) // bne rb, zero, dz_ok
                     rv_call_at(c, c.rt_panic)
-                    ctx.patch32(c, dz_ok, rv_encode_b(1, RV_T1, RV_ZERO, c.code_len - dz_ok))
+                    ctx.patch32(c, dz_ok, rv_encode_b(1, rb, RV_ZERO, c.code_len - dz_ok))
                 }
-                if sgn { rv_rem(c, RV_T0, RV_T0, RV_T1) }
-                else   { rv_remu(c, RV_T0, RV_T0, RV_T1) }
-            } elif op == ir.OP_AND   { rv_and(c, RV_T0, RV_T0, RV_T1) }
-            elif op == ir.OP_OR      { rv_or(c, RV_T0, RV_T0, RV_T1) }
-            elif op == ir.OP_XOR     { rv_xor(c, RV_T0, RV_T0, RV_T1) }
-            elif op == ir.OP_SHL     { rv_sll(c, RV_T0, RV_T0, RV_T1) }
+                if sgn { rv_rem(c, dr, ra, rb) }
+                else   { rv_remu(c, dr, ra, rb) }
+            } elif op == ir.OP_AND   { rv_and(c, dr, ra, rb) }
+            elif op == ir.OP_OR      { rv_or(c, dr, ra, rb) }
+            elif op == ir.OP_XOR     { rv_xor(c, dr, ra, rb) }
+            elif op == ir.OP_SHL     { rv_sll(c, dr, ra, rb) }
             elif op == ir.OP_SHR {
-                if sgn { rv_sra(c, RV_T0, RV_T0, RV_T1) }
-                else   { rv_srl(c, RV_T0, RV_T0, RV_T1) }
+                if sgn { rv_sra(c, dr, ra, rb) }
+                else   { rv_srl(c, dr, ra, rb) }
             }
-            rv_norm_int(c, RV_T0, ty)
-            rv_store_v(c, dst, RV_T0)
+            rv_norm_int(c, dr, ty)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_NEG {
-            rv_load_v(c, RV_T0, a)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
             if types.ty_is_float(c, ty) {
-                rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53))
+                rv_w(c, rv_r(0x79, 0, ra, 0, 0, 0x53))
                 rv_w(c, rv_r(0x11, 0, 0, 1, 0, 0x53)) // FSGNJN.D f0, f0, f0
-                rv_w(c, rv_r(0x71, 0, 0, 0, RV_T0, 0x53))
+                rv_w(c, rv_r(0x71, 0, 0, 0, dr, 0x53))
             } else {
-                rv_sub(c, RV_T0, RV_ZERO, RV_T0)
-                rv_norm_int(c, RV_T0, ty)
+                rv_sub(c, dr, RV_ZERO, ra)
+                rv_norm_int(c, dr, ty)
             }
-            rv_store_v(c, dst, RV_T0)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_NOT {
-            rv_load_v(c, RV_T0, a)
-            rv_w(c, rv_i(1, RV_T0, 3, RV_T0, 0x13)) // sltiu t0, t0, 1
-            rv_store_v(c, dst, RV_T0)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
+            rv_w(c, rv_i(1, ra, 3, dr, 0x13)) // sltiu dr, ra, 1
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_BITNOT {
-            rv_load_v(c, RV_T0, a)
-            rv_xori(c, RV_T0, RV_T0, -1)
-            rv_norm_int(c, RV_T0, ty)
-            rv_store_v(c, dst, RV_T0)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
+            rv_xori(c, dr, ra, -1)
+            rv_norm_int(c, dr, ty)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_CMP {
-            rv_load_v(c, RV_T0, a)
-            rv_load_v(c, RV_T1, bv)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 rb = rv_as_reg(c, bv, RV_T1)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
             if types.ty_is_float(c, ty) {
-                rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53))
-                rv_w(c, rv_r(0x79, 0, RV_T1, 0, 1, 0x53))
-                if aux == ir.CMP_EQ   { rv_w(c, rv_r(0x51, 1, 0, 2, RV_T0, 0x53)) }
+                rv_w(c, rv_r(0x79, 0, ra, 0, 0, 0x53))
+                rv_w(c, rv_r(0x79, 0, rb, 0, 1, 0x53))
+                if aux == ir.CMP_EQ   { rv_w(c, rv_r(0x51, 1, 0, 2, dr, 0x53)) }
                 elif aux == ir.CMP_NE {
-                    rv_w(c, rv_r(0x51, 1, 0, 2, RV_T0, 0x53))
-                    rv_xori(c, RV_T0, RV_T0, 1)
-                } elif aux == ir.CMP_LT { rv_w(c, rv_r(0x51, 1, 0, 1, RV_T0, 0x53)) }
-                elif aux == ir.CMP_LE   { rv_w(c, rv_r(0x51, 1, 0, 0, RV_T0, 0x53)) }
-                elif aux == ir.CMP_GT   { rv_w(c, rv_r(0x51, 0, 1, 1, RV_T0, 0x53)) }
-                else                    { rv_w(c, rv_r(0x51, 0, 1, 0, RV_T0, 0x53)) }
-                rv_store_v(c, dst, RV_T0)
+                    rv_w(c, rv_r(0x51, 1, 0, 2, dr, 0x53))
+                    rv_xori(c, dr, dr, 1)
+                } elif aux == ir.CMP_LT { rv_w(c, rv_r(0x51, 1, 0, 1, dr, 0x53)) }
+                elif aux == ir.CMP_LE   { rv_w(c, rv_r(0x51, 1, 0, 0, dr, 0x53)) }
+                elif aux == ir.CMP_GT   { rv_w(c, rv_r(0x51, 0, 1, 1, dr, 0x53)) }
+                else                    { rv_w(c, rv_r(0x51, 0, 1, 0, dr, 0x53)) }
+                rv_store_v(c, dst, dr)
                 continue
             }
             bool sgn = types.ty_is_signed(c, ty)
             if aux == ir.CMP_EQ {
-                rv_sub(c, RV_T0, RV_T0, RV_T1)
-                rv_w(c, rv_i(1, RV_T0, 3, RV_T0, 0x13))
+                rv_sub(c, dr, ra, rb)
+                rv_w(c, rv_i(1, dr, 3, dr, 0x13))
             } elif aux == ir.CMP_NE {
-                rv_sub(c, RV_T0, RV_T0, RV_T1)
-                rv_sltu(c, RV_T0, RV_ZERO, RV_T0)
+                rv_sub(c, dr, ra, rb)
+                rv_sltu(c, dr, RV_ZERO, dr)
             } elif aux == ir.CMP_LT {
-                if sgn { rv_slt(c, RV_T0, RV_T0, RV_T1) }
-                else   { rv_sltu(c, RV_T0, RV_T0, RV_T1) }
+                if sgn { rv_slt(c, dr, ra, rb) }
+                else   { rv_sltu(c, dr, ra, rb) }
             } elif aux == ir.CMP_GT {
-                if sgn { rv_slt(c, RV_T0, RV_T1, RV_T0) }
-                else   { rv_sltu(c, RV_T0, RV_T1, RV_T0) }
+                if sgn { rv_slt(c, dr, rb, ra) }
+                else   { rv_sltu(c, dr, rb, ra) }
             } elif aux == ir.CMP_LE {
-                if sgn { rv_slt(c, RV_T0, RV_T1, RV_T0) }
-                else   { rv_sltu(c, RV_T0, RV_T1, RV_T0) }
-                rv_xori(c, RV_T0, RV_T0, 1)
+                if sgn { rv_slt(c, dr, rb, ra) }
+                else   { rv_sltu(c, dr, rb, ra) }
+                rv_xori(c, dr, dr, 1)
             } else {
-                if sgn { rv_slt(c, RV_T0, RV_T0, RV_T1) }
-                else   { rv_sltu(c, RV_T0, RV_T0, RV_T1) }
-                rv_xori(c, RV_T0, RV_T0, 1)
+                if sgn { rv_slt(c, dr, ra, rb) }
+                else   { rv_sltu(c, dr, ra, rb) }
+                rv_xori(c, dr, dr, 1)
             }
-            rv_store_v(c, dst, RV_T0)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_CAST {
-            rv_load_v(c, RV_T0, a)
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            i64 dr = rv_dst_reg(c, dst, RV_T0)
             bool df = types.ty_is_float(c, ty)
             bool sf = types.ty_is_float(c, aux)
             if df and !sf {
-                if types.ty_is_signed(c, aux) { rv_w(c, rv_r(0x69, 2, RV_T0, 7, 0, 0x53)) }
-                else                          { rv_w(c, rv_r(0x69, 3, RV_T0, 7, 0, 0x53)) }
-                rv_w(c, rv_r(0x71, 0, 0, 0, RV_T0, 0x53))
+                if types.ty_is_signed(c, aux) { rv_w(c, rv_r(0x69, 2, ra, 7, 0, 0x53)) }
+                else                          { rv_w(c, rv_r(0x69, 3, ra, 7, 0, 0x53)) }
+                rv_w(c, rv_r(0x71, 0, 0, 0, dr, 0x53))
             } elif !df and sf {
-                rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53))
-                if types.ty_is_signed(c, ty) { rv_w(c, rv_r(0x61, 2, 0, 1, RV_T0, 0x53)) }
-                else                         { rv_w(c, rv_r(0x61, 3, 0, 1, RV_T0, 0x53)) }
-                rv_norm_int(c, RV_T0, ty)
+                rv_w(c, rv_r(0x79, 0, ra, 0, 0, 0x53))
+                if types.ty_is_signed(c, ty) { rv_w(c, rv_r(0x61, 2, 0, 1, dr, 0x53)) }
+                else                         { rv_w(c, rv_r(0x61, 3, 0, 1, dr, 0x53)) }
+                rv_norm_int(c, dr, ty)
             } elif !df and !sf {
-                rv_norm_int(c, RV_T0, ty)
+                rv_mv(c, dr, ra)
+                rv_norm_int(c, dr, ty)
+            } else {
+                rv_mv(c, dr, ra)
             }
-            rv_store_v(c, dst, RV_T0)
+            rv_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_STR_EQ {
@@ -2033,12 +2078,12 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
         }
         if op == ir.OP_BOUNDS {
             if c.no_checks == 0 {
-                rv_load_v(c, RV_T0, a)
-                rv_load_v(c, RV_T1, bv)
+                i64 ra = rv_as_reg(c, a, RV_T0)
+                i64 rb = rv_as_reg(c, bv, RV_T1)
                 i64 ok = c.code_len
-                rv_w(c, 0) // bltu t0, t1, ok
+                rv_w(c, 0) // bltu ra, rb, ok
                 rv_call_at(c, c.rt_panic)
-                ctx.patch32(c, ok, rv_encode_b(6, RV_T0, RV_T1, c.code_len - ok))
+                ctx.patch32(c, ok, rv_encode_b(6, ra, rb, c.code_len - ok))
             }
             continue
         }
@@ -2051,15 +2096,21 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_BR {
-            rv_load_v(c, RV_T0, a)
-            rv_w(c, rv_encode_b(0, RV_T0, RV_ZERO, 8))
+            i64 ra = rv_as_reg(c, a, RV_T0)
+            rv_w(c, rv_encode_b(0, ra, RV_ZERO, 8))
             rv_add_jfix(c, rv_jal_ph(c, RV_ZERO), aux, 0)
             rv_add_jfix(c, rv_jal_ph(c, RV_ZERO), c.ir_buf[b + 7], 0)
             continue
         }
         if op == ir.OP_RET {
             if a >= 0 { rv_load_v(c, RV_A0, a) }
-            rv_load(c, RV_FP, RV_SP, fp_off, 8, false)
+            i64 sv_r = sv_base
+            for r in 0..<12 {
+                if (cmask & (1 << r)) != 0 {
+                    rv_load(c, riscv64_ra.rra_callee_reg(r), RV_SP, sv_r, 8, false)
+                    sv_r += 8
+                }
+            }
             rv_load(c, RV_RA, RV_SP, ra_off, 8, false)
             rv_add_imm(c, RV_SP, RV_SP, frame_sz)
             rv_ret(c)
