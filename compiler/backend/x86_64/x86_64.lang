@@ -329,9 +329,9 @@ emit_runtime(*ctx.Ctx c) {
     c.ro_nl    = ro_nl
     c.ro_space = ro_space
 
-    // __rt_os_exit(rdi=code)
+    // __rt_os_exit(rdi=code) -> SYS_exit_group (231) terminates process cleanly even with FFI threads
     c.rt_os_exit = c.code_len
-    x_mov_ri(c, ctx.RAX, 60)
+    x_mov_ri(c, ctx.RAX, 231)
     x_syscall(c)
 
     // __rt_write(rdi=ptr, rsi=len)
@@ -351,7 +351,7 @@ emit_runtime(*ctx.Ctx c) {
     x_mov_ri(c, ctx.RAX, 1)
     x_syscall(c)
     x_mov_ri(c, ctx.RDI, 1)
-    x_mov_ri(c, ctx.RAX, 60)
+    x_mov_ri(c, ctx.RAX, 231)
     x_syscall(c)
 
     // __rt_print_u64(rdi=val)
@@ -743,7 +743,7 @@ emit_runtime(*ctx.Ctx c) {
     x_mov_ri(c, ctx.RAX, 59)
     x_syscall(c)
     x_mov_ri(c, ctx.RDI, 127)
-    x_mov_ri(c, ctx.RAX, 60)
+    x_mov_ri(c, ctx.RAX, 231)
     x_syscall(c)
     ctx.patch_rel32(c, or_par, c.code_len)
     x_mov_rr(c, ctx.RDI, ctx.RAX)
@@ -813,7 +813,7 @@ emit_runtime(*ctx.Ctx c) {
     i64 cm = x_call(c)
     ctx.add_cf(c, cm, c.main_fn_id)
     x_mov_ri(c, ctx.RDI, 0)
-    x_mov_ri(c, ctx.RAX, 60)
+    x_mov_ri(c, ctx.RAX, 231)
     x_syscall(c)
 }
 
@@ -1496,7 +1496,7 @@ private emit_panic_stub(*ctx.Ctx c, ascii msg) {
     x_mov_ri(c, ctx.RAX, 1)
     x_syscall(c)
     x_mov_ri(c, ctx.RDI, 1)
-    x_mov_ri(c, ctx.RAX, 60)
+    x_mov_ri(c, ctx.RAX, 231)
     x_syscall(c)
 }
 

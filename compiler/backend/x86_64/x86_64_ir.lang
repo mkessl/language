@@ -1250,30 +1250,84 @@ private xg_emit_call_ext(*ctx.Ctx c, i64 ib) {
     if is_asm == 0 {
         fid = c.ir_buf[ir.IB_ESYM_BASE + aux1 * 8 + 3]
     }
-    i64 fb = ir.IB_FN_BASE + fid * 16
-    i64 ps = c.ir_buf[fb + 5]
+    i64 ps = c.ir_buf[ir.IB_FN_BASE + fid * 16 + 5]
 
-    // Conflict-safe arg marshaling: load XMM args first (uses RAX/XMM only), then GP args
-    i64 xmm_i = 0
+    // Count register vs stack overflow args (System V AMD64: 6 GP regs, 8 XMM regs)
+    i64 ngp = 0
+    i64 nxmm = 0
+    i64 nstk = 0
     for k in 0..<ac0 {
-        i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + k]
-        i64 pty = c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]
-        if types.ty_is_float(c, pty) {
-            xg_load_xmm(c, xmm_i, av)
-            xmm_i += 1
+        if types.ty_is_float(c, c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]) {
+            if nxmm >= 8 { nstk += 1 }
+            nxmm += 1
+        } else {
+            if ngp >= 6 { nstk += 1 }
+            ngp += 1
         }
     }
-    i64 gp_i = 0
-    for k in 0..<ac0 {
-        i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + k]
-        i64 pty = c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]
-        if !types.ty_is_float(c, pty) {
-            xg_load_v(c, x86_64_ra.ra_arg_reg(gp_i), av)
-            gp_i += 1
+
+    // 1) Allocate 16-byte aligned stack arg area and populate left-to-right overflow args
+    i64 stk_bytes = 0
+    if nstk > 0 {
+        stk_bytes = types.ty_align_up(nstk * 8, 16)
+        x86_64.x_sub_ri(c, ctx.RSP, stk_bytes)
+        i64 g0 = 0
+        i64 x0 = 0
+        i64 si = 0
+        for k in 0..<ac0 {
+            i64 av = c.ir_buf[ir.IB_ARG_BASE + as0 + k]
+            if types.ty_is_float(c, c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]) {
+                if x0 >= 8 {
+                    xg_load_xmm(c, 0, av)
+                    x86_64.x_movsd_st(c, ctx.RSP, si * 8, 0)
+                    si += 1
+                }
+                x0 += 1
+            } else {
+                if g0 >= 6 {
+                    xg_load_v(c, ctx.RAX, av)
+                    x86_64.x_store(c, ctx.RSP, si * 8, ctx.RAX, 8)
+                    si += 1
+                }
+                g0 += 1
+            }
         }
+    }
+
+    // 2) Load XMM register args (XMM0..XMM7; only clobbers RAX/XMM)
+    i64 xmm_i = 0
+    for k in 0..<ac0 {
+        if types.ty_is_float(c, c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]) {
+            if xmm_i < 8 {
+                xg_load_xmm(c, xmm_i, c.ir_buf[ir.IB_ARG_BASE + as0 + k])
+                xmm_i += 1
+            }
+        }
+    }
+
+    // 3) Stage GP register args conflict-free via temporary 48-byte stack scratch
+    if ngp > 0 {
+        i64 nr = ngp
+        if nr > 6 { nr = 6 }
+        x86_64.x_sub_ri(c, ctx.RSP, 48)
+        i64 gp_i = 0
+        for k in 0..<ac0 {
+            if !types.ty_is_float(c, c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]) {
+                if gp_i < 6 {
+                    xg_load_v(c, ctx.RAX, c.ir_buf[ir.IB_ARG_BASE + as0 + k])
+                    x86_64.x_store(c, ctx.RSP, gp_i * 8, ctx.RAX, 8)
+                    gp_i += 1
+                }
+            }
+        }
+        for r in 0..<nr {
+            x86_64.x_load(c, x86_64_ra.ra_arg_reg(r), ctx.RSP, r * 8, 8)
+        }
+        x86_64.x_add_ri(c, ctx.RSP, 48)
     }
 
     if is_asm != 0 {
+        i64 fb = ir.IB_FN_BASE + fid * 16
         i64 tgt = tools.tools_asm_find_sym(c, c.ir_buf[fb], c.ir_buf[fb + 1])
         if tgt < 0 { ctx.fail("extern asm symbol not found (pass --asm <file.asm>)") }
         x86_64.x_call_at(c, tgt)
@@ -1281,6 +1335,8 @@ private xg_emit_call_ext(*ctx.Ctx c, i64 ib) {
         x86_64.x_mov_ri(c, ctx.RAX, xmm_i)
         x86_64.x_call_bss(c, 256 + aux1 * 8)
     }
+
+    if stk_bytes > 0 { x86_64.x_add_ri(c, ctx.RSP, stk_bytes) }
 
     if dst >= 0 {
         if types.ty_is_float(c, ret_ty) {

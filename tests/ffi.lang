@@ -4,6 +4,7 @@ import mem
 import os
 
 extern "libc.so.6" u64 strlen(*u8 s)
+extern "libc.so.6" i32 snprintf(u64 dst, u64 cap, *u8 fmt, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f)
 extern "libm.so.6" f64 sqrt(f64 x)
 extern "libm.so.6" f64 cos(f64 x)
 
@@ -12,6 +13,17 @@ main() {
     *u8 cmsg = os.cstr(&a, "Hello direct ELF64 dynamic FFI!")
     u64 n = strlen(cmsg)
     assert(n == 31)
+
+    // Test >6 GP stack arguments (9 total GP args) + mem.slice_ptr / mem.slice_from_raw
+    []u8 raw = mem.alloc<u8>(&a, 128)
+    u64 p = mem.slice_ptr(raw)
+    *u8 fmt = os.cstr(&a, "%ld,%ld,%ld,%ld,%ld,%ld")
+    i32 nw = snprintf(p, 128, fmt, 10, 20, 30, 40, 50, 60)
+    assert(nw == 17)
+    []u8 view = mem.slice_from_raw<u8>(p, u64(nw))
+    assert(view[0] == u8(49))  // '1'
+    assert(view[15] == u8(54)) // '6'
+    assert(view[16] == u8(48)) // '0'
 
     f64 r = sqrt(81.0)
     assert(r == 9.0)

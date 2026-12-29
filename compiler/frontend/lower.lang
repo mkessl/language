@@ -402,7 +402,35 @@ private i64 low_builtin_mod_call(*ctx.Ctx c, i64 mod_tk, i64 fn_tk) {
             c.g_pool[decl.LS_EXPR_TY] = sl_ty
             return dst
         }
+        if ctx.tok_is_str(c, fn_tk, "slice_from_raw") and decl.ld_peek(c) == ctx.TK_LT {
+            c.pos += 1
+            i64 elem_ty = decl.ld_parse_type(c)
+            decl.ld_expect_gt(c)
+            decl.ld_expect(c, ctx.TK_LPAREN)
+            i64 a0 = low_expr(c, types.T_U64)
+            a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_U64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 sl_ty = types.ty_slice(c, elem_ty)
+            i64 dst = ir.ir_alloca(c, sl_ty)
+            ir.ir_store(c, types.T_U64, dst, a0, 0)
+            ir.ir_store(c, types.T_U64, dst, a1, 8)
+            c.g_pool[decl.LS_EXPR_TY] = sl_ty
+            return dst
+        }
         decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "slice_ptr") {
+            i64 a0 = low_expr(c, -1)
+            i64 aty = c.g_pool[decl.LS_EXPR_TY]
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            if aty != types.T_ASCII and types.ty_kind(c, aty) != types.TYK_SLICE {
+                ctx.fail_cur(c, "mem.slice_ptr expects a slice or ascii")
+            }
+            c.g_pool[decl.LS_EXPR_TY] = types.T_U64
+            return ir.ir_load(c, types.T_U64, a0, 0)
+        }
         if ctx.tok_is_str(c, fn_tk, "arena_create") {
             i64 a0 = low_expr(c, types.T_U64)
             a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
