@@ -1048,6 +1048,36 @@ private emit_win64_os_extra(*ctx.Ctx c) {
     x86_64.x_add_ri(c, ctx.RSP, 32)
     x86_64.x_pop(c, ctx.RBP)
     x86_64.x_ret(c)
+
+    // __rt_os_cstr(rdi = arena_ptr, rsi = ascii_slice_ptr) -> rax (*u8 NUL-terminated)
+    c.g_pool[x86_64.RT_OS_CSTR] = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_push(c, ctx.R12)
+    x86_64.x_push(c, ctx.R13)
+    x86_64.x_sub_ri(c, ctx.RSP, 16)
+    x86_64.x_mov_rr(c, ctx.R12, ctx.RSI)
+    x86_64.x_load(c, ctx.R13, ctx.R12, 8, 8)
+    x86_64.x_mov_rr(c, ctx.RSI, ctx.RDI)
+    x86_64.x_lea(c, ctx.RDI, ctx.RBP, -32)
+    x86_64.x_mov_rr(c, ctx.RDX, ctx.R13)
+    x86_64.x_add_ri(c, ctx.RDX, 1)
+    x86_64.x_mov_ri(c, ctx.RCX, 1)
+    x86_64.x_call_at(c, c.rt_arena_alloc)
+    x86_64.x_load(c, ctx.RDI, ctx.RBP, -32, 8)
+    x86_64.x_load(c, ctx.RSI, ctx.R12, 0, 8)
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.R13)
+    x86_64.x_push(c, ctx.RDI)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164) // rep movsb
+    x86_64.x_mov_ri(c, ctx.RAX, 0)
+    x86_64.x_store(c, ctx.RDI, 0, ctx.RAX, 1)
+    x86_64.x_pop(c, ctx.RAX)
+    x86_64.x_add_ri(c, ctx.RSP, 16)
+    x86_64.x_pop(c, ctx.R13)
+    x86_64.x_pop(c, ctx.R12)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
 }
 
 private emit_win64_runtime(*ctx.Ctx c) {
@@ -1292,6 +1322,7 @@ private emit_freestanding_x64_runtime(*ctx.Ctx c) {
     c.g_pool[x86_64.RT_OS_GETENV]    = c.rt_write
     c.g_pool[x86_64.RT_OS_CWD]       = c.rt_write
     c.g_pool[x86_64.RT_TIME_SLEEP]   = c.rt_write
+    c.g_pool[x86_64.RT_OS_CSTR]      = c.rt_write
 
     emit_shared_x64_helpers(c)
 

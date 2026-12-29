@@ -962,7 +962,7 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         return
     }
     if bop == ir.BI_OS_CSTR {
-        if c.target_os != ctx.OS_LINUX { ctx.fail("os.cstr is only supported on x86_64-linux yet") }
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.cstr is not supported on freestanding") }
         xg_load_pair(c, ctx.RDI, a, ctx.RSI, b)
         x86_64.x_call_at(c, c.g_pool[x86_64.RT_OS_CSTR])
         xg_store_v(c, dst, ctx.RAX)
@@ -1176,7 +1176,69 @@ private xg_emit_call(*ctx.Ctx c, i64 ib) {
     if dst >= 0 { xg_store_v(c, dst, ctx.RAX) }
 }
 
+private xg_emit_call_ext_win64(*ctx.Ctx c, i64 ib) {
+    i64 dst    = c.ir_buf[ib + 1]
+    i64 ret_ty = c.ir_buf[ib + 2]
+    i64 as0    = c.ir_buf[ib + 4]
+    i64 ac0    = c.ir_buf[ib + 5]
+    i64 aux1   = c.ir_buf[ib + 6]
+    if c.ir_buf[ib + 7] != 0 { ctx.fail("extern asm is only supported on Linux") }
+
+    i64 fid = c.ir_buf[ir.IB_ESYM_BASE + aux1 * 8 + 3]
+    i64 ps  = c.ir_buf[ir.IB_FN_BASE + fid * 16 + 5]
+
+    i64 shadow = 32
+    if ac0 > 4 { shadow = types.ty_align_up(32 + (ac0 - 4) * 8, 16) }
+    x86_64.x_sub_ri(c, ctx.RSP, shadow)
+
+    // Stage all args conflict-free into shadow space [rsp+0..24] and stack args [rsp+32..]
+    for k in 0..<ac0 {
+        i64 av  = c.ir_buf[ir.IB_ARG_BASE + as0 + k]
+        i64 pty = c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]
+        i64 soff = k * 8
+        if k >= 4 { soff = 32 + (k - 4) * 8 }
+        if types.ty_is_float(c, pty) {
+            xg_load_xmm(c, 0, av)
+            x86_64.x_movsd_st(c, ctx.RSP, soff, 0)
+        } else {
+            xg_load_v(c, ctx.RAX, av)
+            x86_64.x_store(c, ctx.RSP, soff, ctx.RAX, 8)
+        }
+    }
+
+    // Load first 4 args into Win64 ABI registers (RCX/XMM0, RDX/XMM1, R8/XMM2, R9/XMM3)
+    i64 nr = ac0
+    if nr > 4 { nr = 4 }
+    for k in 0..<nr {
+        i64 pty = c.ir_buf[ir.IB_PM_BASE + (ps + k) * 4 + 2]
+        if types.ty_is_float(c, pty) {
+            x86_64.x_movsd_ld(c, k, ctx.RSP, k * 8)
+        } else {
+            i64 wr = ctx.RCX
+            if k == 1   { wr = ctx.RDX }
+            elif k == 2 { wr = ctx.R8 }
+            elif k == 3 { wr = ctx.R9 }
+            x86_64.x_load(c, wr, ctx.RSP, k * 8, 8)
+        }
+    }
+
+    x86_64.x_call_bss(c, c.ir_buf[ir.IB_ESYM_BASE + aux1 * 8 + 5])
+    x86_64.x_add_ri(c, ctx.RSP, shadow)
+
+    if dst >= 0 {
+        if types.ty_is_float(c, ret_ty) {
+            xg_store_xmm(c, dst, 0)
+        } else {
+            xg_store_v(c, dst, ctx.RAX)
+        }
+    }
+}
+
 private xg_emit_call_ext(*ctx.Ctx c, i64 ib) {
+    if c.target_os == ctx.OS_WINDOWS {
+        xg_emit_call_ext_win64(c, ib)
+        return
+    }
     i64 dst    = c.ir_buf[ib + 1]
     i64 ret_ty = c.ir_buf[ib + 2]
     i64 as0    = c.ir_buf[ib + 4]
@@ -2090,7 +2152,7 @@ private xg_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_CALL_EXT {
-            if c.target_os != ctx.OS_LINUX { ctx.fail("extern FFI is only supported on x86_64-linux") }
+            if c.target_os != ctx.OS_LINUX and c.target_os != ctx.OS_WINDOWS { ctx.fail("extern FFI is not supported on freestanding") }
             xg_emit_call_ext(c, b)
             k += 1
             continue
@@ -2152,6 +2214,20 @@ x64_compile_ir(*ctx.Ctx c, *mem.Arena arena, ascii asm_path) {
     if c.fast_mode != 0 { est_bytes = live_ic * 14 + 32768 }
     ctx.ensure_code(c, est_bytes)
     x86_64_os.x64_emit_os_runtime(c)
+    if c.target_os == ctx.OS_WINDOWS and c.ir_buf[ir.IB_ESYM_CNT] > 0 {
+        i64 elib_cnt = c.ir_buf[ir.IB_ELIB_CNT]
+        i64 esym_cnt = c.ir_buf[ir.IB_ESYM_CNT]
+        i64 cur_iat  = 216 // 26 builtin KERNEL32 slots + null
+        for li in 0..<elib_cnt {
+            for si in 0..<esym_cnt {
+                if c.ir_buf[ir.IB_ESYM_BASE + si * 8 + 2] == li {
+                    c.ir_buf[ir.IB_ESYM_BASE + si * 8 + 5] = cur_iat
+                    cur_iat += 8
+                }
+            }
+            cur_iat += 8
+        }
+    }
     if i64(asm_path.len) > 0 {
         tools.tools_assemble_asm(c, arena, asm_path)
     }

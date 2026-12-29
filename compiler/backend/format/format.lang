@@ -382,31 +382,54 @@ private pe_add_imp_str(*ctx.Ctx c, i64 slot, i64 idata_rva, i64 str_off, ascii n
     c.g_pool[99650] = cur
 }
 
-fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
-    i64 headers_raw = 512
-    i64 text_rva    = 4096
-    i64 text_vsz    = c.code_len
-    if text_vsz == 0 { text_vsz = 1 }
-    i64 text_raw    = f_align(text_vsz, 512)
-    i64 text_foff   = headers_raw
+private i64 pe_add_imp_span(*ctx.Ctx c, i64 soff, i64 slen, i64 idata_rva, i64 str_off) {
+    i64 cur = c.g_pool[99650]
+    i64 rva = idata_rva + str_off + cur
+    ctx.ensure_sec(c, cur + slen + 4)
+    c.g_sec[cur]     = u8(0)
+    c.g_sec[cur + 1] = u8(0)
+    cur += 2
+    for i in 0..<slen {
+        c.g_sec[cur] = c.src[soff + i]
+        cur += 1
+    }
+    c.g_sec[cur] = u8(0)
+    cur += 1
+    if (cur & 1) != 0 {
+        c.g_sec[cur] = u8(0)
+        cur += 1
+    }
+    c.g_pool[99650] = cur
+    return rva
+}
 
-    i64 ro_delta    = f_align(text_vsz, 4096)
-    i64 rdata_rva   = text_rva + ro_delta
-    i64 rdata_vsz   = c.ro_len
-    if rdata_vsz == 0 { rdata_vsz = 1 }
-    i64 rdata_raw   = f_align(rdata_vsz, 512)
-    i64 rdata_foff  = text_foff + text_raw
+private i64 pe_add_dll_span(*ctx.Ctx c, i64 soff, i64 slen, i64 idata_rva, i64 str_off) {
+    i64 cur = c.g_pool[99650]
+    i64 rva = idata_rva + str_off + cur
+    ctx.ensure_sec(c, cur + slen + 2)
+    for i in 0..<slen {
+        c.g_sec[cur] = c.src[soff + i]
+        cur += 1
+    }
+    c.g_sec[cur] = u8(0)
+    cur += 1
+    if (cur & 1) != 0 {
+        c.g_sec[cur] = u8(0)
+        cur += 1
+    }
+    c.g_pool[99650] = cur
+    return rva
+}
 
-    i64 idata_rva   = f_align(rdata_rva + rdata_vsz, 4096)
-
-    // Build .idata in c.g_out[0..]:
-    //   2 descriptors (KERNEL32 + null) = 40 bytes
-    //   ILT (27 * 8) = 216 bytes (offset 40)
-    //   IAT (27 * 8) = 216 bytes (offset 256)
-    //   Strings start at offset 472
-    i64 ilt_off = 40
-    i64 iat_off = 256
-    i64 str_off = 472
+private pe_build_idata(*ctx.Ctx c, i64 idata_rva) {
+    i64 elib_cnt = c.ir_buf[5]
+    i64 esym_cnt = c.ir_buf[6]
+    i64 ilt_off  = f_align((elib_cnt + 2) * 20, 8)
+    i64 iat_len  = (27 + esym_cnt + elib_cnt) * 8
+    i64 iat_off  = ilt_off + iat_len
+    i64 str_off  = iat_off + iat_len
+    c.g_pool[99640] = iat_off
+    c.g_pool[99641] = iat_len
 
     // Assemble string pool in c.g_sec[0..]
     i64 cur = 0
@@ -449,6 +472,14 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     pe_add_imp_str(c, 23, idata_rva, str_off, "GetEnvironmentVariableA")
     pe_add_imp_str(c, 24, idata_rva, str_off, "GetCurrentDirectoryA")
     pe_add_imp_str(c, 25, idata_rva, str_off, "Sleep")
+    for li in 0..<elib_cnt {
+        i64 lb = 164864 + li * 4
+        c.ir_buf[lb + 2] = pe_add_dll_span(c, c.ir_buf[lb], c.ir_buf[lb + 1], idata_rva, str_off)
+    }
+    for si in 0..<esym_cnt {
+        i64 sb = 165888 + si * 8
+        c.ir_buf[sb + 4] = pe_add_imp_span(c, c.ir_buf[sb], c.ir_buf[sb + 1], idata_rva, str_off)
+    }
     i64 str_len = c.g_pool[99650]
 
     c.g_out_len = 0
@@ -458,17 +489,71 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     ctx.out_u32(c, 0)
     ctx.out_u32(c, idata_rva + str_off)
     ctx.out_u32(c, idata_rva + iat_off)
-    // Descriptor 1: null
+    // User DLL descriptors
+    i64 uoff = 216
+    for li in 0..<elib_cnt {
+        i64 lb = 164864 + li * 4
+        ctx.out_u32(c, idata_rva + ilt_off + uoff)
+        ctx.out_u32(c, 0)
+        ctx.out_u32(c, 0)
+        ctx.out_u32(c, c.ir_buf[lb + 2])
+        ctx.out_u32(c, idata_rva + iat_off + uoff)
+        for si in 0..<esym_cnt {
+            if c.ir_buf[165888 + si * 8 + 2] == li { uoff += 8 }
+        }
+        uoff += 8
+    }
+    // Null descriptor
     for z in 0..<20 { ctx.out_u8(c, 0) }
-    // ILT (26 entries + null)
+    while c.g_out_len < ilt_off { ctx.out_u8(c, 0) }
+
+    // ILT (KERNEL32 + user DLLs)
     for s in 0..<26 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
-    // IAT (26 entries + null)
+    for li in 0..<elib_cnt {
+        for si in 0..<esym_cnt {
+            if c.ir_buf[165888 + si * 8 + 2] == li {
+                pe_out_u64(c, c.ir_buf[165888 + si * 8 + 4])
+            }
+        }
+        pe_out_u64(c, 0)
+    }
+
+    // IAT (identical initial thunks)
     for s in 0..<26 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
+    for li in 0..<elib_cnt {
+        for si in 0..<esym_cnt {
+            if c.ir_buf[165888 + si * 8 + 2] == li {
+                pe_out_u64(c, c.ir_buf[165888 + si * 8 + 4])
+            }
+        }
+        pe_out_u64(c, 0)
+    }
+
     // Strings
     for i in 0..<str_len { ctx.out_u8(c, i64(c.g_sec[i])) }
+}
 
+fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    i64 headers_raw = 512
+    i64 text_rva    = 4096
+    i64 text_vsz    = c.code_len
+    if text_vsz == 0 { text_vsz = 1 }
+    i64 text_raw    = f_align(text_vsz, 512)
+    i64 text_foff   = headers_raw
+
+    i64 ro_delta    = f_align(text_vsz, 4096)
+    i64 rdata_rva   = text_rva + ro_delta
+    i64 rdata_vsz   = c.ro_len
+    if rdata_vsz == 0 { rdata_vsz = 1 }
+    i64 rdata_raw   = f_align(rdata_vsz, 512)
+    i64 rdata_foff  = text_foff + text_raw
+
+    i64 idata_rva   = f_align(rdata_rva + rdata_vsz, 4096)
+    pe_build_idata(c, idata_rva)
+    i64 iat_off    = c.g_pool[99640]
+    i64 iat_len    = c.g_pool[99641]
     i64 idata_vsz  = c.g_out_len
     i64 idata_raw  = f_align(idata_vsz, 512)
     i64 idata_foff = rdata_foff + rdata_raw
@@ -521,7 +606,7 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     f_u32(pe, 276, idata_vsz)
     // DataDir[12] = IAT (offset 152 + 112 + 12*8 = 360)
     f_u32(pe, 360, idata_rva + iat_off)
-    f_u32(pe, 364, 136)
+    f_u32(pe, 364, iat_len)
 
     // 3 Section Headers (40 bytes each at 392..511)
     // Section 0: .text

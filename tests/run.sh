@@ -221,7 +221,7 @@ for t in $TARGETS; do
 done
 ok "built all $TCNT/9 arch-os targets"
 
-for tgt_f in wasm64-wasi x86_64-windows; do
+for tgt_f in wasm64-wasi; do
     set +e; "$LANG" build "$ROOT/tests/ffi.lang" --target "$tgt_f" -o "$TMP/rej" >/dev/null 2>&1; rc_u=$?; set -e
     if [ "$rc_u" -ne 0 ] && [ "$rc_u" -lt 128 ]; then ok "rejected unsupported FFI on $tgt_f"; else bad "FFI not rejected on $tgt_f"; fi
 done
@@ -497,6 +497,28 @@ if command -v wine >/dev/null 2>&1; then
     "$LANG" build "$TMP/sleep_t.lang" --target x86_64-windows -o "$TMP/sleep.exe" >/dev/null
     WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/sleep.exe" >/dev/null 2>&1
     ok "Windows PE32+ math.* and time.sleep_ms under Wine"
+    cat > "$TMP/win_ffi.lang" << 'EOF'
+import mem
+import os
+
+extern "msvcrt.dll" u64 strlen(*u8 s)
+extern "msvcrt.dll" f64 sqrt(f64 x)
+extern "msvcrt.dll" f64 cos(f64 x)
+extern "kernel32.dll" u32 GetCurrentProcessId()
+
+main() {
+    mem.Arena a = mem.arena_create(4096)
+    *u8 s = os.cstr(&a, "Hello Win64 PE32+ DLL FFI!")
+    assert(strlen(s) == 26)
+    assert(sqrt(81.0) == 9.0)
+    assert(cos(0.0) == 1.0)
+    assert(GetCurrentProcessId() > u32(0))
+    println("win_ffi_ok")
+}
+EOF
+    "$LANG" build "$TMP/win_ffi.lang" --target x86_64-windows -o "$TMP/win_ffi.exe" >/dev/null
+    win_ffi_out="$(WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/win_ffi.exe" 2>/dev/null | tr -d '\r')"
+    if [ "$win_ffi_out" = "win_ffi_ok" ]; then ok "Windows PE32+ dynamic DLL FFI (msvcrt.dll + kernel32.dll) under Wine"; else bad "Windows DLL FFI mismatch: $win_ffi_out"; fi
 fi
 
 echo "=== 5. Fuzzer ==="
