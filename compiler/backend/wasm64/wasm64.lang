@@ -1507,6 +1507,24 @@ private w_emit_user_func(*ctx.Ctx c, i64 fid, i64 body_idx, i64 rt_base) {
                 } elif bop == ir.BI_TIME_CYCLES {
                     wb_i64(c, 0)
                     wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_MATH_SQRT or bop == ir.BI_MATH_ABS or bop == ir.BI_MATH_FLOOR or bop == ir.BI_MATH_CEIL {
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0xBF) // f64.reinterpret_i64
+                    if bop == ir.BI_MATH_SQRT      { wb_u8(c, 0x9F) }
+                    elif bop == ir.BI_MATH_ABS     { wb_u8(c, 0x99) }
+                    elif bop == ir.BI_MATH_FLOOR   { wb_u8(c, 0x9C) }
+                    else                           { wb_u8(c, 0x9B) }
+                    wb_u8(c, 0xBD) // i64.reinterpret_f64
+                    wb_lset(c, vbase + dst)
+                } elif bop == ir.BI_MATH_MIN or bop == ir.BI_MATH_MAX {
+                    wb_lget(c, vbase + a)
+                    wb_u8(c, 0xBF)
+                    wb_lget(c, vbase + bv)
+                    wb_u8(c, 0xBF)
+                    if bop == ir.BI_MATH_MIN { wb_u8(c, 0xA4) }
+                    else                     { wb_u8(c, 0xA5) }
+                    wb_u8(c, 0xBD)
+                    wb_lset(c, vbase + dst)
                 } else {
                     ctx.fail("builtin not supported on wasm64 yet")
                 }

@@ -1037,6 +1037,17 @@ private emit_win64_os_extra(*ctx.Ctx c) {
     x86_64.x_pop(c, ctx.R12)
     x86_64.x_pop(c, ctx.RBP)
     x86_64.x_ret(c)
+
+    // __rt_time_sleep_ms(rdi = ms)
+    c.g_pool[x86_64.RT_TIME_SLEEP] = c.code_len
+    x86_64.x_push(c, ctx.RBP)
+    x86_64.x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x86_64.x_sub_ri(c, ctx.RSP, 32)
+    x86_64.x_mov_rr(c, ctx.RCX, ctx.RDI)
+    x86_64.x_call_bss(c, 200) // Sleep (slot 25)
+    x86_64.x_add_ri(c, ctx.RSP, 32)
+    x86_64.x_pop(c, ctx.RBP)
+    x86_64.x_ret(c)
 }
 
 private emit_win64_runtime(*ctx.Ctx c) {
@@ -1280,6 +1291,7 @@ private emit_freestanding_x64_runtime(*ctx.Ctx c) {
     c.g_pool[x86_64.RT_FS_READ_DIR]  = c.rt_write
     c.g_pool[x86_64.RT_OS_GETENV]    = c.rt_write
     c.g_pool[x86_64.RT_OS_CWD]       = c.rt_write
+    c.g_pool[x86_64.RT_TIME_SLEEP]   = c.rt_write
 
     emit_shared_x64_helpers(c)
 

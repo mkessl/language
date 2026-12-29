@@ -44,6 +44,7 @@ const i64 RV_RT_FS_REMOVE    = 99513
 const i64 RV_RT_FS_READ_DIR  = 99514
 const i64 RV_RT_OS_GETENV    = 99515
 const i64 RV_RT_OS_CWD       = 99516
+const i64 RV_RT_TIME_SLEEP   = 99517
 
 // ===== RISC-V 64 32-bit Instruction Encoder =====
 
@@ -535,6 +536,8 @@ private rv_emit_fs_extra(*ctx.Ctx c) {
         rv_store(c, RV_A0, 0, RV_ZERO, 8)
         rv_store(c, RV_A0, 8, RV_ZERO, 8)
         rv_ret(c)
+        c.g_pool[RV_RT_TIME_SLEEP]  = c.code_len
+        rv_ret(c)
         return
     }
 
@@ -860,6 +863,22 @@ private rv_emit_fs_extra(*ctx.Ctx c) {
     rv_load(c, RV_S1, RV_SP, 4112, 8, false)
     rv_load(c, RV_RA, RV_SP, 4120, 8, false)
     rv_add_imm(c, RV_SP, RV_SP, 4128)
+    rv_ret(c)
+
+    // __rt_time_sleep_ms(a0=ms)
+    c.g_pool[RV_RT_TIME_SLEEP] = c.code_len
+    rv_addi(c, RV_SP, RV_SP, -16)
+    rv_li(c, RV_T0, 1000)
+    rv_divu(c, RV_T1, RV_A0, RV_T0)
+    rv_remu(c, RV_T4, RV_A0, RV_T0)
+    rv_li(c, RV_T0, 1000000)
+    rv_mul(c, RV_T4, RV_T4, RV_T0)
+    rv_store(c, RV_SP, 0, RV_T1, 8)
+    rv_store(c, RV_SP, 8, RV_T4, 8)
+    rv_mv(c, RV_A0, RV_SP)
+    rv_li(c, RV_A1, 0)
+    rv_ecall(c, 101) // nanosleep
+    rv_addi(c, RV_SP, RV_SP, 16)
     rv_ret(c)
 }
 
@@ -1530,6 +1549,47 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_TIME_CYCLES {
         rv_w(c, 0xC0002573)
         rv_store_v(c, dst, RV_A0)
+    } elif bop == ir.BI_TIME_SLEEP_MS {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("time.sleep_ms is not supported on freestanding") }
+        rv_load_v(c, RV_A0, a)
+        rv_call_at(c, c.g_pool[RV_RT_TIME_SLEEP])
+    } elif bop == ir.BI_MATH_SQRT {
+        rv_load_v(c, RV_T0, a)
+        rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53)) // FMV.D.X f0, t0
+        rv_w(c, rv_r(0x2D, 0, 0, 7, 0, 0x53))     // FSQRT.D f0, f0
+        rv_w(c, rv_r(0x71, 0, 0, 0, RV_T0, 0x53)) // FMV.X.D t0, f0
+        rv_store_v(c, dst, RV_T0)
+    } elif bop == ir.BI_MATH_ABS {
+        rv_load_v(c, RV_T0, a)
+        rv_li(c, RV_T1, 0x7FFFFFFFFFFFFFFF)
+        rv_and(c, RV_T0, RV_T0, RV_T1)
+        rv_store_v(c, dst, RV_T0)
+    } elif bop == ir.BI_MATH_MIN or bop == ir.BI_MATH_MAX {
+        rv_load_v(c, RV_T0, a)
+        rv_load_v(c, RV_T1, bv)
+        rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53))
+        rv_w(c, rv_r(0x79, 0, RV_T1, 0, 1, 0x53))
+        if bop == ir.BI_MATH_MIN { rv_w(c, rv_r(0x15, 1, 0, 0, 0, 0x53)) } // FMIN.D
+        else                     { rv_w(c, rv_r(0x15, 1, 0, 1, 0, 0x53)) } // FMAX.D
+        rv_w(c, rv_r(0x71, 0, 0, 0, RV_T0, 0x53))
+        rv_store_v(c, dst, RV_T0)
+    } elif bop == ir.BI_MATH_FLOOR or bop == ir.BI_MATH_CEIL {
+        rv_load_v(c, RV_T0, a)
+        rv_li(c, RV_T1, 0x7FFFFFFFFFFFFFFF)
+        rv_and(c, RV_T4, RV_T0, RV_T1)
+        rv_li(c, RV_T5, 0x4330000000000000)
+        i64 j_big = c.code_len
+        rv_w(c, 0) // bgeu t4, t5, j_big
+        rv_w(c, rv_r(0x79, 0, RV_T0, 0, 0, 0x53)) // FMV.D.X f0, t0
+        if bop == ir.BI_MATH_FLOOR {
+            rv_w(c, rv_r(0x61, 2, 0, 2, RV_T0, 0x53)) // FCVT.L.D t0, f0, RDN
+        } else {
+            rv_w(c, rv_r(0x61, 2, 0, 3, RV_T0, 0x53)) // FCVT.L.D t0, f0, RUP
+        }
+        rv_w(c, rv_r(0x69, 2, RV_T0, 7, 0, 0x53)) // FCVT.D.L f0, t0
+        rv_w(c, rv_r(0x71, 0, 0, 0, RV_T0, 0x53)) // FMV.X.D t0, f0
+        ctx.patch32(c, j_big, rv_encode_b(7, RV_T4, RV_T5, c.code_len - j_big))
+        rv_store_v(c, dst, RV_T0)
     } elif bop == ir.BI_SYNC_LOAD {
         rv_load_v(c, RV_T0, a)
         rv_w(c, 0x0330000F) // fence rw, rw

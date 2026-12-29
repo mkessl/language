@@ -998,6 +998,62 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         xg_store_v(c, dst, ctx.RAX)
         return
     }
+    if bop == ir.BI_TIME_SLEEP_MS {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("time.sleep_ms is not supported on freestanding") }
+        xg_load_v(c, ctx.RDI, a)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_TIME_SLEEP])
+        return
+    }
+    if bop == ir.BI_MATH_SQRT {
+        xg_load_xmm(c, 0, a)
+        x86_64.x_sd_rr(c, 81, 0, 0) // sqrtsd xmm0, xmm0
+        xg_store_xmm(c, dst, 0)
+        return
+    }
+    if bop == ir.BI_MATH_ABS {
+        xg_load_xmm(c, 0, a)
+        x86_64.x_movq_rx(c, ctx.RAX, 0)
+        x86_64.x_mov_ri(c, ctx.RCX, 0x7FFFFFFFFFFFFFFF)
+        x86_64.x_and_rr(c, ctx.RAX, ctx.RCX)
+        x86_64.x_movq_xr(c, 0, ctx.RAX)
+        xg_store_xmm(c, dst, 0)
+        return
+    }
+    if bop == ir.BI_MATH_MIN or bop == ir.BI_MATH_MAX {
+        xg_load_xmm(c, 0, a)
+        i64 rbx = xg_as_xmm(c, b, 1)
+        if bop == ir.BI_MATH_MIN { x86_64.x_sd_rr(c, 93, 0, rbx) }
+        else                     { x86_64.x_sd_rr(c, 95, 0, rbx) }
+        xg_store_xmm(c, dst, 0)
+        return
+    }
+    if bop == ir.BI_MATH_FLOOR or bop == ir.BI_MATH_CEIL {
+        xg_load_xmm(c, 0, a)
+        x86_64.x_movq_rx(c, ctx.RAX, 0)
+        x86_64.x_mov_ri(c, ctx.RCX, 0x7FFFFFFFFFFFFFFF)
+        x86_64.x_and_rr(c, ctx.RAX, ctx.RCX)
+        x86_64.x_mov_ri(c, ctx.RCX, 0x4330000000000000)
+        x86_64.x_cmp_rr(c, ctx.RAX, ctx.RCX)
+        i64 j_big = x86_64.x_jcc(c, ctx.CC_AE)
+        x86_64.x_cvtsd2si(c, ctx.RAX, 0)
+        x86_64.x_cvtsi2sd(c, 1, ctx.RAX)
+        x86_64.x_ucomisd(c, 1, 0)
+        if bop == ir.BI_MATH_FLOOR {
+            i64 j_ok = x86_64.x_jcc(c, ctx.CC_BE)
+            x86_64.x_sub_ri(c, ctx.RAX, 1)
+            x86_64.x_cvtsi2sd(c, 1, ctx.RAX)
+            ctx.patch_rel32(c, j_ok, c.code_len)
+        } else {
+            i64 j_ok = x86_64.x_jcc(c, ctx.CC_AE)
+            x86_64.x_add_ri(c, ctx.RAX, 1)
+            x86_64.x_cvtsi2sd(c, 1, ctx.RAX)
+            ctx.patch_rel32(c, j_ok, c.code_len)
+        }
+        x86_64.x_movapd_xx(c, 0, 1)
+        ctx.patch_rel32(c, j_big, c.code_len)
+        xg_store_xmm(c, dst, 0)
+        return
+    }
     if bop == ir.BI_SYNC_LOAD {
         xg_load_v(c, ctx.RDI, a)
         x86_64.x_load(c, ctx.RAX, ctx.RDI, 0, 8)

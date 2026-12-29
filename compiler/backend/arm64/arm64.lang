@@ -63,6 +63,7 @@ const i64 A64_RT_FS_REMOVE    = 99513
 const i64 A64_RT_FS_READ_DIR  = 99514
 const i64 A64_RT_OS_GETENV    = 99515
 const i64 A64_RT_OS_CWD       = 99516
+const i64 A64_RT_TIME_SLEEP   = 99517
 
 // ===== AArch64 32-bit Instruction Encoder =====
 
@@ -573,6 +574,8 @@ private a64_emit_fs_extra(*ctx.Ctx c) {
         a64_str(c, A64_XZR, A64_X0, 0, 8)
         a64_str(c, A64_XZR, A64_X0, 8, 8)
         a64_ret(c)
+        c.g_pool[A64_RT_TIME_SLEEP]  = c.code_len
+        a64_ret(c)
         return
     }
 
@@ -891,6 +894,22 @@ private a64_emit_fs_extra(*ctx.Ctx c) {
     a64_ldp_post(c, A64_X21, A64_XZR)
     a64_ldp_post(c, A64_X19, A64_X20)
     a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_time_sleep_ms(x0=ms)
+    c.g_pool[A64_RT_TIME_SLEEP] = c.code_len
+    a64_add_imm(c, A64_SP, A64_SP, -16)
+    a64_mov_imm(c, A64_X9, 1000)
+    a64_udiv(c, A64_X10, A64_X0, A64_X9)           // tv_sec = ms / 1000
+    a64_msub(c, A64_X13, A64_X10, A64_X9, A64_X0)  // rem = ms % 1000
+    a64_mov_imm(c, A64_X9, 1000000)
+    a64_mul(c, A64_X13, A64_X13, A64_X9)           // tv_nsec
+    a64_str(c, A64_X10, A64_SP, 0, 8)
+    a64_str(c, A64_X13, A64_SP, 8, 8)
+    a64_mov_rr(c, A64_X0, A64_SP)
+    a64_mov_imm(c, A64_X1, 0)
+    a64_svc(c, 101) // nanosleep
+    a64_add_imm(c, A64_SP, A64_SP, 16)
     a64_ret(c)
 }
 
@@ -1548,6 +1567,28 @@ private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_TIME_CYCLES {
         a64_w(c, 0xD53BE020 | A64_X0)
         a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_TIME_SLEEP_MS {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("time.sleep_ms is not supported on freestanding") }
+        a64_load_v(c, A64_X0, a)
+        a64_bl_at(c, c.g_pool[A64_RT_TIME_SLEEP])
+    } elif bop == ir.BI_MATH_SQRT or bop == ir.BI_MATH_ABS or bop == ir.BI_MATH_FLOOR or bop == ir.BI_MATH_CEIL {
+        a64_load_v(c, A64_X9, a)
+        a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0) // FMOV D0, X9
+        if bop == ir.BI_MATH_SQRT      { a64_w(c, 0x1E61C000) } // FSQRT D0, D0
+        elif bop == ir.BI_MATH_ABS     { a64_w(c, 0x1E60C000) } // FABS D0, D0
+        elif bop == ir.BI_MATH_FLOOR   { a64_w(c, 0x1E654000) } // FRINTM D0, D0
+        else                           { a64_w(c, 0x1E64C000) } // FRINTP D0, D0
+        a64_w(c, 0x9E660000 | A64_X9)            // FMOV X9, D0
+        a64_store_v(c, dst, A64_X9)
+    } elif bop == ir.BI_MATH_MIN or bop == ir.BI_MATH_MAX {
+        a64_load_v(c, A64_X9, a)
+        a64_load_v(c, A64_X10, bv)
+        a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)
+        a64_w(c, 0x9E670000 | (A64_X10 << 5) | 1)
+        if bop == ir.BI_MATH_MIN { a64_w(c, 0x1E615800) } // FMIN D0, D0, D1
+        else                     { a64_w(c, 0x1E614800) } // FMAX D0, D0, D1
+        a64_w(c, 0x9E660000 | A64_X9)
+        a64_store_v(c, dst, A64_X9)
     } elif bop == ir.BI_SYNC_LOAD {
         a64_load_v(c, A64_X9, a)
         a64_w(c, 0xD5033BBF) // dmb ish

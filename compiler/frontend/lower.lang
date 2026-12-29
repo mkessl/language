@@ -612,6 +612,15 @@ private i64 low_builtin_mod_call(*ctx.Ctx c, i64 mod_tk, i64 fn_tk) {
     // time.*
     if ctx.tok_is_str(c, mod_tk, "time") {
         decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "sleep_ms") {
+            i64 a0 = low_expr(c, types.T_U64)
+            a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_U64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_VOID, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_TIME_SLEEP_MS, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_VOID
+            return -1
+        }
         decl.ld_expect(c, ctx.TK_RPAREN)
         i64 dst = ir.ir_new_val(c)
         i64 bop = ir.BI_TIME_NOW_NS
@@ -620,6 +629,41 @@ private i64 low_builtin_mod_call(*ctx.Ctx c, i64 mod_tk, i64 fn_tk) {
         ir.ir_set_c_aux(c, bi, -1, bop, 0)
         c.g_pool[decl.LS_EXPR_TY] = types.T_U64
         return dst
+    }
+
+    // math.*
+    if ctx.tok_is_str(c, mod_tk, "math") {
+        decl.ld_expect(c, ctx.TK_LPAREN)
+        if ctx.tok_is_str(c, fn_tk, "sqrt") or ctx.tok_is_str(c, fn_tk, "abs") or ctx.tok_is_str(c, fn_tk, "floor") or ctx.tok_is_str(c, fn_tk, "ceil") {
+            i64 bop = ir.BI_MATH_SQRT
+            if ctx.tok_is_str(c, fn_tk, "abs")   { bop = ir.BI_MATH_ABS }
+            if ctx.tok_is_str(c, fn_tk, "floor") { bop = ir.BI_MATH_FLOOR }
+            if ctx.tok_is_str(c, fn_tk, "ceil")  { bop = ir.BI_MATH_CEIL }
+            i64 a0 = low_expr(c, types.T_F64)
+            a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_F64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_F64, a0, -1)
+            ir.ir_set_c_aux(c, bi, -1, bop, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_F64
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "min") or ctx.tok_is_str(c, fn_tk, "max") {
+            i64 bop = ir.BI_MATH_MIN
+            if ctx.tok_is_str(c, fn_tk, "max") { bop = ir.BI_MATH_MAX }
+            i64 a0 = low_expr(c, types.T_F64)
+            a0 = low_coerce(c, a0, c.g_pool[decl.LS_EXPR_TY], types.T_F64)
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_F64)
+            a1 = low_coerce(c, a1, c.g_pool[decl.LS_EXPR_TY], types.T_F64)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_new_val(c)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, dst, types.T_F64, a0, a1)
+            ir.ir_set_c_aux(c, bi, -1, bop, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_F64
+            return dst
+        }
+        ctx.fail_cur(c, "unknown math.* builtin")
     }
 
     // sync.*
@@ -1075,7 +1119,7 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
     if c.pos + 2 < c.tk_cnt and c.tk_kind[c.pos + 1] == ctx.TK_DOT and c.tk_len[tk] >= 2 and c.tk_len[tk] <= 4 {
         i64 bch = i64(c.src[c.tk_off[tk]])
         if bch == 109 or bch == 102 or bch == 111 or bch == 116 or bch == 115 {
-            if ctx.tok_is_str(c, tk, "mem") or ctx.tok_is_str(c, tk, "fs") or ctx.tok_is_str(c, tk, "os") or ctx.tok_is_str(c, tk, "time") or ctx.tok_is_str(c, tk, "sync") {
+            if ctx.tok_is_str(c, tk, "mem") or ctx.tok_is_str(c, tk, "fs") or ctx.tok_is_str(c, tk, "os") or ctx.tok_is_str(c, tk, "time") or ctx.tok_is_str(c, tk, "sync") or ctx.tok_is_str(c, tk, "math") {
                 i64 fn_tk = c.pos + 2
                 c.pos += 3
                 return low_builtin_mod_call(c, tk, fn_tk)

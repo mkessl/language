@@ -297,6 +297,36 @@ EOF
 LANG_TEST_ENV=hello_env_42 "$LANG" run "$TMP/os_env_t.lang" >/dev/null
 LANG_TEST_ENV=hello_env_42 "$LANG" run --jit "$TMP/os_env_t.lang" >/dev/null
 ok "x86_64-linux + JIT os.getenv and os.cwd"
+cat > "$TMP/math_t.lang" << 'EOF'
+import math
+
+main() {
+    assert(math.sqrt(9.0) == 3.0)
+    assert(math.sqrt(2.25) == 1.5)
+    assert(math.abs(-7.5) == 7.5)
+    assert(math.floor(2.7) == 2.0)
+    assert(math.floor(-2.3) == -3.0)
+    assert(math.floor(-0.1) == -1.0)
+    assert(math.ceil(2.3) == 3.0)
+    assert(math.ceil(-2.3) == -2.0)
+    assert(math.ceil(0.1) == 1.0)
+    assert(math.min(3.5, -1.2) == -1.2)
+    assert(math.max(3.5, -1.2) == 3.5)
+}
+EOF
+cat > "$TMP/sleep_t.lang" << 'EOF'
+import time
+
+main() {
+    u64 t0 = time.now_ns()
+    time.sleep_ms(10)
+    assert(time.now_ns() - t0 >= 5000000)
+}
+EOF
+"$LANG" run "$TMP/math_t.lang" >/dev/null
+"$LANG" run --jit "$TMP/math_t.lang" >/dev/null
+"$LANG" run "$TMP/sleep_t.lang" >/dev/null
+ok "x86_64-linux + JIT math.* and time.sleep_ms"
 
 if command -v qemu-aarch64 >/dev/null 2>&1; then
     qemu-aarch64 "$TMP/core_arm64-linux" > "$TMP/core_a64.out"
@@ -316,6 +346,11 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/os_env_t.lang" --target arm64-linux -o "$TMP/os_env_a64" >/dev/null
     LANG_TEST_ENV=hello_env_42 qemu-aarch64 "$TMP/os_env_a64" >/dev/null
     ok "ARM64 QEMU os.getenv and os.cwd"
+    "$LANG" build "$TMP/math_t.lang" --target arm64-linux -o "$TMP/math_a64" >/dev/null
+    qemu-aarch64 "$TMP/math_a64"
+    "$LANG" build "$TMP/sleep_t.lang" --target arm64-linux -o "$TMP/sleep_a64" >/dev/null
+    qemu-aarch64 "$TMP/sleep_a64"
+    ok "ARM64 QEMU math.* and time.sleep_ms"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
         set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
@@ -341,6 +376,11 @@ if command -v qemu-riscv64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/os_env_t.lang" --target riscv64-linux -o "$TMP/os_env_rv64" >/dev/null
     LANG_TEST_ENV=hello_env_42 qemu-riscv64 "$TMP/os_env_rv64" >/dev/null
     ok "RISC-V 64 QEMU os.getenv and os.cwd"
+    "$LANG" build "$TMP/math_t.lang" --target riscv64-linux -o "$TMP/math_rv64" >/dev/null
+    qemu-riscv64 "$TMP/math_rv64"
+    "$LANG" build "$TMP/sleep_t.lang" --target riscv64-linux -o "$TMP/sleep_rv64" >/dev/null
+    qemu-riscv64 "$TMP/sleep_rv64"
+    ok "RISC-V 64 QEMU math.* and time.sleep_ms"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target riscv64-linux -o "$TMP/${tc}_rv64" >/dev/null
         set +e; qemu-riscv64 "$TMP/${tc}_rv64" >/dev/null 2>"$TMP/${tc}_rv64.err"; rc=$?; set -e
@@ -351,6 +391,9 @@ fi
 if command -v node >/dev/null 2>&1; then
     node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['t']});WebAssembly.instantiate(fs.readFileSync('$TMP/core_wasm64-wasi'),w.getImportObject()).then(r=>w.start(r.instance));" >/dev/null 2>&1
     ok "WASM64 live on Node (tests/core.lang)"
+    "$LANG" build "$TMP/math_t.lang" --target wasm64-wasi -o "$TMP/math.wasm" >/dev/null
+    node -e "const fs=require('fs'),{WASI}=require('wasi');const w=new WASI({version:'preview1',args:['t']});WebAssembly.instantiate(fs.readFileSync('$TMP/math.wasm'),w.getImportObject()).then(r=>w.start(r.instance));" >/dev/null 2>&1
+    ok "WASM64 live on Node (math.*)"
     cat > "$TMP/wasi_args.lang" << 'EOF'
 import mem
 import os
@@ -438,6 +481,11 @@ if command -v wine >/dev/null 2>&1; then
     "$LANG" build "$TMP/os_env_t.lang" --target x86_64-windows -o "$TMP/os_env.exe" >/dev/null
     LANG_TEST_ENV=hello_env_42 WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/os_env.exe" >/dev/null 2>&1
     ok "Windows PE32+ os.getenv and os.cwd under Wine"
+    "$LANG" build "$TMP/math_t.lang" --target x86_64-windows -o "$TMP/math.exe" >/dev/null
+    WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/math.exe" >/dev/null 2>&1
+    "$LANG" build "$TMP/sleep_t.lang" --target x86_64-windows -o "$TMP/sleep.exe" >/dev/null
+    WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/sleep.exe" >/dev/null 2>&1
+    ok "Windows PE32+ math.* and time.sleep_ms under Wine"
 fi
 
 echo "=== 5. Fuzzer ==="

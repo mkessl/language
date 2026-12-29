@@ -104,7 +104,7 @@ private bool ra_is_call_clobber(i64 op, i64 aux1) {
         return true
     }
     if op == ir.OP_BUILTIN {
-        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_FENCE {
+        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_FENCE or (aux1 >= ir.BI_MATH_SQRT and aux1 <= ir.BI_MATH_MAX) {
             return false
         }
         return true
@@ -117,7 +117,7 @@ private bool ra_op_has_real_call(i64 op, i64 aux1) {
         return true
     }
     if op == ir.OP_BUILTIN {
-        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_LOAD or aux1 == ir.BI_SYNC_STORE or aux1 == ir.BI_SYNC_FADD or aux1 == ir.BI_SYNC_CAS or aux1 == ir.BI_SYNC_FENCE {
+        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_LOAD or aux1 == ir.BI_SYNC_STORE or aux1 == ir.BI_SYNC_FADD or aux1 == ir.BI_SYNC_CAS or aux1 == ir.BI_SYNC_FENCE or (aux1 >= ir.BI_MATH_SQRT and aux1 <= ir.BI_MATH_MAX) {
             return false
         }
         return true

@@ -22,6 +22,7 @@ const i64 RT_FS_REMOVE    = 99513
 const i64 RT_FS_READ_DIR  = 99514
 const i64 RT_OS_GETENV    = 99515
 const i64 RT_OS_CWD       = 99516
+const i64 RT_TIME_SLEEP   = 99517
 const i64 CC_O            = 0
 
 // ===== x86-64 Machine-Code Encoder =====
@@ -2286,6 +2287,24 @@ private emit_linux_fs_extra(*ctx.Ctx c) {
     x_pop(c, ctx.R13)
     x_pop(c, ctx.R12)
     x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_time_sleep_ms(rdi = ms)
+    c.g_pool[RT_TIME_SLEEP] = c.code_len
+    x_sub_ri(c, ctx.RSP, 24)
+    x_mov_rr(c, ctx.RAX, ctx.RDI)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.RCX, 1000)
+    x_div(c, ctx.RCX)
+    x_store(c, ctx.RSP, 0, ctx.RAX, 8) // tv_sec
+    x_mov_ri(c, ctx.RCX, 1000000)
+    x_imul_rr(c, ctx.RDX, ctx.RCX)
+    x_store(c, ctx.RSP, 8, ctx.RDX, 8) // tv_nsec
+    x_mov_rr(c, ctx.RDI, ctx.RSP)
+    x_mov_ri(c, ctx.RSI, 0)
+    x_mov_ri(c, ctx.RAX, 35) // nanosleep
+    x_syscall(c)
+    x_add_ri(c, ctx.RSP, 24)
     x_ret(c)
 }
 

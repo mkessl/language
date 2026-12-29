@@ -74,6 +74,7 @@ private bool is_builtin_mod(*ctx.Ctx c, i64 off, i64 len) {
     if ctx.span_eq_str(c, off, len, "os")   { return true }
     if ctx.span_eq_str(c, off, len, "time") { return true }
     if ctx.span_eq_str(c, off, len, "sync") { return true }
+    if ctx.span_eq_str(c, off, len, "math") { return true }
     if ctx.span_eq_str(c, off, len, "gpu")  { return true }
     return false
 }
