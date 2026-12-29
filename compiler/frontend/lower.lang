@@ -586,6 +586,26 @@ private i64 low_builtin_mod_call(*ctx.Ctx c, i64 mod_tk, i64 fn_tk) {
             c.g_pool[decl.LS_EXPR_TY] = types.T_I64
             return dst
         }
+        if ctx.tok_is_str(c, fn_tk, "getenv") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_COMMA)
+            i64 a1 = low_expr(c, types.T_ASCII)
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_alloca(c, types.T_ASCII)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_ASCII, dst, a0)
+            ir.ir_set_c_aux(c, bi, a1, ir.BI_OS_GETENV, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_ASCII
+            return dst
+        }
+        if ctx.tok_is_str(c, fn_tk, "cwd") {
+            i64 a0 = low_expr(c, types.ty_ptr(c, types.T_ARENA))
+            decl.ld_expect(c, ctx.TK_RPAREN)
+            i64 dst = ir.ir_alloca(c, types.T_ASCII)
+            i64 bi = ir.ir_emit(c, ir.OP_BUILTIN, -1, types.T_ASCII, dst, a0)
+            ir.ir_set_c_aux(c, bi, -1, ir.BI_OS_CWD, 0)
+            c.g_pool[decl.LS_EXPR_TY] = types.T_ASCII
+            return dst
+        }
         ctx.fail_cur(c, "unknown os.* builtin")
     }
 

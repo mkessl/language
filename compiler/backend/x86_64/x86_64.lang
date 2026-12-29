@@ -20,6 +20,8 @@ const i64 RT_FS_EXISTS    = 99511
 const i64 RT_FS_MKDIR     = 99512
 const i64 RT_FS_REMOVE    = 99513
 const i64 RT_FS_READ_DIR  = 99514
+const i64 RT_OS_GETENV    = 99515
+const i64 RT_OS_CWD       = 99516
 const i64 CC_O            = 0
 
 // ===== x86-64 Machine-Code Encoder =====
@@ -2157,6 +2159,132 @@ private emit_linux_fs_extra(*ctx.Ctx c) {
     x_pop(c, ctx.R13)
     x_pop(c, ctx.R12)
     x_pop(c, ctx.RBX)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_os_getenv(rdi = dst_slice, rsi = arena, rdx = name_slice)
+    c.g_pool[RT_OS_GETENV] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.RBX)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_push(c, ctx.R15)
+    x_sub_ri(c, ctx.RSP, 8)
+    x_mov_rr(c, ctx.R12, ctx.RDI) // dst
+    x_mov_rr(c, ctx.R13, ctx.RSI) // arena
+    x_load(c, ctx.R14, ctx.RDX, 0, 8) // nptr
+    x_load(c, ctx.R15, ctx.RDX, 8, 8) // nlen
+    x_test_rr(c, ctx.R15, ctx.R15)
+    i64 ge_nf0 = x_jcc(c, ctx.CC_E)
+    x_lea_bss(c, ctx.RAX, 16)
+    x_load(c, ctx.RBX, ctx.RAX, 0, 8) // envp
+    x_test_rr(c, ctx.RBX, ctx.RBX)
+    i64 ge_nf1 = x_jcc(c, ctx.CC_E)
+    i64 ge_outer = c.code_len
+    x_load(c, ctx.RSI, ctx.RBX, 0, 8) // e = *envp
+    x_test_rr(c, ctx.RSI, ctx.RSI)
+    i64 ge_nf2 = x_jcc(c, ctx.CC_E)
+    x_add_ri(c, ctx.RBX, 8)
+    x_mov_ri(c, ctx.RCX, 0)
+    i64 ge_cmp = c.code_len
+    x_cmp_rr(c, ctx.RCX, ctx.R15)
+    i64 ge_eq = x_jcc(c, ctx.CC_GE)
+    x_load_sib_u(c, ctx.RAX, ctx.RSI, ctx.RCX, 1, 1)
+    x_load_sib_u(c, ctx.RDX, ctx.R14, ctx.RCX, 1, 1)
+    x_cmp_rr(c, ctx.RAX, ctx.RDX)
+    i64 ge_mis = x_jcc(c, ctx.CC_NE)
+    x_add_ri(c, ctx.RCX, 1)
+    i64 ge_cbk = x_jmp(c)
+    ctx.patch_rel32(c, ge_cbk, ge_cmp)
+    ctx.patch_rel32(c, ge_eq, c.code_len)
+    x_load_sib_u(c, ctx.RAX, ctx.RSI, ctx.R15, 1, 1)
+    x_cmp_ri(c, ctx.RAX, 61) // '='
+    i64 ge_mis2 = x_jcc(c, ctx.CC_NE)
+    // Match! val_ptr = rsi + r15 + 1
+    x_add_rr(c, ctx.RSI, ctx.R15)
+    x_add_ri(c, ctx.RSI, 1)
+    x_mov_rr(c, ctx.R14, ctx.RSI) // val_ptr
+    x_mov_ri(c, ctx.R15, 0)       // vlen
+    i64 ge_sl = c.code_len
+    x_load_sib_u(c, ctx.RAX, ctx.R14, ctx.R15, 1, 1)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 ge_sl_dn = x_jcc(c, ctx.CC_E)
+    x_add_ri(c, ctx.R15, 1)
+    i64 ge_sl_bk = x_jmp(c)
+    ctx.patch_rel32(c, ge_sl_bk, ge_sl)
+    ctx.patch_rel32(c, ge_sl_dn, c.code_len)
+    x_test_rr(c, ctx.R15, ctx.R15)
+    i64 ge_empty = x_jcc(c, ctx.CC_E)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_mov_rr(c, ctx.RSI, ctx.R13)
+    x_mov_rr(c, ctx.RDX, ctx.R15)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_call_at(c, c.rt_arena_alloc)
+    x_load(c, ctx.RDI, ctx.R12, 0, 8)
+    x_mov_rr(c, ctx.RSI, ctx.R14)
+    x_mov_rr(c, ctx.RCX, ctx.R15)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    i64 ge_end = x_jmp(c)
+    ctx.patch_rel32(c, ge_mis, ge_outer)
+    ctx.patch_rel32(c, ge_mis2, ge_outer)
+    ctx.patch_rel32(c, ge_nf0, c.code_len)
+    ctx.patch_rel32(c, ge_nf1, c.code_len)
+    ctx.patch_rel32(c, ge_nf2, c.code_len)
+    ctx.patch_rel32(c, ge_empty, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x_store(c, ctx.R12, 8, ctx.RAX, 8)
+    ctx.patch_rel32(c, ge_end, c.code_len)
+    x_add_ri(c, ctx.RSP, 8)
+    x_pop(c, ctx.R15)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBX)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_os_cwd(rdi = dst_slice, rsi = arena)
+    c.g_pool[RT_OS_CWD] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_sub_ri(c, ctx.RSP, 4104)
+    x_mov_rr(c, ctx.R12, ctx.RDI)
+    x_mov_rr(c, ctx.R13, ctx.RSI)
+    x_lea(c, ctx.RDI, ctx.RBP, -4128)
+    x_mov_ri(c, ctx.RSI, 4096)
+    x_mov_ri(c, ctx.RAX, 79) // getcwd
+    x_syscall(c)
+    x_cmp_ri(c, ctx.RAX, 1)
+    i64 cw_fail = x_jcc(c, ctx.CC_LE)
+    x_sub_ri(c, ctx.RAX, 1)
+    x_mov_rr(c, ctx.R14, ctx.RAX)
+    x_mov_rr(c, ctx.RDI, ctx.R12)
+    x_mov_rr(c, ctx.RSI, ctx.R13)
+    x_mov_rr(c, ctx.RDX, ctx.R14)
+    x_mov_ri(c, ctx.RCX, 1)
+    x_call_at(c, c.rt_arena_alloc)
+    x_load(c, ctx.RDI, ctx.R12, 0, 8)
+    x_lea(c, ctx.RSI, ctx.RBP, -4128)
+    x_mov_rr(c, ctx.RCX, ctx.R14)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164)
+    i64 cw_end = x_jmp(c)
+    ctx.patch_rel32(c, cw_fail, c.code_len)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.R12, 0, ctx.RAX, 8)
+    x_store(c, ctx.R12, 8, ctx.RAX, 8)
+    ctx.patch_rel32(c, cw_end, c.code_len)
+    x_add_ri(c, ctx.RSP, 4104)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
     x_pop(c, ctx.RBP)
     x_ret(c)
 }

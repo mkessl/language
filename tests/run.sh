@@ -280,6 +280,23 @@ main() {
 EOF
 (cd "$TMP" && "$LANG" run "$TMP/fs_ops_t.lang" >/dev/null)
 ok "x86_64-linux fs.exists/mkdir/remove/read_dir"
+cat > "$TMP/os_env_t.lang" << 'EOF'
+import mem
+import os
+
+main() {
+    mem.Arena a = mem.arena_create(65536)
+    ascii v = os.getenv(&a, "LANG_TEST_ENV")
+    assert(v == "hello_env_42")
+    assert(os.getenv(&a, "LANG_NONEXISTENT_XYZ").len == 0)
+    ascii cw = os.cwd(&a)
+    assert(cw.len > 0)
+    println("os_env_ok")
+}
+EOF
+LANG_TEST_ENV=hello_env_42 "$LANG" run "$TMP/os_env_t.lang" >/dev/null
+LANG_TEST_ENV=hello_env_42 "$LANG" run --jit "$TMP/os_env_t.lang" >/dev/null
+ok "x86_64-linux + JIT os.getenv and os.cwd"
 
 if command -v qemu-aarch64 >/dev/null 2>&1; then
     qemu-aarch64 "$TMP/core_arm64-linux" > "$TMP/core_a64.out"
@@ -296,6 +313,9 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/fs_ops_t.lang" --target arm64-linux -o "$TMP/fs_ops_a64" >/dev/null
     (cd "$TMP" && qemu-aarch64 "$TMP/fs_ops_a64" >/dev/null)
     ok "ARM64 QEMU fs.exists/mkdir/remove/read_dir"
+    "$LANG" build "$TMP/os_env_t.lang" --target arm64-linux -o "$TMP/os_env_a64" >/dev/null
+    LANG_TEST_ENV=hello_env_42 qemu-aarch64 "$TMP/os_env_a64" >/dev/null
+    ok "ARM64 QEMU os.getenv and os.cwd"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
         set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
@@ -318,6 +338,9 @@ if command -v qemu-riscv64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/fs_ops_t.lang" --target riscv64-linux -o "$TMP/fs_ops_rv64" >/dev/null
     (cd "$TMP" && qemu-riscv64 "$TMP/fs_ops_rv64" >/dev/null)
     ok "RISC-V 64 QEMU fs.exists/mkdir/remove/read_dir"
+    "$LANG" build "$TMP/os_env_t.lang" --target riscv64-linux -o "$TMP/os_env_rv64" >/dev/null
+    LANG_TEST_ENV=hello_env_42 qemu-riscv64 "$TMP/os_env_rv64" >/dev/null
+    ok "RISC-V 64 QEMU os.getenv and os.cwd"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target riscv64-linux -o "$TMP/${tc}_rv64" >/dev/null
         set +e; qemu-riscv64 "$TMP/${tc}_rv64" >/dev/null 2>"$TMP/${tc}_rv64.err"; rc=$?; set -e
@@ -412,6 +435,9 @@ if command -v wine >/dev/null 2>&1; then
     "$LANG" build "$TMP/fs_ops_t.lang" --target x86_64-windows -o "$TMP/fs_ops.exe" >/dev/null
     (cd "$TMP" && WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/fs_ops.exe" >/dev/null 2>&1)
     ok "Windows PE32+ fs.exists/mkdir/remove/read_dir under Wine"
+    "$LANG" build "$TMP/os_env_t.lang" --target x86_64-windows -o "$TMP/os_env.exe" >/dev/null
+    LANG_TEST_ENV=hello_env_42 WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/os_env.exe" >/dev/null 2>&1
+    ok "Windows PE32+ os.getenv and os.cwd under Wine"
 fi
 
 echo "=== 5. Fuzzer ==="

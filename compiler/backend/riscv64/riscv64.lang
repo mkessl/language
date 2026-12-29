@@ -42,6 +42,8 @@ const i64 RV_RT_FS_EXISTS    = 99511
 const i64 RV_RT_FS_MKDIR     = 99512
 const i64 RV_RT_FS_REMOVE    = 99513
 const i64 RV_RT_FS_READ_DIR  = 99514
+const i64 RV_RT_OS_GETENV    = 99515
+const i64 RV_RT_OS_CWD       = 99516
 
 // ===== RISC-V 64 32-bit Instruction Encoder =====
 
@@ -528,6 +530,8 @@ private rv_emit_fs_extra(*ctx.Ctx c) {
         rv_li(c, RV_A0, 0)
         rv_ret(c)
         c.g_pool[RV_RT_FS_READ_DIR] = c.code_len
+        c.g_pool[RV_RT_OS_GETENV]   = c.code_len
+        c.g_pool[RV_RT_OS_CWD]      = c.code_len
         rv_store(c, RV_A0, 0, RV_ZERO, 8)
         rv_store(c, RV_A0, 8, RV_ZERO, 8)
         rv_ret(c)
@@ -717,6 +721,145 @@ private rv_emit_fs_extra(*ctx.Ctx c) {
     rv_load(c, RV_S1, RV_SP, 5216, 8, false)
     rv_load(c, RV_RA, RV_SP, 5224, 8, false)
     rv_add_imm(c, RV_SP, RV_SP, 5232)
+    rv_ret(c)
+
+    // __rt_os_getenv(a0=dst_slice, a1=arena, a2=name_slice)
+    c.g_pool[RV_RT_OS_GETENV] = c.code_len
+    rv_addi(c, RV_SP, RV_SP, -64)
+    rv_store(c, RV_SP, 56, RV_RA, 8)
+    rv_store(c, RV_SP, 48, RV_S1, 8)
+    rv_store(c, RV_SP, 40, RV_S2, 8)
+    rv_store(c, RV_SP, 32, RV_S3, 8)
+    rv_store(c, RV_SP, 24, RV_S4, 8)
+    rv_mv(c, RV_S1, RV_A0) // dst
+    rv_mv(c, RV_S2, RV_A1) // arena
+    rv_load(c, RV_S3, RV_A2, 0, 8, false) // nptr
+    rv_load(c, RV_S4, RV_A2, 8, 8, false) // nlen
+    i64 ge_nf0 = c.code_len
+    rv_w(c, 0) // beq s4, zero, nf
+    rv_lea_bss(c, RV_T0, 16)
+    rv_load(c, RV_T0, RV_T0, 0, 8, false) // envp
+    i64 ge_nf1 = c.code_len
+    rv_w(c, 0) // beq t0, zero, nf
+    rv_store(c, RV_SP, 0, RV_T0, 8)
+    i64 ge_outer = c.code_len
+    rv_load(c, RV_T0, RV_SP, 0, 8, false)
+    rv_load(c, RV_T1, RV_T0, 0, 8, false) // e = *envp
+    i64 ge_nf2 = c.code_len
+    rv_w(c, 0) // beq t1, zero, nf
+    rv_addi(c, RV_T0, RV_T0, 8)
+    rv_store(c, RV_SP, 0, RV_T0, 8)
+    rv_li(c, RV_T4, 0)
+    i64 ge_cmp = c.code_len
+    i64 ge_eq = c.code_len
+    rv_w(c, 0) // bge t4, s4, ge_eq
+    rv_add(c, RV_T5, RV_T1, RV_T4)
+    rv_load(c, RV_T5, RV_T5, 0, 1, false)
+    rv_add(c, RV_T6, RV_S3, RV_T4)
+    rv_load(c, RV_T6, RV_T6, 0, 1, false)
+    i64 ge_mis = c.code_len
+    rv_w(c, 0) // bne t5, t6, ge_outer
+    rv_addi(c, RV_T4, RV_T4, 1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, ge_cmp)
+    ctx.patch32(c, ge_eq, rv_encode_b(5, RV_T4, RV_S4, c.code_len - ge_eq))
+    rv_add(c, RV_T5, RV_T1, RV_S4)
+    rv_load(c, RV_T6, RV_T5, 0, 1, false)
+    rv_li(c, RV_T0, 61) // '='
+    i64 ge_mis2 = c.code_len
+    rv_w(c, 0) // bne t6, t0, ge_outer
+    // Match! val_ptr = t5 + 1
+    rv_addi(c, RV_S3, RV_T5, 1) // val_ptr
+    rv_li(c, RV_S4, 0)          // vlen
+    i64 ge_sl = c.code_len
+    rv_add(c, RV_T0, RV_S3, RV_S4)
+    rv_load(c, RV_T1, RV_T0, 0, 1, false)
+    i64 ge_sl_dn = c.code_len
+    rv_w(c, 0) // beq t1, zero, ge_sl_dn
+    rv_addi(c, RV_S4, RV_S4, 1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, ge_sl)
+    ctx.patch32(c, ge_sl_dn, rv_encode_b(0, RV_T1, RV_ZERO, c.code_len - ge_sl_dn))
+    i64 ge_empty = c.code_len
+    rv_w(c, 0) // beq s4, zero, nf
+    rv_mv(c, RV_A0, RV_S1)
+    rv_mv(c, RV_A1, RV_S2)
+    rv_mv(c, RV_A2, RV_S4)
+    rv_li(c, RV_A3, 1)
+    rv_call_at(c, c.rt_arena_alloc)
+    rv_load(c, RV_T0, RV_S1, 0, 8, false)
+    rv_mv(c, RV_T1, RV_S3)
+    rv_mv(c, RV_T4, RV_S4)
+    i64 ge_cp = c.code_len
+    i64 ge_cp_dn = c.code_len
+    rv_w(c, 0) // beq t4, zero, ge_cp_dn
+    rv_load(c, RV_T5, RV_T1, 0, 1, false)
+    rv_store(c, RV_T0, 0, RV_T5, 1)
+    rv_addi(c, RV_T0, RV_T0, 1)
+    rv_addi(c, RV_T1, RV_T1, 1)
+    rv_addi(c, RV_T4, RV_T4, -1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, ge_cp)
+    ctx.patch32(c, ge_cp_dn, rv_encode_b(0, RV_T4, RV_ZERO, c.code_len - ge_cp_dn))
+    i64 ge_end = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, ge_mis, rv_encode_b(1, RV_T5, RV_T6, ge_outer - ge_mis))
+    ctx.patch32(c, ge_mis2, rv_encode_b(1, RV_T6, RV_T0, ge_outer - ge_mis2))
+    ctx.patch32(c, ge_nf0, rv_encode_b(0, RV_S4, RV_ZERO, c.code_len - ge_nf0))
+    ctx.patch32(c, ge_nf1, rv_encode_b(0, RV_T0, RV_ZERO, c.code_len - ge_nf1))
+    ctx.patch32(c, ge_nf2, rv_encode_b(0, RV_T1, RV_ZERO, c.code_len - ge_nf2))
+    ctx.patch32(c, ge_empty, rv_encode_b(0, RV_S4, RV_ZERO, c.code_len - ge_empty))
+    rv_store(c, RV_S1, 0, RV_ZERO, 8)
+    rv_store(c, RV_S1, 8, RV_ZERO, 8)
+    rv_patch_jal(c, ge_end, RV_ZERO, c.code_len)
+    rv_load(c, RV_S4, RV_SP, 24, 8, false)
+    rv_load(c, RV_S3, RV_SP, 32, 8, false)
+    rv_load(c, RV_S2, RV_SP, 40, 8, false)
+    rv_load(c, RV_S1, RV_SP, 48, 8, false)
+    rv_load(c, RV_RA, RV_SP, 56, 8, false)
+    rv_addi(c, RV_SP, RV_SP, 64)
+    rv_ret(c)
+
+    // __rt_os_cwd(a0=dst_slice, a1=arena)
+    c.g_pool[RV_RT_OS_CWD] = c.code_len
+    rv_add_imm(c, RV_SP, RV_SP, -4128)
+    rv_store(c, RV_SP, 4120, RV_RA, 8)
+    rv_store(c, RV_SP, 4112, RV_S1, 8)
+    rv_store(c, RV_SP, 4104, RV_S2, 8)
+    rv_store(c, RV_SP, 4096, RV_S3, 8)
+    rv_mv(c, RV_S1, RV_A0)
+    rv_mv(c, RV_S2, RV_A1)
+    rv_mv(c, RV_A0, RV_SP)
+    rv_li(c, RV_A1, 4096)
+    rv_ecall(c, 17) // getcwd
+    rv_li(c, RV_T0, 1)
+    i64 cw_fail = c.code_len
+    rv_w(c, 0) // bge t0, a0, cw_fail  (a0 <= 1)
+    rv_addi(c, RV_S3, RV_A0, -1)
+    rv_mv(c, RV_A0, RV_S1)
+    rv_mv(c, RV_A1, RV_S2)
+    rv_mv(c, RV_A2, RV_S3)
+    rv_li(c, RV_A3, 1)
+    rv_call_at(c, c.rt_arena_alloc)
+    rv_load(c, RV_T0, RV_S1, 0, 8, false)
+    rv_mv(c, RV_T1, RV_SP)
+    rv_mv(c, RV_T4, RV_S3)
+    i64 cw_cp = c.code_len
+    i64 cw_cp_dn = c.code_len
+    rv_w(c, 0) // beq t4, zero, cw_cp_dn
+    rv_load(c, RV_T5, RV_T1, 0, 1, false)
+    rv_store(c, RV_T0, 0, RV_T5, 1)
+    rv_addi(c, RV_T0, RV_T0, 1)
+    rv_addi(c, RV_T1, RV_T1, 1)
+    rv_addi(c, RV_T4, RV_T4, -1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, cw_cp)
+    ctx.patch32(c, cw_cp_dn, rv_encode_b(0, RV_T4, RV_ZERO, c.code_len - cw_cp_dn))
+    i64 cw_end = rv_jal_ph(c, RV_ZERO)
+    ctx.patch32(c, cw_fail, rv_encode_b(5, RV_T0, RV_A0, c.code_len - cw_fail))
+    rv_store(c, RV_S1, 0, RV_ZERO, 8)
+    rv_store(c, RV_S1, 8, RV_ZERO, 8)
+    rv_patch_jal(c, cw_end, RV_ZERO, c.code_len)
+    rv_load(c, RV_S3, RV_SP, 4096, 8, false)
+    rv_load(c, RV_S2, RV_SP, 4104, 8, false)
+    rv_load(c, RV_S1, RV_SP, 4112, 8, false)
+    rv_load(c, RV_RA, RV_SP, 4120, 8, false)
+    rv_add_imm(c, RV_SP, RV_SP, 4128)
     rv_ret(c)
 }
 
@@ -1364,6 +1507,17 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
         rv_load_v(c, RV_A1, bv)
         rv_load_v(c, RV_A2, cv)
         rv_call_at(c, c.rt_os_arg)
+    } elif bop == ir.BI_OS_GETENV {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.getenv is not supported on freestanding") }
+        rv_load_v(c, RV_A0, a)
+        rv_load_v(c, RV_A1, bv)
+        rv_load_v(c, RV_A2, cv)
+        rv_call_at(c, c.g_pool[RV_RT_OS_GETENV])
+    } elif bop == ir.BI_OS_CWD {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.cwd is not supported on freestanding") }
+        rv_load_v(c, RV_A0, a)
+        rv_load_v(c, RV_A1, bv)
+        rv_call_at(c, c.g_pool[RV_RT_OS_CWD])
     } elif bop == ir.BI_OS_EXIT {
         rv_load_v(c, RV_A0, a)
         rv_call_at(c, c.rt_os_exit)

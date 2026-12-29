@@ -186,12 +186,12 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
 
     // Build .idata in c.g_out[0..]:
     //   2 descriptors (KERNEL32 + null) = 40 bytes
-    //   ILT (24 * 8) = 192 bytes (offset 40)
-    //   IAT (24 * 8) = 192 bytes (offset 232)
-    //   Strings start at offset 424
+    //   ILT (26 * 8) = 208 bytes (offset 40)
+    //   IAT (26 * 8) = 208 bytes (offset 248)
+    //   Strings start at offset 456
     i64 ilt_off = 40
-    i64 iat_off = 232
-    i64 str_off = 424
+    i64 iat_off = 248
+    i64 str_off = 456
 
     // Assemble string pool in c.g_sec[0..]
     i64 cur = 0
@@ -231,6 +231,8 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     pe_add_imp_str(c, 20, idata_rva, str_off, "FindFirstFileA")
     pe_add_imp_str(c, 21, idata_rva, str_off, "FindNextFileA")
     pe_add_imp_str(c, 22, idata_rva, str_off, "FindClose")
+    pe_add_imp_str(c, 23, idata_rva, str_off, "GetEnvironmentVariableA")
+    pe_add_imp_str(c, 24, idata_rva, str_off, "GetCurrentDirectoryA")
     i64 str_len = c.g_pool[99650]
 
     c.g_out_len = 0
@@ -242,11 +244,11 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     ctx.out_u32(c, idata_rva + iat_off)
     // Descriptor 1: null
     for z in 0..<20 { ctx.out_u8(c, 0) }
-    // ILT (23 entries + null)
-    for s in 0..<23 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    // ILT (25 entries + null)
+    for s in 0..<25 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
-    // IAT (23 entries + null)
-    for s in 0..<23 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    // IAT (25 entries + null)
+    for s in 0..<25 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
     // Strings
     for i in 0..<str_len { ctx.out_u8(c, i64(c.g_sec[i])) }
