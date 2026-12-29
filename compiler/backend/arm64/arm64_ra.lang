@@ -1,0 +1,387 @@
+// ARM64 (AArch64) linear-scan register allocator (10 callee-saved + 3 caller-saved GP).
+
+import frontend/ctx
+import frontend/types
+import ir/ir
+
+// Disjoint c.g_pool[200000..470000] tables (shared slot space with x86_64_ra, never concurrent)
+const i64 ARA_VREG    = 200000 // GP reg for SSA val v, or -1 (up to 16384 vals)
+const i64 ARA_VOFF    = 216384 // stack [sp + off] for spilled val v or OP_ALLOCA buffer
+const i64 ARA_VISALL  = 232768 // 1 if v is OP_ALLOCA stack address
+const i64 ARA_VIMM    = 249152 // 1 if v is zero-spill 16-bit OP_CONST_I
+const i64 ARA_VIVAL   = 265536 // immediate value of v
+const i64 ARA_DEF     = 281920 // def inst index k of val v (-1 if none)
+const i64 ARA_LAST    = 298304 // last-use inst index k of val v
+const i64 ARA_UCNT    = 314700 // use count of val v
+const i64 ARA_SREG    = 331100 // GP reg for promoted slot s, or -1 (up to 4096 slots)
+const i64 ARA_SOFF    = 335200 // stack [sp + off] for spilled slot s
+const i64 ARA_SFIRST  = 339300 // first inst index touching slot s
+const i64 ARA_SLAST   = 343400 // last inst index touching slot s
+const i64 ARA_SNEXT   = 347500 // next slot id starting at same inst k (-1 end)
+const i64 ARA_LPOS    = 351600 // inst index of label l (up to 4096 labels)
+const i64 ARA_CALLAT  = 355700 // cumulative call-clobber prefix sum at inst k (up to 32768 insts)
+const i64 ARA_SHEAD   = 388500 // head slot id starting at inst k (-1 none, up to 32768 insts)
+const i64 ARA_BE_LP   = 421300 // back-edge target label positions (up to 1024)
+const i64 ARA_BE_K    = 422324 // back-edge jump instruction indices (up to 1024)
+const i64 ARA_META    = 423400 // summary scalars
+
+const i64 ARM_CALLEE_MASK = 0 // bitmask of X19..X28 used (bits 0..9)
+const i64 ARM_FRAME_SZ    = 1 // 16-byte aligned stack frame size
+const i64 ARM_BE_CNT      = 2 // back-edge count
+
+private i64 ara_caller_reg(i64 idx) {
+    if idx == 0 { return 8 }
+    if idx == 1 { return 16 }
+    return 17
+}
+
+private bool ara_is_call_clobber(i64 op, i64 aux1) {
+    if op == ir.OP_CALL or op == ir.OP_CALL_EXT or op == ir.OP_PRINT or op == ir.OP_STR_EQ or op == ir.OP_SPAWN {
+        return true
+    }
+    if op == ir.OP_BUILTIN {
+        if aux1 == ir.BI_ARENA_RESET or aux1 == ir.BI_ARENA_USED or aux1 == ir.BI_TIME_CYCLES or aux1 == ir.BI_SYNC_LOAD or aux1 == ir.BI_SYNC_STORE or aux1 == ir.BI_SYNC_FADD or aux1 == ir.BI_SYNC_CAS or aux1 == ir.BI_SYNC_FENCE or (aux1 >= ir.BI_MATH_SQRT and aux1 <= ir.BI_MATH_MAX) {
+            return false
+        }
+        return true
+    }
+    return false
+}
+
+private ara_mark_use(*ctx.Ctx c, i64 v, i64 k, i64 vc) {
+    if v >= 0 and v < vc {
+        if k > c.g_pool[ARA_LAST + v] { c.g_pool[ARA_LAST + v] = k }
+        c.g_pool[ARA_UCNT + v] += 1
+    }
+}
+
+private ara_touch_slot(*ctx.Ctx c, i64 s, i64 k, i64 sc) {
+    if s >= 0 and s < sc {
+        if k < c.g_pool[ARA_SFIRST + s] { c.g_pool[ARA_SFIRST + s] = k }
+        if k > c.g_pool[ARA_SLAST + s]  { c.g_pool[ARA_SLAST + s] = k }
+    }
+}
+
+private ara_fallback_stack(*ctx.Ctx c, i64 is, i64 ic, i64 vc, i64 sc) {
+    i64 stk = 0
+    for s in 0..<sc {
+        c.g_pool[ARA_SREG + s] = -1
+        c.g_pool[ARA_SOFF + s] = stk
+        stk += 8
+    }
+    for v in 0..<vc {
+        c.g_pool[ARA_VREG + v]   = -1
+        c.g_pool[ARA_VOFF + v]   = 0
+        c.g_pool[ARA_VISALL + v] = 0
+        c.g_pool[ARA_VIMM + v]   = 0
+        c.g_pool[ARA_UCNT + v]   = 1
+    }
+    for k in 0..<ic {
+        i64 b   = ir.IB_IN_BASE + (is + k) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        if op == ir.OP_NOP or dst < 0 { continue }
+        if op == ir.OP_ALLOCA {
+            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
+            c.g_pool[ARA_VOFF + dst]   = stk
+            c.g_pool[ARA_VISALL + dst] = 1
+            stk += sz
+        } else {
+            c.g_pool[ARA_VOFF + dst]   = stk
+            c.g_pool[ARA_VISALL + dst] = 0
+            stk += 8
+        }
+    }
+    c.g_pool[ARA_META + ARM_CALLEE_MASK] = 0
+    c.g_pool[ARA_META + ARM_FRAME_SZ]    = types.ty_align_up(stk, 16)
+}
+
+private ara_scan(*ctx.Ctx c, i64 is, i64 ic, i64 vc, i64 lc, i64 sc) {
+    for v in 0..<vc {
+        c.g_pool[ARA_VREG + v]   = -1
+        c.g_pool[ARA_VOFF + v]   = 0
+        c.g_pool[ARA_VISALL + v] = 0
+        c.g_pool[ARA_VIMM + v]   = 0
+        c.g_pool[ARA_VIVAL + v]  = 0
+        c.g_pool[ARA_DEF + v]    = -1
+        c.g_pool[ARA_LAST + v]   = -1
+        c.g_pool[ARA_UCNT + v]   = 0
+    }
+    for s in 0..<sc {
+        c.g_pool[ARA_SREG + s]   = -1
+        c.g_pool[ARA_SOFF + s]   = 0
+        c.g_pool[ARA_SFIRST + s] = 999999999
+        c.g_pool[ARA_SLAST + s]  = -1
+        c.g_pool[ARA_SNEXT + s]  = -1
+    }
+    for l in 0..<lc { c.g_pool[ARA_LPOS + l] = -1 }
+
+    i64 call_ps = 0
+    i64 be_cnt  = 0
+    for k in 0..<ic {
+        c.g_pool[ARA_SHEAD + k]  = -1
+        c.g_pool[ARA_CALLAT + k] = call_ps
+        i64 b    = ir.IB_IN_BASE + (is + k) * 8
+        i64 op   = c.ir_buf[b]
+        if op == ir.OP_NOP { continue }
+        i64 dst  = c.ir_buf[b + 1]
+        i64 a    = c.ir_buf[b + 3]
+        i64 bv   = c.ir_buf[b + 4]
+        i64 cv   = c.ir_buf[b + 5]
+        i64 aux1 = c.ir_buf[b + 6]
+
+        if op == ir.OP_LABEL {
+            if aux1 >= 0 and aux1 < lc { c.g_pool[ARA_LPOS + aux1] = k }
+            continue
+        }
+        if op == ir.OP_JMP or op == ir.OP_BR {
+            if aux1 >= 0 and aux1 < lc {
+                i64 lp0 = c.g_pool[ARA_LPOS + aux1]
+                if lp0 >= 0 and be_cnt < 1024 {
+                    c.g_pool[ARA_BE_LP + be_cnt] = lp0
+                    c.g_pool[ARA_BE_K + be_cnt]  = k
+                    be_cnt += 1
+                }
+            }
+            if op == ir.OP_BR {
+                i64 tl2 = c.ir_buf[b + 7]
+                if tl2 >= 0 and tl2 < lc {
+                    i64 lp1 = c.g_pool[ARA_LPOS + tl2]
+                    if lp1 >= 0 and be_cnt < 1024 {
+                        c.g_pool[ARA_BE_LP + be_cnt] = lp1
+                        c.g_pool[ARA_BE_K + be_cnt]  = k
+                        be_cnt += 1
+                    }
+                }
+            }
+        }
+        if ara_is_call_clobber(op, aux1) {
+            call_ps += 1
+            c.g_pool[ARA_CALLAT + k] = call_ps
+        }
+
+        if dst >= 0 and dst < vc {
+            if op == ir.OP_PARAM or op == ir.OP_SRET_PTR {
+                c.g_pool[ARA_DEF + dst] = 0
+            } else {
+                c.g_pool[ARA_DEF + dst] = k
+            }
+            if op == ir.OP_CONST_I and aux1 >= 0 and aux1 <= 65535 {
+                c.g_pool[ARA_VIMM + dst]  = 1
+                c.g_pool[ARA_VIVAL + dst] = aux1
+            }
+        }
+
+        if op == ir.OP_SLOT_LOAD {
+            ara_touch_slot(c, aux1, k, sc)
+        } elif op == ir.OP_SLOT_STORE {
+            ara_touch_slot(c, aux1, k, sc)
+            ara_mark_use(c, a, k, vc)
+        } elif op == ir.OP_CALL or op == ir.OP_CALL_EXT {
+            ara_mark_use(c, a, k, vc)
+            for j in 0..<cv {
+                ara_mark_use(c, c.ir_buf[ir.IB_ARG_BASE + bv + j], k, vc)
+            }
+        } elif op == ir.OP_BUILTIN {
+            ara_mark_use(c, a, k, vc)
+            ara_mark_use(c, bv, k, vc)
+            ara_mark_use(c, cv, k, vc)
+        } elif op == ir.OP_CONST_STR or op == ir.OP_MEMZERO or op == ir.OP_PRINT or op == ir.OP_BR or op == ir.OP_RET or op == ir.OP_SPAWN or op == ir.OP_LOAD or op == ir.OP_PTR_OFF or op == ir.OP_NEG or op == ir.OP_NOT or op == ir.OP_BITNOT or op == ir.OP_CAST {
+            ara_mark_use(c, a, k, vc)
+        } elif op == ir.OP_STORE or op == ir.OP_MEMCPY or op == ir.OP_PTR_ADD or op == ir.OP_CMP or op == ir.OP_STR_EQ or op == ir.OP_BOUNDS or (op >= ir.OP_ADD and op <= ir.OP_SHR) {
+            ara_mark_use(c, a, k, vc)
+            ara_mark_use(c, bv, k, vc)
+        }
+    }
+    c.g_pool[ARA_META + ARM_BE_CNT] = be_cnt
+}
+
+private ara_extend_loops(*ctx.Ctx c, i64 vc, i64 sc) {
+    i64 be_cnt = c.g_pool[ARA_META + ARM_BE_CNT]
+    if be_cnt == 0 { return }
+    bool changed = true
+    i64 iter = 0
+    while changed and iter < 8 {
+        changed = false
+        iter += 1
+        for bi in 0..<be_cnt {
+            i64 lp = c.g_pool[ARA_BE_LP + bi]
+            i64 bk = c.g_pool[ARA_BE_K + bi]
+            for v in 0..<vc {
+                i64 df = c.g_pool[ARA_DEF + v]
+                i64 ls = c.g_pool[ARA_LAST + v]
+                if df >= 0 and df < lp and ls >= lp and ls < bk {
+                    c.g_pool[ARA_LAST + v] = bk
+                    changed = true
+                }
+            }
+            for s in 0..<sc {
+                i64 sf = c.g_pool[ARA_SFIRST + s]
+                i64 sl = c.g_pool[ARA_SLAST + s]
+                if sl >= 0 and sf <= bk and sl >= lp {
+                    if sf > lp {
+                        c.g_pool[ARA_SFIRST + s] = lp
+                        changed = true
+                    }
+                    if sl < bk {
+                        c.g_pool[ARA_SLAST + s] = bk
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+ara_run(*ctx.Ctx c, i64 is, i64 ic, i64 vc, i64 lc, i64 sc) {
+    if vc > 16384 or ic > 32768 or sc > 4096 or lc > 4096 {
+        ara_fallback_stack(c, is, ic, vc, sc)
+        return
+    }
+
+    ara_scan(c, is, ic, vc, lc, sc)
+    ara_extend_loops(c, vc, sc)
+
+    // Bucket active slots by their start instruction SFIRST[s]
+    for s in 0..<sc {
+        i64 sf = c.g_pool[ARA_SFIRST + s]
+        i64 sl = c.g_pool[ARA_SLAST + s]
+        if sl >= 0 and sf >= 0 and sf < ic {
+            c.g_pool[ARA_SNEXT + s] = c.g_pool[ARA_SHEAD + sf]
+            c.g_pool[ARA_SHEAD + sf] = s
+        }
+    }
+
+    // Reserve ALLOCA stack buffers first
+    i64 stk = 0
+    for k in 0..<ic {
+        i64 b   = ir.IB_IN_BASE + (is + k) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        if op == ir.OP_ALLOCA and dst >= 0 {
+            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
+            c.g_pool[ARA_VOFF + dst]   = stk
+            c.g_pool[ARA_VISALL + dst] = 1
+            stk += sz
+        }
+    }
+
+    // Unified O(ic + sc) linear scan over 10 callee-saved (X19..X28) + 3 caller-saved (X8, X16, X17)
+    // Track per-register busy-until index in c.g_pool[ARA_META + 10 .. 22]
+    for r in 0..<13 { c.g_pool[ARA_META + 10 + r] = -1 }
+    i64 cmask = 0
+
+    // 0. Allocate registers for all OP_SRET_PTR / OP_PARAM values first (all live from k = 0 in prologue)
+    for k in 0..<ic {
+        i64 b   = ir.IB_IN_BASE + (is + k) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        if (op != ir.OP_PARAM and op != ir.OP_SRET_PTR) or dst < 0 { continue }
+        if c.g_pool[ARA_UCNT + dst] == 0 { continue }
+        i64 ls = c.g_pool[ARA_LAST + dst]
+        if ls < 0 { ls = 0 }
+        bool pcross = (c.g_pool[ARA_CALLAT + ls] > 0)
+        i64 preg = -1
+        if !pcross {
+            for r in 0..<3 {
+                if c.g_pool[ARA_META + 20 + r] < 0 {
+                    c.g_pool[ARA_META + 20 + r] = ls
+                    preg = ara_caller_reg(r)
+                    break
+                }
+            }
+        }
+        if preg < 0 {
+            for r in 0..<10 {
+                if c.g_pool[ARA_META + 10 + r] < 0 {
+                    c.g_pool[ARA_META + 10 + r] = ls
+                    cmask = cmask | (1 << r)
+                    preg = 19 + r
+                    break
+                }
+            }
+        }
+        if preg >= 0 {
+            c.g_pool[ARA_VREG + dst] = preg
+        } else {
+            c.g_pool[ARA_VOFF + dst] = stk
+            stk += 8
+        }
+    }
+
+    for k in 0..<ic {
+        // 1. Allocate registers for any slots starting at k
+        i64 s = c.g_pool[ARA_SHEAD + k]
+        while s >= 0 {
+            i64 sl = c.g_pool[ARA_SLAST + s]
+            bool crosses = (c.g_pool[ARA_CALLAT + sl] > c.g_pool[ARA_CALLAT + k])
+            i64 chosen = -1
+            if !crosses {
+                for r in 0..<3 {
+                    if c.g_pool[ARA_META + 20 + r] < k {
+                        c.g_pool[ARA_META + 20 + r] = sl
+                        chosen = ara_caller_reg(r)
+                        break
+                    }
+                }
+            }
+            if chosen < 0 {
+                for r in 0..<10 {
+                    if c.g_pool[ARA_META + 10 + r] < k {
+                        c.g_pool[ARA_META + 10 + r] = sl
+                        cmask = cmask | (1 << r)
+                        chosen = 19 + r
+                        break
+                    }
+                }
+            }
+            if chosen >= 0 {
+                c.g_pool[ARA_SREG + s] = chosen
+            } else {
+                c.g_pool[ARA_SOFF + s] = stk
+                stk += 8
+            }
+            s = c.g_pool[ARA_SNEXT + s]
+        }
+
+        // 2. Allocate register for SSA value defined at k
+        i64 b   = ir.IB_IN_BASE + (is + k) * 8
+        i64 op  = c.ir_buf[b]
+        i64 dst = c.ir_buf[b + 1]
+        if op == ir.OP_NOP or op == ir.OP_ALLOCA or op == ir.OP_PARAM or op == ir.OP_SRET_PTR or dst < 0 { continue }
+        if c.g_pool[ARA_VIMM + dst] != 0 { continue }
+        if c.g_pool[ARA_UCNT + dst] == 0 { continue }
+        i64 ls = c.g_pool[ARA_LAST + dst]
+        if ls < k { ls = k }
+        bool vcross = (c.g_pool[ARA_CALLAT + ls] > c.g_pool[ARA_CALLAT + k])
+        i64 vreg = -1
+        if !vcross {
+            for r in 0..<3 {
+                if c.g_pool[ARA_META + 20 + r] < k {
+                    c.g_pool[ARA_META + 20 + r] = ls
+                    vreg = ara_caller_reg(r)
+                    break
+                }
+            }
+        }
+        if vreg < 0 {
+            for r in 0..<10 {
+                if c.g_pool[ARA_META + 10 + r] < k {
+                    c.g_pool[ARA_META + 10 + r] = ls
+                    cmask = cmask | (1 << r)
+                    vreg = 19 + r
+                    break
+                }
+            }
+        }
+        if vreg >= 0 {
+            c.g_pool[ARA_VREG + dst] = vreg
+        } else {
+            c.g_pool[ARA_VOFF + dst] = stk
+            stk += 8
+        }
+    }
+
+    c.g_pool[ARA_META + ARM_CALLEE_MASK] = cmask
+    c.g_pool[ARA_META + ARM_FRAME_SZ]    = types.ty_align_up(stk, 16)
+}

@@ -4,6 +4,7 @@ import frontend/ctx
 import frontend/types
 import ir/ir
 import backend/format/format
+import backend/arm64/arm64_ra
 import mem
 
 // AArch64 Registers
@@ -24,11 +25,17 @@ const i64 A64_X13 = 13
 const i64 A64_X14 = 14
 const i64 A64_X15 = 15
 const i64 A64_X16 = 16
+const i64 A64_X17 = 17
 const i64 A64_X19 = 19
 const i64 A64_X20 = 20
 const i64 A64_X21 = 21
 const i64 A64_X22 = 22
 const i64 A64_X23 = 23
+const i64 A64_X24 = 24
+const i64 A64_X25 = 25
+const i64 A64_X26 = 26
+const i64 A64_X27 = 27
+const i64 A64_X28 = 28
 const i64 A64_FP  = 29
 const i64 A64_LR  = 30
 const i64 A64_SP  = 31
@@ -1438,17 +1445,46 @@ private a64_emit_runtime(*ctx.Ctx c) {
 
 private a64_load_v(*ctx.Ctx c, i64 reg, i64 v) {
     if v < 0 { return }
-    i64 off = c.g_pool[AG_VOFF + v]
-    if c.g_pool[AG_VISALL + v] != 0 {
+    if c.g_pool[arm64_ra.ARA_VIMM + v] != 0 {
+        a64_mov_imm(c, reg, c.g_pool[arm64_ra.ARA_VIVAL + v])
+        return
+    }
+    i64 hr = c.g_pool[arm64_ra.ARA_VREG + v]
+    if hr >= 0 {
+        a64_mov_rr(c, reg, hr)
+        return
+    }
+    i64 off = c.g_pool[arm64_ra.ARA_VOFF + v]
+    if c.g_pool[arm64_ra.ARA_VISALL + v] != 0 {
         a64_add_imm(c, reg, A64_SP, off)
     } else {
         a64_ldr(c, reg, A64_SP, off, 8, false)
     }
 }
 
+private i64 a64_as_reg(*ctx.Ctx c, i64 v, i64 fallback) {
+    if v >= 0 and c.g_pool[arm64_ra.ARA_VIMM + v] == 0 and c.g_pool[arm64_ra.ARA_VREG + v] >= 0 {
+        return c.g_pool[arm64_ra.ARA_VREG + v]
+    }
+    a64_load_v(c, fallback, v)
+    return fallback
+}
+
+private i64 a64_dst_reg(*ctx.Ctx c, i64 dst, i64 fallback) {
+    if dst >= 0 and c.g_pool[arm64_ra.ARA_VREG + dst] >= 0 {
+        return c.g_pool[arm64_ra.ARA_VREG + dst]
+    }
+    return fallback
+}
+
 private a64_store_v(*ctx.Ctx c, i64 v, i64 reg) {
-    if v < 0 { return }
-    a64_str(c, reg, A64_SP, c.g_pool[AG_VOFF + v], 8)
+    if v < 0 or c.g_pool[arm64_ra.ARA_UCNT + v] == 0 { return }
+    i64 hr = c.g_pool[arm64_ra.ARA_VREG + v]
+    if hr >= 0 {
+        a64_mov_rr(c, hr, reg)
+        return
+    }
+    a64_str(c, reg, A64_SP, c.g_pool[arm64_ra.ARA_VOFF + v], 8)
 }
 
 private a64_add_jfix(*ctx.Ctx c, i64 poff, i64 lbl, i64 kind, i64 cond) {
@@ -1649,15 +1685,16 @@ private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
     }
 }
 
-private a64_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
+private a64_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap, i64 dr, i64 ra) {
     bool sgn = types.ty_is_signed(c, ty)
     i64 sz = types.ty_size(c, ty)
     bool chk = (c.no_checks == 0 and wrap == 0)
+    i64 rb = c.g_pool[159998]
     i64 ok = 0
     i64 cc = 0
     if op == ir.OP_ADD {
         if chk and sz == 8 {
-            a64_adds_rr(c, A64_X9, A64_X9, A64_X10)
+            a64_adds_rr(c, dr, ra, rb)
             ok = a64_b_ph(c)
             a64_bl_at(c, c.rt_panic)
             cc = A64_CC
@@ -1665,10 +1702,10 @@ private a64_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
             a64_patch_bcond(c, ok, c.code_len, cc)
             return
         }
-        a64_add_rr(c, A64_X9, A64_X9, A64_X10)
+        a64_add_rr(c, dr, ra, rb)
     } elif op == ir.OP_SUB {
         if chk and sz == 8 {
-            a64_subs_rr(c, A64_X9, A64_X9, A64_X10)
+            a64_subs_rr(c, dr, ra, rb)
             ok = a64_b_ph(c)
             a64_bl_at(c, c.rt_panic)
             cc = A64_CS
@@ -1676,33 +1713,33 @@ private a64_emit_ovf_arith(*ctx.Ctx c, i64 op, i64 ty, i64 wrap) {
             a64_patch_bcond(c, ok, c.code_len, cc)
             return
         }
-        a64_sub_rr(c, A64_X9, A64_X9, A64_X10)
+        a64_sub_rr(c, dr, ra, rb)
     } else {
         if chk and sz == 8 {
-            a64_mul(c, A64_X13, A64_X9, A64_X10)
+            a64_mul(c, A64_X13, ra, rb)
             if sgn {
-                a64_smulh(c, A64_X14, A64_X9, A64_X10)
-                a64_mov_rr(c, A64_X9, A64_X13)
+                a64_smulh(c, A64_X14, ra, rb)
+                a64_mov_rr(c, dr, A64_X13)
                 a64_asr63(c, A64_X13, A64_X13)
                 a64_cmp(c, A64_X14, A64_X13)
                 ok = a64_b_ph(c)
                 a64_bl_at(c, c.rt_panic)
                 a64_patch_bcond(c, ok, c.code_len, A64_EQ)
             } else {
-                a64_umulh(c, A64_X14, A64_X9, A64_X10)
-                a64_mov_rr(c, A64_X9, A64_X13)
+                a64_umulh(c, A64_X14, ra, rb)
+                a64_mov_rr(c, dr, A64_X13)
                 ok = a64_cbz_ph(c, A64_X14)
                 a64_bl_at(c, c.rt_panic)
                 a64_patch_cbz(c, ok, c.code_len, A64_X14, false)
             }
             return
         }
-        a64_mul(c, A64_X9, A64_X9, A64_X10)
+        a64_mul(c, dr, ra, rb)
     }
     if chk and sz < 8 {
-        a64_mov_rr(c, A64_X13, A64_X9)
+        a64_mov_rr(c, A64_X13, dr)
         a64_norm_int(c, A64_X13, ty)
-        a64_cmp(c, A64_X9, A64_X13)
+        a64_cmp(c, dr, A64_X13)
         ok = a64_b_ph(c)
         a64_bl_at(c, c.rt_panic)
         a64_patch_bcond(c, ok, c.code_len, A64_EQ)
@@ -1722,37 +1759,19 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
     i64 sc = c.ir_buf[fb + 15]
     bool has_sret = types.ty_is_agg(c, c.ir_buf[fb + 4])
 
-    i64 stk = 0
-    for s in 0..<sc {
-        c.g_pool[AG_SLOC + s] = stk
-        stk += 8
-    }
-    for v in 0..<vc {
-        c.g_pool[AG_VOFF + v]   = 0
-        c.g_pool[AG_VISALL + v] = 0
-    }
-    for k in 0..<ic {
-        i64 b = ir.IB_IN_BASE + (is + k) * 8
-        i64 op = c.ir_buf[b]
-        i64 dst = c.ir_buf[b + 1]
-        if op == ir.OP_NOP or dst < 0 { continue }
-        if op == ir.OP_ALLOCA {
-            i64 sz = types.ty_align_up(c.ir_buf[b + 6], 8)
-            c.g_pool[AG_VOFF + dst]   = stk
-            c.g_pool[AG_VISALL + dst] = 1
-            stk += sz
-        } else {
-            c.g_pool[AG_VOFF + dst]   = stk
-            c.g_pool[AG_VISALL + dst] = 0
-            stk += 8
-        }
-    }
-    i64 frame_sz = types.ty_align_up(stk, 16)
+    arm64_ra.ara_run(c, is, ic, vc, lc, sc)
+    i64 cmask    = c.g_pool[arm64_ra.ARA_META + arm64_ra.ARM_CALLEE_MASK]
+    i64 frame_sz = c.g_pool[arm64_ra.ARA_META + arm64_ra.ARM_FRAME_SZ]
 
     // Prologue
     if c.code_len + 8192 > i64(c.code.len) { ctx.ensure_code(c, c.code_len + 65536) }
     a64_stp_pre(c, A64_FP, A64_LR)
     a64_mov_rr(c, A64_FP, A64_SP)
+    if (cmask & 3)   != 0 { a64_stp_pre(c, A64_X19, A64_X20) }
+    if (cmask & 12)  != 0 { a64_stp_pre(c, A64_X21, A64_X22) }
+    if (cmask & 48)  != 0 { a64_stp_pre(c, A64_X23, A64_X24) }
+    if (cmask & 192) != 0 { a64_stp_pre(c, A64_X25, A64_X26) }
+    if (cmask & 768) != 0 { a64_stp_pre(c, A64_X27, A64_X28) }
     if frame_sz > 0 { a64_add_imm(c, A64_SP, A64_SP, 0 - frame_sz) }
 
     i64 pbase = 0
@@ -1786,169 +1805,192 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_CONST_I or op == ir.OP_CONST_F {
-            a64_mov_imm(c, A64_X9, aux)
-            a64_store_v(c, dst, A64_X9)
+            if dst >= 0 and (c.g_pool[arm64_ra.ARA_VIMM + dst] != 0 or c.g_pool[arm64_ra.ARA_UCNT + dst] == 0) { continue }
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
+            a64_mov_imm(c, dr, aux)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_CONST_STR {
-            a64_load_v(c, A64_X10, a)
+            i64 ra = a64_as_reg(c, a, A64_X10)
             a64_lea_ro(c, A64_X9, aux)
-            a64_str(c, A64_X9, A64_X10, 0, 8)
+            a64_str(c, A64_X9, ra, 0, 8)
             a64_mov_imm(c, A64_X9, c.ir_buf[b + 7])
-            a64_str(c, A64_X9, A64_X10, 8, 8)
+            a64_str(c, A64_X9, ra, 8, 8)
             continue
         }
         if op == ir.OP_SLOT_LOAD {
-            a64_ldr(c, A64_X9, A64_SP, c.g_pool[AG_SLOC + aux], 8, false)
-            a64_store_v(c, dst, A64_X9)
+            if dst >= 0 and c.g_pool[arm64_ra.ARA_UCNT + dst] == 0 { continue }
+            i64 sr = c.g_pool[arm64_ra.ARA_SREG + aux]
+            if sr >= 0 {
+                a64_store_v(c, dst, sr)
+            } else {
+                i64 dr = a64_dst_reg(c, dst, A64_X9)
+                a64_ldr(c, dr, A64_SP, c.g_pool[arm64_ra.ARA_SOFF + aux], 8, false)
+                a64_store_v(c, dst, dr)
+            }
             continue
         }
         if op == ir.OP_SLOT_STORE {
-            a64_load_v(c, A64_X9, a)
-            a64_str(c, A64_X9, A64_SP, c.g_pool[AG_SLOC + aux], 8)
+            i64 sr = c.g_pool[arm64_ra.ARA_SREG + aux]
+            if sr >= 0 {
+                a64_load_v(c, sr, a)
+            } else {
+                i64 ra = a64_as_reg(c, a, A64_X9)
+                a64_str(c, ra, A64_SP, c.g_pool[arm64_ra.ARA_SOFF + aux], 8)
+            }
             continue
         }
         if op == ir.OP_LOAD {
-            a64_load_v(c, A64_X10, a)
-            a64_ldr(c, A64_X9, A64_X10, aux, types.ty_size(c, ty), types.ty_is_signed(c, ty))
-            a64_store_v(c, dst, A64_X9)
+            i64 ra = a64_as_reg(c, a, A64_X10)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
+            a64_ldr(c, dr, ra, aux, types.ty_size(c, ty), types.ty_is_signed(c, ty))
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_STORE {
-            a64_load_v(c, A64_X10, a)
-            a64_load_v(c, A64_X9, bv)
-            a64_str(c, A64_X9, A64_X10, aux, types.ty_size(c, ty))
+            i64 ra = a64_as_reg(c, a, A64_X10)
+            i64 rb = a64_as_reg(c, bv, A64_X9)
+            a64_str(c, rb, ra, aux, types.ty_size(c, ty))
             continue
         }
         if op == ir.OP_MEMCPY {
-            a64_load_v(c, A64_X9, a)
-            a64_load_v(c, A64_X10, bv)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 rb = a64_as_reg(c, bv, A64_X10)
             i64 rem = aux
             i64 off = 0
             while rem >= 8 {
-                a64_ldr(c, A64_X13, A64_X10, off, 8, false)
-                a64_str(c, A64_X13, A64_X9, off, 8)
+                a64_ldr(c, A64_X13, rb, off, 8, false)
+                a64_str(c, A64_X13, ra, off, 8)
                 off += 8
                 rem -= 8
             }
             while rem > 0 {
-                a64_ldr(c, A64_X13, A64_X10, off, 1, false)
-                a64_str(c, A64_X13, A64_X9, off, 1)
+                a64_ldr(c, A64_X13, rb, off, 1, false)
+                a64_str(c, A64_X13, ra, off, 1)
                 off += 1
                 rem -= 1
             }
             continue
         }
         if op == ir.OP_MEMZERO {
-            a64_load_v(c, A64_X9, a)
+            i64 ra = a64_as_reg(c, a, A64_X9)
             i64 rem = aux
             i64 off = 0
             while rem >= 8 {
-                a64_str(c, A64_XZR, A64_X9, off, 8)
+                a64_str(c, A64_XZR, ra, off, 8)
                 off += 8
                 rem -= 8
             }
             while rem > 0 {
-                a64_str(c, A64_XZR, A64_X9, off, 1)
+                a64_str(c, A64_XZR, ra, off, 1)
                 off += 1
                 rem -= 1
             }
             continue
         }
         if op == ir.OP_PTR_OFF {
-            a64_load_v(c, A64_X9, a)
-            a64_add_imm(c, A64_X9, A64_X9, aux)
-            a64_store_v(c, dst, A64_X9)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
+            a64_add_imm(c, dr, ra, aux)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_PTR_ADD {
-            a64_load_v(c, A64_X9, a)
-            a64_load_v(c, A64_X10, bv)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 rb = a64_as_reg(c, bv, A64_X10)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
             a64_mov_imm(c, A64_X13, aux)
-            a64_mul(c, A64_X10, A64_X10, A64_X13)
-            a64_add_rr(c, A64_X9, A64_X9, A64_X10)
-            a64_store_v(c, dst, A64_X9)
+            a64_mul(c, A64_X10, rb, A64_X13)
+            a64_add_rr(c, dr, ra, A64_X10)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op >= ir.OP_ADD and op <= ir.OP_SHR {
-            a64_load_v(c, A64_X9, a)
-            a64_load_v(c, A64_X10, bv)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 rb = a64_as_reg(c, bv, A64_X10)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
             if types.ty_is_float(c, ty) {
-                a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)  // FMOV D0, X9
-                a64_w(c, 0x9E670000 | (A64_X10 << 5) | 1) // FMOV D1, X10
+                a64_w(c, 0x9E670000 | (ra << 5) | 0)  // FMOV D0, ra
+                a64_w(c, 0x9E670000 | (rb << 5) | 1)  // FMOV D1, rb
                 if op == ir.OP_ADD   { a64_w(c, 0x1E612800) }
                 elif op == ir.OP_SUB { a64_w(c, 0x1E613800) }
                 elif op == ir.OP_MUL { a64_w(c, 0x1E610800) }
                 else                 { a64_w(c, 0x1E611800) }
-                a64_w(c, 0x9E660000 | A64_X9)             // FMOV X9, D0
-                a64_store_v(c, dst, A64_X9)
+                a64_w(c, 0x9E660000 | dr)             // FMOV dr, D0
+                a64_store_v(c, dst, dr)
                 continue
             }
             bool sgn = types.ty_is_signed(c, ty)
             if op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL {
-                a64_emit_ovf_arith(c, op, ty, aux)
+                c.g_pool[159998] = rb
+                a64_emit_ovf_arith(c, op, ty, aux, dr, ra)
             } elif op == ir.OP_DIV {
                 if c.no_checks == 0 {
-                    i64 dz_ok = a64_cbz_ph(c, A64_X10)
+                    i64 dz_ok = a64_cbz_ph(c, rb)
                     a64_bl_at(c, c.rt_panic)
-                    a64_patch_cbz(c, dz_ok, c.code_len, A64_X10, true)
+                    a64_patch_cbz(c, dz_ok, c.code_len, rb, true)
                 }
-                if sgn { a64_sdiv(c, A64_X9, A64_X9, A64_X10) }
-                else   { a64_udiv(c, A64_X9, A64_X9, A64_X10) }
+                if sgn { a64_sdiv(c, dr, ra, rb) }
+                else   { a64_udiv(c, dr, ra, rb) }
             } elif op == ir.OP_MOD {
                 if c.no_checks == 0 {
-                    i64 dz_ok = a64_cbz_ph(c, A64_X10)
+                    i64 dz_ok = a64_cbz_ph(c, rb)
                     a64_bl_at(c, c.rt_panic)
-                    a64_patch_cbz(c, dz_ok, c.code_len, A64_X10, true)
+                    a64_patch_cbz(c, dz_ok, c.code_len, rb, true)
                 }
-                if sgn { a64_sdiv(c, A64_X13, A64_X9, A64_X10) }
-                else   { a64_udiv(c, A64_X13, A64_X9, A64_X10) }
-                a64_msub(c, A64_X9, A64_X13, A64_X10, A64_X9)
-            } elif op == ir.OP_AND   { a64_and(c, A64_X9, A64_X9, A64_X10) }
-            elif op == ir.OP_OR      { a64_orr(c, A64_X9, A64_X9, A64_X10) }
-            elif op == ir.OP_XOR     { a64_eor(c, A64_X9, A64_X9, A64_X10) }
-            elif op == ir.OP_SHL     { a64_lslv(c, A64_X9, A64_X9, A64_X10) }
+                if sgn { a64_sdiv(c, A64_X13, ra, rb) }
+                else   { a64_udiv(c, A64_X13, ra, rb) }
+                a64_msub(c, dr, A64_X13, rb, ra)
+            } elif op == ir.OP_AND   { a64_and(c, dr, ra, rb) }
+            elif op == ir.OP_OR      { a64_orr(c, dr, ra, rb) }
+            elif op == ir.OP_XOR     { a64_eor(c, dr, ra, rb) }
+            elif op == ir.OP_SHL     { a64_lslv(c, dr, ra, rb) }
             elif op == ir.OP_SHR {
-                if sgn { a64_asrv(c, A64_X9, A64_X9, A64_X10) }
-                else   { a64_lsrv(c, A64_X9, A64_X9, A64_X10) }
+                if sgn { a64_asrv(c, dr, ra, rb) }
+                else   { a64_lsrv(c, dr, ra, rb) }
             }
-            a64_norm_int(c, A64_X9, ty)
-            a64_store_v(c, dst, A64_X9)
+            a64_norm_int(c, dr, ty)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_NEG {
-            a64_load_v(c, A64_X10, a)
+            i64 ra = a64_as_reg(c, a, A64_X10)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
             if types.ty_is_float(c, ty) {
-                a64_w(c, 0x9E670000 | (A64_X10 << 5) | 0)
+                a64_w(c, 0x9E670000 | (ra << 5) | 0)
                 a64_w(c, 0x1E614000) // FNEG D0, D0
-                a64_w(c, 0x9E660000 | A64_X9)
+                a64_w(c, 0x9E660000 | dr)
             } else {
-                a64_sub_rr(c, A64_X9, A64_XZR, A64_X10)
-                a64_norm_int(c, A64_X9, ty)
+                a64_sub_rr(c, dr, A64_XZR, ra)
+                a64_norm_int(c, dr, ty)
             }
-            a64_store_v(c, dst, A64_X9)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_NOT {
-            a64_load_v(c, A64_X9, a)
-            a64_cmp(c, A64_X9, A64_XZR)
-            a64_cset(c, A64_X9, A64_EQ)
-            a64_store_v(c, dst, A64_X9)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
+            a64_cmp(c, ra, A64_XZR)
+            a64_cset(c, dr, A64_EQ)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_BITNOT {
-            a64_load_v(c, A64_X9, a)
-            a64_mvn(c, A64_X9, A64_X9)
-            a64_norm_int(c, A64_X9, ty)
-            a64_store_v(c, dst, A64_X9)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
+            a64_mvn(c, dr, ra)
+            a64_norm_int(c, dr, ty)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_CMP {
-            a64_load_v(c, A64_X9, a)
-            a64_load_v(c, A64_X10, bv)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 rb = a64_as_reg(c, bv, A64_X10)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
             if types.ty_is_float(c, ty) {
-                a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)
-                a64_w(c, 0x9E670000 | (A64_X10 << 5) | 1)
+                a64_w(c, 0x9E670000 | (ra << 5) | 0)
+                a64_w(c, 0x9E670000 | (rb << 5) | 1)
                 a64_w(c, 0x1E612000) // FCMP D0, D1
                 i64 fcc = A64_EQ
                 if aux == ir.CMP_NE   { fcc = A64_NE }
@@ -1956,11 +1998,11 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
                 elif aux == ir.CMP_LE { fcc = A64_LS }
                 elif aux == ir.CMP_GT { fcc = A64_GT }
                 elif aux == ir.CMP_GE { fcc = A64_GE }
-                a64_cset(c, A64_X9, fcc)
-                a64_store_v(c, dst, A64_X9)
+                a64_cset(c, dr, fcc)
+                a64_store_v(c, dst, dr)
                 continue
             }
-            a64_cmp(c, A64_X9, A64_X10)
+            a64_cmp(c, ra, rb)
             bool sgn = types.ty_is_signed(c, ty)
             i64 cc = A64_EQ
             if aux == ir.CMP_NE   { cc = A64_NE }
@@ -1973,27 +2015,31 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
             } elif aux == ir.CMP_GE {
                 if sgn { cc = A64_GE } else { cc = A64_CS }
             }
-            a64_cset(c, A64_X9, cc)
-            a64_store_v(c, dst, A64_X9)
+            a64_cset(c, dr, cc)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_CAST {
-            a64_load_v(c, A64_X9, a)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            i64 dr = a64_dst_reg(c, dst, A64_X9)
             bool df = types.ty_is_float(c, ty)
             bool sf = types.ty_is_float(c, aux)
             if df and !sf {
-                if types.ty_is_signed(c, aux) { a64_w(c, 0x9E620000 | (A64_X9 << 5) | 0) }
-                else                          { a64_w(c, 0x9E630000 | (A64_X9 << 5) | 0) }
-                a64_w(c, 0x9E660000 | A64_X9)
+                if types.ty_is_signed(c, aux) { a64_w(c, 0x9E620000 | (ra << 5) | 0) }
+                else                          { a64_w(c, 0x9E630000 | (ra << 5) | 0) }
+                a64_w(c, 0x9E660000 | dr)
             } elif !df and sf {
-                a64_w(c, 0x9E670000 | (A64_X9 << 5) | 0)
-                if types.ty_is_signed(c, ty) { a64_w(c, 0x9E780000 | A64_X9) }
-                else                         { a64_w(c, 0x9E790000 | A64_X9) }
-                a64_norm_int(c, A64_X9, ty)
+                a64_w(c, 0x9E670000 | (ra << 5) | 0)
+                if types.ty_is_signed(c, ty) { a64_w(c, 0x9E780000 | dr) }
+                else                         { a64_w(c, 0x9E790000 | dr) }
+                a64_norm_int(c, dr, ty)
             } elif !df and !sf {
-                a64_norm_int(c, A64_X9, ty)
+                a64_mov_rr(c, dr, ra)
+                a64_norm_int(c, dr, ty)
+            } else {
+                a64_mov_rr(c, dr, ra)
             }
-            a64_store_v(c, dst, A64_X9)
+            a64_store_v(c, dst, dr)
             continue
         }
         if op == ir.OP_STR_EQ {
@@ -2006,9 +2052,9 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
         }
         if op == ir.OP_BOUNDS {
             if c.no_checks == 0 {
-                a64_load_v(c, A64_X9, a)
-                a64_load_v(c, A64_X10, bv)
-                a64_cmp(c, A64_X9, A64_X10)
+                i64 ra = a64_as_reg(c, a, A64_X9)
+                i64 rb = a64_as_reg(c, bv, A64_X10)
+                a64_cmp(c, ra, rb)
                 i64 ok = c.code_len
                 a64_w(c, 0x54000000)
                 a64_bl_at(c, c.rt_panic)
@@ -2025,8 +2071,8 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_BR {
-            a64_load_v(c, A64_X9, a)
-            a64_cmp(c, A64_X9, A64_XZR)
+            i64 ra = a64_as_reg(c, a, A64_X9)
+            a64_cmp(c, ra, A64_XZR)
             i64 p1 = c.code_len
             a64_w(c, 0x54000000)
             a64_add_jfix(c, p1, aux, 1, A64_NE)
@@ -2036,6 +2082,11 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
         if op == ir.OP_RET {
             if a >= 0 { a64_load_v(c, A64_X0, a) }
             if frame_sz > 0 { a64_add_imm(c, A64_SP, A64_SP, frame_sz) }
+            if (cmask & 768) != 0 { a64_ldp_post(c, A64_X27, A64_X28) }
+            if (cmask & 192) != 0 { a64_ldp_post(c, A64_X25, A64_X26) }
+            if (cmask & 48)  != 0 { a64_ldp_post(c, A64_X23, A64_X24) }
+            if (cmask & 12)  != 0 { a64_ldp_post(c, A64_X21, A64_X22) }
+            if (cmask & 3)   != 0 { a64_ldp_post(c, A64_X19, A64_X20) }
             a64_ldp_post(c, A64_FP, A64_LR)
             a64_ret(c)
             continue
