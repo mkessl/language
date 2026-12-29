@@ -228,6 +228,21 @@ static Type parse_builtin_mod_call(Compiler *c, const char *mod, const char *fn)
     if (strcmp(mod, "time") == 0 && strcmp(fn, "now_ns") == 0) {
         expect(c, TK_RP); em_call_at(c, c->rt_time_now_ns); return (Type){ TY_U64, -1 };
     }
+    if (strcmp(mod, "sync") == 0) {
+        if (strcmp(fn, "spawn") == 0) {
+            char wname[64]; copy_id(wname, c->tok_s); next_tok(c);
+            expect(c, TK_COMMA);
+            parse_expr(c); expect(c, TK_RP);
+            em_mov_from_acc(c, arg_reg(c->arch, 0));
+            em_call_fn(c, find_or_add_func(c, wname));
+            em_imm(c, 0);
+            return (Type){ TY_U64, -1 };
+        }
+        if (strcmp(fn, "join") == 0) {
+            parse_expr(c); expect(c, TK_RP);
+            return (Type){ TY_VOID, -1 };
+        }
+    }
     die(c, "unsupported builtin call");
     return (Type){ TY_I64, -1 };
 }

@@ -1090,6 +1090,22 @@ private bool ir_opt_scev(*ctx.Ctx c, i64 fid) {
     return false
 }
 
+ir_opt_promote_fn(*ctx.Ctx c, i64 fid) {
+    ir_opt_promote_allocas(c, fid)
+}
+
+ir_opt_const_fold_fn(*ctx.Ctx c, i64 fid) {
+    ir_opt_const_fold(c, fid)
+}
+
+ir_opt_tco_fn(*ctx.Ctx c, i64 fid) {
+    ir_opt_tco(c, fid)
+}
+
+bool ir_opt_scev_fn(*ctx.Ctx c, i64 fid) {
+    return ir_opt_scev(c, fid)
+}
+
 ir_optimize_all(*ctx.Ctx c) {
     i64 n = c.ir_buf[IB_FN_CNT]
     for fid in 0..<n {

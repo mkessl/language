@@ -1954,7 +1954,9 @@
 :kw_orun     "run\0"
 :kw_now_ns   "now_ns\0"
 :kw_jexec    "jit_exec\0"
-:kw_time     "time\0"
+:kw_spawn   "spawn\0"
+:kw_join    "join\0"
+:kw_time    "time\0"
 :kw_sync     "sync\0"
 :kw_gpu      "gpu\0"
 :kw_private  "private\0"
@@ -3944,6 +3946,11 @@
     .CALL %tok_is
     .TEST_RAX_RAX
     .JNE %ppr_mem
+    # sync.spawn / sync.join (stage0 sequential fallback; stage2 emits real OS threads)
+    .MOV_RDI_I64 $kw_sync
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_sync
 
     # User module prefix: mod.CONST or mod.func(...)
     .LEA_RDI_ST ~256
@@ -4210,6 +4217,65 @@
     .CALL %expect
     .MOV_EAX_I32 ~0xC031        # xor eax, eax
     .JMP %em2
+
+:ppr_sync
+    .PUSH_RBP
+    .MOV_RBP_RSP
+    .SUB_RSP_I8 48              # [rbp-48..rbp-1] worker name
+    .CALL %next_tok
+    .MOV_EDI_I32 ~31            # '.'
+    .CALL %expect
+    .MOV_RDI_I64 $kw_spawn
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JNE %ppr_sync_spawn
+    .MOV_RDI_I64 $kw_join
+    .CALL %tok_is
+    .TEST_RAX_RAX
+    .JE %fail_parse
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33            # '('
+    .CALL %expect
+    .CALL %parse_expr
+    .MOV_EDI_I32 ~34            # ')'
+    .CALL %expect
+    .MOV_EAX_I32 ~0xC031        # xor eax, eax
+    .CALL %em2
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .MOV_RSP_RBP
+    .POP_RBP
+    .RET
+:ppr_sync_spawn
+    .CALL %next_tok
+    .MOV_EDI_I32 ~33            # '('
+    .CALL %expect
+    .LEA_RDI_BP ~-48
+    .CALL %copy_tok_to
+    .CALL %next_tok
+    .MOV_EDI_I32 ~32            # ','
+    .CALL %expect
+    .CALL %parse_expr           # arg in rax
+    .MOV_EDI_I32 ~34            # ')'
+    .CALL %expect
+    .MOV_EAX_I32 ~0x8948        # mov rdi, rax
+    .CALL %em2
+    .MOV_EAX_I32 ~0xC7
+    .CALL %em1
+    .MOV_EAX_I32 ~0xE8          # call worker
+    .CALL %em1
+    .LD_RSI_ST ~8
+    .LEA_RDI_BP ~-48
+    .CALL %add_call_fixup
+    .XOR_EAX_EAX
+    .CALL %em4
+    .MOV_EAX_I32 ~0xC031        # xor eax, eax
+    .CALL %em2
+    .XOR_EAX_EAX
+    .ST_ST_RAX ~232
+    .MOV_RSP_RBP
+    .POP_RBP
+    .RET
 
 :ppr_fs
     .CALL %next_tok

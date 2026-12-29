@@ -3,6 +3,8 @@
 import frontend/ctx
 import frontend/types
 import ir/ir
+import mem
+import sync
 
 // Scratch layout inside c.g_pool[0..89999] (disjoint from ASM at 90000+ & Codegen at 100000+):
 //   [0..16383]     a0 (per-val flags / const-flag / use-cnt / slot-map)
@@ -3108,52 +3110,79 @@ private i64 opt_scan_fn_flags(*ctx.Ctx c, i64 fid) {
     return mask
 }
 
-// ===== Master Optimization Pipeline =====
-ir_opt_full(*ctx.Ctx c) {
-    // Stage 1: Base alloca promotion + TCO + SCEV from ir.lang
-    ir.ir_optimize_all(c)
+// ===== Multithreaded Per-Function In-Place Optimization =====
 
-    i64 n = c.ir_buf[ir.IB_FN_CNT]
-
-    // Stage 2: Pre-inline cleanup (ptr_off fold, 16B scalarization, struct SROA, single-store slot promo, const-fold/SR, CSE, DCE)
-    for fid in 0..<n {
+private opt_mt_run_chunk(*ctx.Ctx c, i64 n, i64 tid, i64 mode) {
+    i64 fid = tid
+    while fid < n {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
-        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
-        i64 pof = opt_fold_ptr_off(c, fid)
-        if (pof & 2) != 0 {
-            if (pof & 1) != 0 { opt_dce_iter(c, fid) }
-            opt_scalarize_16b(c, fid)
-            opt_sroa_struct(c, fid)
-        }
-        opt_single_store_slots(c, fid)
-        opt_const_fold_sr(c, fid)
-        opt_block_cse(c, fid)
-        opt_cfg_clean(c, fid)
-        opt_dce_iter(c, fid)
-    }
-
-    // Stage 3: Whole-program leaf function inlining
-    opt_inline_all(c)
-
-    // Stage 4: Post-inline deep loop & recursion passes
-    for fid in 0..<n {
-        i64 fb = ir.IB_FN_BASE + fid * 16
-        i64 fl = c.ir_buf[fb + 11]
-        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
-        if fid >= 4096 or c.g_pool[90000 + fid] != 0 {
-            i64 pof4 = opt_fold_ptr_off(c, fid)
-            if (pof4 & 2) != 0 {
-                if (pof4 & 1) != 0 { opt_dce_iter(c, fid) }
-                opt_sroa_struct(c, fid)
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            if mode == 0 {
+                ir.ir_opt_promote_fn(c, fid)
+            } elif mode == 1 {
+                ir.ir_opt_const_fold_fn(c, fid)
+            } elif mode == 2 {
+                opt_single_store_slots(c, fid)
+                opt_const_fold_sr(c, fid)
+                opt_block_cse(c, fid)
+                opt_cfg_clean(c, fid)
+                opt_dce_iter(c, fid)
+            } else {
+                if fid >= 4096 or c.g_pool[90000 + fid] != 0 {
+                    opt_cfg_clean(c, fid)
+                    opt_single_store_slots(c, fid)
+                    opt_const_fold_sr(c, fid)
+                    opt_block_cse(c, fid)
+                    opt_dce_iter(c, fid)
+                }
             }
-            opt_cfg_clean(c, fid)
-            opt_single_store_slots(c, fid)
-            opt_const_fold_sr(c, fid)
-            opt_block_cse(c, fid)
-            opt_dce_iter(c, fid)
         }
-        // LICM, BCE, TRE, IV overflow, loop inversion, sinking (gated on actual loops / self-calls / bounds)
+        fid += 4
+    }
+}
+
+private opt_mt_worker(*ctx.Ctx wc) {
+    i64 n    = wc.g_pool[94096]
+    i64 tid  = wc.g_pool[94097]
+    i64 mode = wc.g_pool[94098]
+    opt_mt_run_chunk(wc, n, tid, mode)
+}
+
+private opt_mt_wave(*ctx.Ctx c, *ctx.Ctx w0, *ctx.Ctx w1, *ctx.Ctx w2, i64 n, i64 mode) {
+    w0.g_pool[94096] = n
+    w0.g_pool[94097] = 0
+    w0.g_pool[94098] = mode
+    w1.g_pool[94096] = n
+    w1.g_pool[94097] = 1
+    w1.g_pool[94098] = mode
+    w2.g_pool[94096] = n
+    w2.g_pool[94097] = 2
+    w2.g_pool[94098] = mode
+    u64 t0 = sync.spawn(opt_mt_worker, w0)
+    u64 t1 = sync.spawn(opt_mt_worker, w1)
+    u64 t2 = sync.spawn(opt_mt_worker, w2)
+    opt_mt_run_chunk(c, n, 3, mode)
+    sync.join(t0)
+    sync.join(t1)
+    sync.join(t2)
+}
+
+private opt_mt_init_worker(*ctx.Ctx w, *ctx.Ctx c) {
+    i64 irn = i64(c.ir_buf.len)
+    i64 tyn = i64(c.ty_buf.len)
+    i64 srn = i64(c.src.len)
+    w.ir_buf = c.ir_buf[0..<irn]
+    w.ty_buf = c.ty_buf[0..<tyn]
+    w.src    = c.src[0..<srn]
+    w.g_pool = mem.alloc_i64(c.arena, 94112)
+}
+
+private opt_stage4_loops(*ctx.Ctx c, i64 n) {
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
         i64 fflags = opt_scan_fn_flags(c, fid)
         if (fflags & 3) != 0 {
             bool lp_changed = false
@@ -3206,4 +3235,122 @@ ir_opt_full(*ctx.Ctx c) {
             }
         }
     }
+}
+
+private opt_stage2_sroa(*ctx.Ctx c, i64 n) {
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        i64 pof = opt_fold_ptr_off(c, fid)
+        if (pof & 2) != 0 {
+            if (pof & 1) != 0 { opt_dce_iter(c, fid) }
+            opt_scalarize_16b(c, fid)
+            opt_sroa_struct(c, fid)
+        }
+    }
+}
+
+private opt_stage4_sroa(*ctx.Ctx c, i64 n) {
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        if fid >= 4096 or c.g_pool[90000 + fid] != 0 {
+            i64 pof4 = opt_fold_ptr_off(c, fid)
+            if (pof4 & 2) != 0 {
+                if (pof4 & 1) != 0 { opt_dce_iter(c, fid) }
+                opt_sroa_struct(c, fid)
+            }
+        }
+    }
+}
+
+private opt_stage1_tco_scev(*ctx.Ctx c, i64 n, *ctx.Ctx w0, *ctx.Ctx w1, *ctx.Ctx w2) {
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            ir.ir_opt_tco_fn(c, fid)
+        }
+    }
+    opt_mt_wave(c, w0, w1, w2, n, 1)
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) == 0 and (fl & 2) == 0 and (fl & 4) == 0 and (fl & 16) != 0 {
+            if ir.ir_opt_scev_fn(c, fid) { ir.ir_opt_const_fold_fn(c, fid) }
+        }
+    }
+}
+
+private opt_mt_full(*ctx.Ctx c, i64 n) {
+    ctx.Ctx w0 = {}
+    ctx.Ctx w1 = {}
+    ctx.Ctx w2 = {}
+    opt_mt_init_worker(&w0, c)
+    opt_mt_init_worker(&w1, c)
+    opt_mt_init_worker(&w2, c)
+
+    // Stage 1: Parallel alloca promotion + TCO + parallel const-fold + SCEV
+    opt_mt_wave(c, &w0, &w1, &w2, n, 0)
+    opt_stage1_tco_scev(c, n, &w0, &w1, &w2)
+
+    // Stage 2: Sequential SROA/scalarize + parallel in-place cleanup
+    opt_stage2_sroa(c, n)
+    opt_mt_wave(c, &w0, &w1, &w2, n, 2)
+
+    // Stage 3: Whole-program leaf function inlining
+    opt_inline_all(c)
+
+    // Stage 4: Sequential post-inline SROA + parallel post-inline cleanup + loop passes
+    opt_stage4_sroa(c, n)
+    i64 lim = n
+    if lim > 4096 { lim = 4096 }
+    for fid in 0..<lim {
+        i64 d = c.g_pool[90000 + fid]
+        w0.g_pool[90000 + fid] = d
+        w1.g_pool[90000 + fid] = d
+        w2.g_pool[90000 + fid] = d
+    }
+    opt_mt_wave(c, &w0, &w1, &w2, n, 3)
+    opt_stage4_loops(c, n)
+}
+
+// ===== Master Optimization Pipeline =====
+ir_opt_full(*ctx.Ctx c) {
+    i64 n = c.ir_buf[ir.IB_FN_CNT]
+    if n >= 32 {
+        opt_mt_full(c, n)
+        return
+    }
+
+    // Single-threaded fast path for small programs (avoids thread-spawn overhead)
+    ir.ir_optimize_all(c)
+    opt_stage2_sroa(c, n)
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        opt_single_store_slots(c, fid)
+        opt_const_fold_sr(c, fid)
+        opt_block_cse(c, fid)
+        opt_cfg_clean(c, fid)
+        opt_dce_iter(c, fid)
+    }
+    opt_inline_all(c)
+    opt_stage4_sroa(c, n)
+    for fid in 0..<n {
+        i64 fb = ir.IB_FN_BASE + fid * 16
+        i64 fl = c.ir_buf[fb + 11]
+        if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        if fid >= 4096 or c.g_pool[90000 + fid] != 0 {
+            opt_cfg_clean(c, fid)
+            opt_single_store_slots(c, fid)
+            opt_const_fold_sr(c, fid)
+            opt_block_cse(c, fid)
+            opt_dce_iter(c, fid)
+        }
+    }
+    opt_stage4_loops(c, n)
 }
