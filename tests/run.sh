@@ -282,7 +282,8 @@ main() {
     println("fs_ops_ok")
 }
 EOF
-(cd "$TMP" && "$LANG" run "$TMP/fs_ops_t.lang" >/dev/null)
+"$LANG" build "$TMP/fs_ops_t.lang" -o "$TMP/fs_ops_x64" >/dev/null
+(cd "$TMP" && "$TMP/fs_ops_x64" >/dev/null)
 ok "x86_64-linux fs.exists/mkdir/remove/read_dir"
 cat > "$TMP/os_env_t.lang" << 'EOF'
 import mem
