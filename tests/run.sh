@@ -221,10 +221,14 @@ for t in $TARGETS; do
 done
 ok "built all $TCNT/9 arch-os targets"
 
-for tgt_f in arm64-linux wasm64-wasi x86_64-windows; do
+for tgt_f in wasm64-wasi x86_64-windows; do
     set +e; "$LANG" build "$ROOT/tests/ffi.lang" --target "$tgt_f" -o "$TMP/rej" >/dev/null 2>&1; rc_u=$?; set -e
     if [ "$rc_u" -ne 0 ] && [ "$rc_u" -lt 128 ]; then ok "rejected unsupported FFI on $tgt_f"; else bad "FFI not rejected on $tgt_f"; fi
 done
+"$LANG" build "$ROOT/tests/ffi.lang" --target arm64-linux -o "$TMP/ffi_a64" >/dev/null
+"$LANG" build "$ROOT/tests/ffi.lang" --target riscv64-linux -o "$TMP/ffi_rv64" >/dev/null
+if readelf -l "$TMP/ffi_a64" | grep -q "ld-linux-aarch64.so.1" && readelf -r --use-dynamic "$TMP/ffi_a64" | grep -q "R_AARCH64_GLOB_DA"; then ok "ARM64 dynamic ELF64 C FFI (PT_INTERP + R_AARCH64_GLOB_DAT)"; else bad "ARM64 dynamic ELF64 FFI invalid"; fi
+if readelf -l "$TMP/ffi_rv64" | grep -q "ld-linux-riscv64-lp64d.so.1" && readelf -r --use-dynamic "$TMP/ffi_rv64" | grep -q "R_RISCV_64"; then ok "RISC-V 64 dynamic ELF64 C FFI (PT_INTERP + R_RISCV_64)"; else bad "RISC-V 64 dynamic ELF64 FFI invalid"; fi
 
 printf 'import os\nmain() {\n    assert(os.run("exit 0") == 0)\n    assert(os.run("exit 42") == 42)\n}\n' > "$TMP/osrun_t.lang"
 cat > "$TMP/fs_ops_t.lang" << 'EOF'
@@ -351,6 +355,10 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/sleep_t.lang" --target arm64-linux -o "$TMP/sleep_a64" >/dev/null
     qemu-aarch64 "$TMP/sleep_a64"
     ok "ARM64 QEMU math.* and time.sleep_ms"
+    printf 'import mem\nimport os\nmain() {\n    mem.Arena a = mem.arena_create(4096)\n    *u8 s = os.cstr(&a, "abc")\n    assert(*s == u8(97))\n}\n' > "$TMP/cstr_t.lang"
+    "$LANG" build "$TMP/cstr_t.lang" --target arm64-linux -o "$TMP/cstr_a64" >/dev/null
+    qemu-aarch64 "$TMP/cstr_a64"
+    ok "ARM64 QEMU os.cstr"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
         set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
@@ -381,6 +389,9 @@ if command -v qemu-riscv64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/sleep_t.lang" --target riscv64-linux -o "$TMP/sleep_rv64" >/dev/null
     qemu-riscv64 "$TMP/sleep_rv64"
     ok "RISC-V 64 QEMU math.* and time.sleep_ms"
+    "$LANG" build "$TMP/cstr_t.lang" --target riscv64-linux -o "$TMP/cstr_rv64" >/dev/null
+    qemu-riscv64 "$TMP/cstr_rv64"
+    ok "RISC-V 64 QEMU os.cstr"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target riscv64-linux -o "$TMP/${tc}_rv64" >/dev/null
         set +e; qemu-riscv64 "$TMP/${tc}_rv64" >/dev/null 2>"$TMP/${tc}_rv64.err"; rc=$?; set -e

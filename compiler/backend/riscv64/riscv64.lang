@@ -37,6 +37,7 @@ const i64 RG_VISALL = 120000
 const i64 RG_SLOC   = 140000
 const i64 RG_LBLOFF = 150000
 const i64 RG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind, 0]
+const i64 RV_RT_OS_CSTR      = 99503
 const i64 RV_RT_THREAD_SPAWN = 99504
 const i64 RV_RT_THREAD_JOIN  = 99505
 const i64 RV_RT_FS_EXISTS    = 99511
@@ -417,6 +418,42 @@ private rv_emit_os_run(*ctx.Ctx c) {
 }
 
 // ===== RISC-V 64 Multi-OS Runtime =====
+
+private rv_emit_os_cstr(*ctx.Ctx c) {
+    // __rt_os_cstr(a0=arena, a1=ascii_slice) -> a0 (*u8 NUL-terminated)
+    c.g_pool[RV_RT_OS_CSTR] = c.code_len
+    rv_addi(c, RV_SP, RV_SP, -48)
+    rv_store(c, RV_SP, 40, RV_RA, 8)
+    rv_store(c, RV_SP, 32, RV_S1, 8)
+    rv_store(c, RV_SP, 24, RV_S2, 8)
+    rv_mv(c, RV_S1, RV_A1)
+    rv_load(c, RV_S2, RV_S1, 8, 8, false)
+    rv_mv(c, RV_A1, RV_A0)
+    rv_mv(c, RV_A0, RV_SP)
+    rv_addi(c, RV_A2, RV_S2, 1)
+    rv_li(c, RV_A3, 1)
+    rv_call_at(c, c.rt_arena_alloc)
+    rv_load(c, RV_A0, RV_SP, 0, 8, false)
+    rv_mv(c, RV_T0, RV_A0)
+    rv_load(c, RV_T1, RV_S1, 0, 8, false)
+    rv_mv(c, RV_T4, RV_S2)
+    i64 lp = c.code_len
+    i64 dn = c.code_len
+    rv_w(c, 0) // beq t4, zero, dn
+    rv_load(c, RV_T5, RV_T1, 0, 1, false)
+    rv_store(c, RV_T0, 0, RV_T5, 1)
+    rv_addi(c, RV_T0, RV_T0, 1)
+    rv_addi(c, RV_T1, RV_T1, 1)
+    rv_addi(c, RV_T4, RV_T4, -1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, lp)
+    ctx.patch32(c, dn, rv_encode_b(0, RV_T4, RV_ZERO, c.code_len - dn))
+    rv_store(c, RV_T0, 0, RV_ZERO, 1)
+    rv_load(c, RV_S2, RV_SP, 24, 8, false)
+    rv_load(c, RV_S1, RV_SP, 32, 8, false)
+    rv_load(c, RV_RA, RV_SP, 40, 8, false)
+    rv_addi(c, RV_SP, RV_SP, 48)
+    rv_ret(c)
+}
 
 private rv_emit_threads(*ctx.Ctx c) {
     // __rt_thread_spawn(a0=fn_addr, a1=arg) -> a0=tcb
@@ -1396,6 +1433,7 @@ private rv_emit_runtime(*ctx.Ctx c) {
 
     rv_emit_print_utf32(c)
     rv_emit_os_run(c)
+    rv_emit_os_cstr(c)
     rv_emit_threads(c)
     rv_emit_fs_extra(c)
 
@@ -1660,7 +1698,10 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
         rv_call_at(c, c.rt_os_run)
         rv_store_v(c, dst, RV_A0)
     } elif bop == ir.BI_OS_CSTR {
-        ctx.fail("os.cstr is not supported on riscv64 yet")
+        rv_load_v(c, RV_A0, a)
+        rv_load_v(c, RV_A1, bv)
+        rv_call_at(c, c.g_pool[RV_RT_OS_CSTR])
+        rv_store_v(c, dst, RV_A0)
     } elif bop == ir.BI_SYNC_JOIN {
         if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.join is not supported on freestanding") }
         rv_load_v(c, RV_A0, a)
@@ -2121,7 +2162,48 @@ private rv_emit_func(*ctx.Ctx c, i64 fid) {
             continue
         }
         if op == ir.OP_CALL_EXT {
-            ctx.fail("extern FFI is not supported on riscv64 yet")
+            if c.target_os != ctx.OS_LINUX { ctx.fail("extern FFI is only supported on Linux for riscv64") }
+            i64 is_asm = c.ir_buf[b + 7]
+            if is_asm != 0 { ctx.fail("extern asm is only supported on x86_64") }
+            i64 efid = c.ir_buf[ir.IB_ESYM_BASE + aux * 8 + 3]
+            i64 efb  = ir.IB_FN_BASE + efid * 16
+            i64 eps  = c.ir_buf[efb + 5]
+            i64 eas0 = bv
+            i64 eac0 = c.ir_buf[b + 5]
+            i64 gp_i = 0
+            i64 fp_i = 0
+            for j in 0..<eac0 {
+                i64 av  = c.ir_buf[ir.IB_ARG_BASE + eas0 + j]
+                i64 pty = c.ir_buf[ir.IB_PM_BASE + (eps + j) * 4 + 2]
+                if types.ty_is_float(c, pty) {
+                    if fp_i < 8 {
+                        rv_load_v(c, RV_T0, av)
+                        rv_w(c, rv_r(0x79, 0, RV_T0, 0, 10 + fp_i, 0x53)) // FMV.D.X fa{fp_i}, t0
+                        if pty == types.T_F32 {
+                            rv_w(c, rv_r(0x20, 1, 10 + fp_i, 7, 10 + fp_i, 0x53)) // FCVT.S.D
+                        }
+                        fp_i += 1
+                    }
+                } else {
+                    if gp_i < 8 {
+                        rv_load_v(c, RV_A0 + gp_i, av)
+                        gp_i += 1
+                    }
+                }
+            }
+            rv_lea_bss(c, RV_T4, 256 + aux * 8)
+            rv_load(c, RV_T4, RV_T4, 0, 8, false)
+            rv_jalr(c, RV_RA, RV_T4)
+            if dst >= 0 {
+                if types.ty_is_float(c, ty) {
+                    if ty == types.T_F32 {
+                        rv_w(c, rv_r(0x21, 0, 10, 7, 10, 0x53)) // FCVT.D.S fa0, fa0
+                    }
+                    rv_w(c, rv_r(0x71, 0, 10, 0, RV_A0, 0x53)) // FMV.X.D a0, fa0
+                }
+                rv_store_v(c, dst, RV_A0)
+            }
+            continue
         }
         if op == ir.OP_SPAWN {
             if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.spawn is not supported on freestanding") }
@@ -2221,6 +2303,12 @@ rv64_compile_and_emit(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     if c.target_os == ctx.OS_FREESTANDING { code_off = 0 }
     i64 ro_off   = ((code_off + c.code_len) + 4095) & -4096
     i64 bss_off  = ((ro_off + c.ro_len) + 4095) & -4096
+    if c.target_os == ctx.OS_LINUX and c.ir_buf[6] > 0 {
+        format.fmt_prep_elf64_dyn(c)
+        code_off = c.g_pool[99630]
+        ro_off   = c.g_pool[99631]
+        bss_off  = c.g_pool[99632]
+    }
 
     for i in 0..<c.cf_cnt {
         i64 fid = c.cf_fn[i]

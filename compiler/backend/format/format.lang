@@ -46,10 +46,225 @@ private f_patch_x64(*ctx.Ctx c, i64 ro_delta, i64 bss_delta) {
 
 // ===== 1. ELF64 Emitter (x86_64, ARM64, RISC-V 64 Linux) =====
 
+private f_d64(*ctx.Ctx c, i64 v) {
+    ctx.out_u32(c, v & 0xFFFFFFFF)
+    ctx.out_u32(c, (v >> 32) & 0xFFFFFFFF)
+}
+
+private f_pad8(*ctx.Ctx c) {
+    while (c.g_out_len & 7) != 0 { ctx.out_u8(c, 0) }
+}
+
+// Prepares dynamic ELF64 tables (PT_INTERP, .dynstr, .dynsym, .hash, .rela.dyn, .dynamic)
+// for ARM64 / RISC-V 64 in c.g_out and stores layout in c.g_pool[99630..99638].
+fmt_prep_elf64_dyn(*ctx.Ctx c) {
+    i64 elib_cnt = c.ir_buf[5]
+    i64 esym_cnt = c.ir_buf[6]
+    i64 code_off  = 352 // 5 phdrs (64 + 5*56 = 344 -> 352)
+    i64 load_addr = 0x400000
+    i64 code_end  = code_off + c.code_len
+    i64 ro_off    = f_align(code_end, 4096)
+    i64 dyn_base  = f_align(ro_off + c.ro_len, 8)
+
+    i64 reloc_ty = 1025 // R_AARCH64_GLOB_DAT
+    if c.target_arch == ctx.ARCH_RISCV64 {
+        reloc_ty = 2 // R_RISCV_64
+    }
+
+    c.g_out_len = 0
+    i64 interp_off = dyn_base
+    i64 interp_len = 0
+    if c.target_arch == ctx.ARCH_RISCV64 {
+        ctx.out_str(c, "/lib/ld-linux-riscv64-lp64d.so.1")
+        interp_len = 33
+    } else {
+        ctx.out_str(c, "/lib/ld-linux-aarch64.so.1")
+        interp_len = 27
+    }
+    ctx.out_u8(c, 0)
+    f_pad8(c)
+
+    i64 dynstr_off = dyn_base + c.g_out_len
+    i64 ds_start   = c.g_out_len
+    ctx.out_u8(c, 0)
+    for i in 0..<elib_cnt {
+        i64 lb = 164864 + i * 4
+        c.ir_buf[lb + 2] = c.g_out_len - ds_start
+        ctx.out_span(c, c.ir_buf[lb], c.ir_buf[lb + 1])
+        ctx.out_u8(c, 0)
+    }
+    for i in 0..<esym_cnt {
+        i64 sb = 165888 + i * 8
+        c.ir_buf[sb + 4] = c.g_out_len - ds_start
+        ctx.out_span(c, c.ir_buf[sb], c.ir_buf[sb + 1])
+        ctx.out_u8(c, 0)
+    }
+    i64 dynstr_sz = c.g_out_len - ds_start
+    f_pad8(c)
+
+    i64 dynsym_off = dyn_base + c.g_out_len
+    for z in 0..<24 { ctx.out_u8(c, 0) }
+    for i in 0..<esym_cnt {
+        i64 sb = 165888 + i * 8
+        ctx.out_u32(c, c.ir_buf[sb + 4])
+        ctx.out_u8(c, 18) // STB_GLOBAL | STT_FUNC
+        ctx.out_u8(c, 0)
+        ctx.out_u8(c, 0)
+        ctx.out_u8(c, 0)
+        f_d64(c, 0)
+        f_d64(c, 0)
+    }
+
+    i64 hash_off = dyn_base + c.g_out_len
+    ctx.out_u32(c, 1)
+    ctx.out_u32(c, esym_cnt + 1)
+    ctx.out_u32(c, 0)
+    for i in 0..<(esym_cnt + 1) { ctx.out_u32(c, 0) }
+    f_pad8(c)
+
+    i64 rela_off    = dyn_base + c.g_out_len
+    i64 rela_sz     = esym_cnt * 24
+    i64 dynamic_off = rela_off + rela_sz
+    i64 dynamic_len = (elib_cnt + 9) * 16
+    i64 total_sz    = dynamic_off + dynamic_len
+    i64 bss_off     = f_align(total_sz, 4096)
+
+    for i in 0..<esym_cnt {
+        f_d64(c, load_addr + bss_off + 256 + i * 8)
+        f_d64(c, ((i + 1) << 32) | reloc_ty)
+        f_d64(c, 0)
+    }
+
+    for i in 0..<elib_cnt {
+        i64 lb = 164864 + i * 4
+        f_d64(c, 1) // DT_NEEDED
+        f_d64(c, c.ir_buf[lb + 2])
+    }
+    f_d64(c, 4)
+    f_d64(c, load_addr + hash_off)
+    f_d64(c, 5)
+    f_d64(c, load_addr + dynstr_off)
+    f_d64(c, 6)
+    f_d64(c, load_addr + dynsym_off)
+    f_d64(c, 10)
+    f_d64(c, dynstr_sz)
+    f_d64(c, 11)
+    f_d64(c, 24)
+    f_d64(c, 7)
+    f_d64(c, load_addr + rela_off)
+    f_d64(c, 8)
+    f_d64(c, rela_sz)
+    f_d64(c, 9)
+    f_d64(c, 24)
+    f_d64(c, 0)
+    f_d64(c, 0)
+
+    c.g_pool[99630] = code_off
+    c.g_pool[99631] = ro_off
+    c.g_pool[99632] = bss_off
+    c.g_pool[99633] = dyn_base
+    c.g_pool[99634] = interp_off
+    c.g_pool[99635] = interp_len
+    c.g_pool[99636] = dynamic_off
+    c.g_pool[99637] = dynamic_len
+    c.g_pool[99638] = total_sz
+}
+
+private fmt_write_elf64_dyn(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
+    i64 machine = 183 // EM_AARCH64
+    i64 e_flags = 0
+    if c.target_arch == ctx.ARCH_RISCV64 {
+        machine = 243 // EM_RISCV
+        e_flags = 5   // RVC | FLOAT_ABI_DOUBLE
+    }
+    i64 load_addr = 0x400000
+    i64 total_sz  = c.g_pool[99638]
+
+    []u8 elf = mem.alloc_bytes(arena, u64(total_sz))
+    elf[0] = u8(127)
+    elf[1] = u8(69)
+    elf[2] = u8(76)
+    elf[3] = u8(70)
+    elf[4] = u8(2)
+    elf[5] = u8(1)
+    elf[6] = u8(1)
+    elf[7] = u8(3)
+    f_u16(elf, 16, 2)
+    f_u16(elf, 18, machine)
+    f_u32(elf, 20, 1)
+    f_u64(elf, 24, load_addr + c.g_pool[99630] + c.rt_start)
+    f_u64(elf, 32, 64)
+    f_u32(elf, 48, e_flags)
+    f_u16(elf, 52, 64)
+    f_u16(elf, 54, 56)
+    f_u16(elf, 56, 5)
+
+    // Phdr 0: PT_INTERP
+    f_u32(elf, 64, 3)
+    f_u32(elf, 68, 4)
+    f_u64(elf, 72, c.g_pool[99634])
+    f_u64(elf, 80, load_addr + c.g_pool[99634])
+    f_u64(elf, 88, load_addr + c.g_pool[99634])
+    f_u64(elf, 96, c.g_pool[99635])
+    f_u64(elf, 104, c.g_pool[99635])
+    f_u64(elf, 112, 1)
+
+    // Phdr 1: PT_LOAD RX
+    f_u32(elf, 120, 1)
+    f_u32(elf, 124, 5)
+    f_u64(elf, 128, 0)
+    f_u64(elf, 136, load_addr)
+    f_u64(elf, 144, load_addr)
+    f_u64(elf, 152, c.g_pool[99630] + c.code_len)
+    f_u64(elf, 160, c.g_pool[99630] + c.code_len)
+    f_u64(elf, 168, 4096)
+
+    // Phdr 2: PT_LOAD R (rodata + dynamic tables)
+    f_u32(elf, 176, 1)
+    f_u32(elf, 180, 4)
+    f_u64(elf, 184, c.g_pool[99631])
+    f_u64(elf, 192, load_addr + c.g_pool[99631])
+    f_u64(elf, 200, load_addr + c.g_pool[99631])
+    f_u64(elf, 208, total_sz - c.g_pool[99631])
+    f_u64(elf, 216, total_sz - c.g_pool[99631])
+    f_u64(elf, 224, 4096)
+
+    // Phdr 3: PT_LOAD RW (.bss + GOT)
+    f_u32(elf, 232, 1)
+    f_u32(elf, 236, 6)
+    f_u64(elf, 240, 0)
+    f_u64(elf, 248, load_addr + c.g_pool[99632])
+    f_u64(elf, 256, load_addr + c.g_pool[99632])
+    f_u64(elf, 264, 0)
+    f_u64(elf, 272, 4096)
+    f_u64(elf, 280, 4096)
+
+    // Phdr 4: PT_DYNAMIC
+    f_u32(elf, 288, 2)
+    f_u32(elf, 292, 4)
+    f_u64(elf, 296, c.g_pool[99636])
+    f_u64(elf, 304, load_addr + c.g_pool[99636])
+    f_u64(elf, 312, load_addr + c.g_pool[99636])
+    f_u64(elf, 320, c.g_pool[99637])
+    f_u64(elf, 328, c.g_pool[99637])
+    f_u64(elf, 336, 8)
+
+    for i in 0..<c.code_len  { elf[c.g_pool[99630] + i] = c.code[i] }
+    for i in 0..<c.ro_len    { elf[c.g_pool[99631] + i] = c.rodata[i] }
+    for i in 0..<c.g_out_len { elf[c.g_pool[99633] + i] = c.g_out[i] }
+
+    bool ok = fs.write_exec(out_path, elf[0..<total_sz])
+    if !ok { ctx.fail("failed to write dynamic ELF64 binary") }
+}
+
 fmt_emit_elf64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     // Use dynamic ELF64 emitter for x86_64-linux.
     if c.target_arch == ctx.ARCH_X86_64 and c.target_os == ctx.OS_LINUX {
         x86_64.emit_elf64_dyn(c, arena, out_path)
+        return
+    }
+    if c.target_os == ctx.OS_LINUX and c.ir_buf[6] > 0 {
+        fmt_write_elf64_dyn(c, arena, out_path)
         return
     }
 
