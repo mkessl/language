@@ -917,6 +917,21 @@ private xg_emit_builtin(*ctx.Ctx c, i64 ib) {
         xg_store_v(c, dst, ctx.RAX)
         return
     }
+    if bop == ir.BI_FS_EXISTS or bop == ir.BI_FS_MKDIR or bop == ir.BI_FS_REMOVE {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.exists/mkdir/remove is not supported on freestanding") }
+        xg_load_v(c, ctx.RDI, a)
+        if bop == ir.BI_FS_EXISTS    { x86_64.x_call_at(c, c.g_pool[x86_64.RT_FS_EXISTS]) }
+        elif bop == ir.BI_FS_MKDIR   { x86_64.x_call_at(c, c.g_pool[x86_64.RT_FS_MKDIR]) }
+        else                         { x86_64.x_call_at(c, c.g_pool[x86_64.RT_FS_REMOVE]) }
+        xg_store_v(c, dst, ctx.RAX)
+        return
+    }
+    if bop == ir.BI_FS_READ_DIR {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.read_dir is not supported on freestanding") }
+        xg_load_triple(c, a, b, cv)
+        x86_64.x_call_at(c, c.g_pool[x86_64.RT_FS_READ_DIR])
+        return
+    }
     if bop == ir.BI_OS_ARGC {
         if c.target_os == ctx.OS_FREESTANDING { ctx.fail("os.argc is not supported on freestanding") }
         x86_64.x_call_at(c, c.rt_os_argc)

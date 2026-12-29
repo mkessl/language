@@ -38,6 +38,10 @@ const i64 RG_LBLOFF = 150000
 const i64 RG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind, 0]
 const i64 RV_RT_THREAD_SPAWN = 99504
 const i64 RV_RT_THREAD_JOIN  = 99505
+const i64 RV_RT_FS_EXISTS    = 99511
+const i64 RV_RT_FS_MKDIR     = 99512
+const i64 RV_RT_FS_REMOVE    = 99513
+const i64 RV_RT_FS_READ_DIR  = 99514
 
 // ===== RISC-V 64 32-bit Instruction Encoder =====
 
@@ -491,6 +495,228 @@ private rv_emit_threads(*ctx.Ctx c) {
     rv_load(c, RV_S1, RV_SP, 0, 8, false)
     rv_load(c, RV_RA, RV_SP, 8, 8, false)
     rv_addi(c, RV_SP, RV_SP, 16)
+    rv_ret(c)
+}
+
+private rv_copy_cstr(*ctx.Ctx c, i64 slice_reg, i64 sp_off) {
+    rv_load(c, RV_T0, slice_reg, 0, 8, false)
+    rv_load(c, RV_T1, slice_reg, 8, 8, false)
+    rv_li(c, RV_T4, 1023)
+    i64 ok = c.code_len
+    rv_w(c, 0) // bgeu t4, t1, ok
+    rv_mv(c, RV_T1, RV_T4)
+    ctx.patch32(c, ok, rv_encode_b(7, RV_T4, RV_T1, c.code_len - ok))
+    rv_add_imm(c, RV_T4, RV_SP, sp_off)
+    i64 lp = c.code_len
+    i64 dn = c.code_len
+    rv_w(c, 0) // beq t1, zero, dn
+    rv_load(c, RV_T5, RV_T0, 0, 1, false)
+    rv_store(c, RV_T4, 0, RV_T5, 1)
+    rv_addi(c, RV_T0, RV_T0, 1)
+    rv_addi(c, RV_T4, RV_T4, 1)
+    rv_addi(c, RV_T1, RV_T1, -1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, lp)
+    ctx.patch32(c, dn, rv_encode_b(0, RV_T1, RV_ZERO, c.code_len - dn))
+    rv_store(c, RV_T4, 0, RV_ZERO, 1)
+}
+
+private rv_emit_fs_extra(*ctx.Ctx c) {
+    if c.target_os == ctx.OS_FREESTANDING {
+        c.g_pool[RV_RT_FS_EXISTS] = c.code_len
+        c.g_pool[RV_RT_FS_MKDIR]  = c.code_len
+        c.g_pool[RV_RT_FS_REMOVE] = c.code_len
+        rv_li(c, RV_A0, 0)
+        rv_ret(c)
+        c.g_pool[RV_RT_FS_READ_DIR] = c.code_len
+        rv_store(c, RV_A0, 0, RV_ZERO, 8)
+        rv_store(c, RV_A0, 8, RV_ZERO, 8)
+        rv_ret(c)
+        return
+    }
+
+    // __rt_fs_exists(a0=path_slice) -> a0 (bool)
+    c.g_pool[RV_RT_FS_EXISTS] = c.code_len
+    rv_add_imm(c, RV_SP, RV_SP, -1040)
+    rv_copy_cstr(c, RV_A0, 0)
+    rv_li(c, RV_A0, -100)
+    rv_mv(c, RV_A1, RV_SP)
+    rv_li(c, RV_A2, 0)
+    rv_li(c, RV_A3, 0)
+    rv_ecall(c, 48) // faccessat
+    rv_w(c, rv_i(1, RV_A0, 3, RV_A0, 0x13)) // sltiu a0, a0, 1
+    rv_add_imm(c, RV_SP, RV_SP, 1040)
+    rv_ret(c)
+
+    // __rt_fs_mkdir(a0=path_slice) -> a0 (bool)
+    c.g_pool[RV_RT_FS_MKDIR] = c.code_len
+    rv_add_imm(c, RV_SP, RV_SP, -1040)
+    rv_copy_cstr(c, RV_A0, 0)
+    rv_li(c, RV_A0, -100)
+    rv_mv(c, RV_A1, RV_SP)
+    rv_li(c, RV_A2, 493)
+    rv_ecall(c, 34) // mkdirat
+    rv_w(c, rv_i(1, RV_A0, 3, RV_A0, 0x13))
+    rv_add_imm(c, RV_SP, RV_SP, 1040)
+    rv_ret(c)
+
+    // __rt_fs_remove(a0=path_slice) -> a0 (bool)
+    c.g_pool[RV_RT_FS_REMOVE] = c.code_len
+    rv_add_imm(c, RV_SP, RV_SP, -1040)
+    rv_copy_cstr(c, RV_A0, 0)
+    rv_li(c, RV_A0, -100)
+    rv_mv(c, RV_A1, RV_SP)
+    rv_li(c, RV_A2, 0)
+    rv_ecall(c, 35) // unlinkat
+    i64 rm_ok = c.code_len
+    rv_w(c, 0) // beq a0, zero, rm_ok
+    rv_li(c, RV_A0, -100)
+    rv_mv(c, RV_A1, RV_SP)
+    rv_li(c, RV_A2, 512) // AT_REMOVEDIR
+    rv_ecall(c, 35)
+    ctx.patch32(c, rm_ok, rv_encode_b(0, RV_A0, RV_ZERO, c.code_len - rm_ok))
+    rv_w(c, rv_i(1, RV_A0, 3, RV_A0, 0x13))
+    rv_add_imm(c, RV_SP, RV_SP, 1040)
+    rv_ret(c)
+
+    // __rt_fs_read_dir(a0=dst_slice, a1=arena, a2=path_slice)
+    c.g_pool[RV_RT_FS_READ_DIR] = c.code_len
+    rv_add_imm(c, RV_SP, RV_SP, -5232)
+    rv_store(c, RV_SP, 5224, RV_RA, 8)
+    rv_store(c, RV_SP, 5216, RV_S1, 8)
+    rv_store(c, RV_SP, 5208, RV_S2, 8)
+    rv_store(c, RV_SP, 5200, RV_S3, 8)
+    rv_store(c, RV_SP, 5192, RV_S4, 8)
+    rv_store(c, RV_SP, 0, RV_A0, 8) // dst
+    rv_store(c, RV_SP, 8, RV_A1, 8) // arena
+    rv_copy_cstr(c, RV_A2, 64)
+    rv_li(c, RV_A0, -100)
+    rv_add_imm(c, RV_A1, RV_SP, 64)
+    rv_li(c, RV_A2, 0)
+    rv_li(c, RV_A3, 0)
+    rv_ecall(c, 56) // openat
+    i64 rd_fail = c.code_len
+    rv_w(c, 0) // blt a0, zero, rd_fail
+    rv_store(c, RV_SP, 16, RV_A0, 8) // fd
+    rv_load(c, RV_T0, RV_SP, 8, 8, false)
+    rv_load(c, RV_T1, RV_T0, 0, 8, false)  // base
+    rv_load(c, RV_T4, RV_T0, 8, 8, false)  // used
+    rv_load(c, RV_T5, RV_T0, 16, 8, false) // cap
+    rv_add(c, RV_T1, RV_T1, RV_T4)         // out_ptr
+    rv_sub(c, RV_T5, RV_T5, RV_T4)         // max_len
+    rv_store(c, RV_SP, 24, RV_T1, 8)
+    rv_store(c, RV_SP, 32, RV_ZERO, 8) // out_len
+    rv_store(c, RV_SP, 40, RV_T5, 8)   // max_len
+
+    i64 rd_outer = c.code_len
+    rv_load(c, RV_A0, RV_SP, 16, 8, false)
+    rv_add_imm(c, RV_A1, RV_SP, 1088)
+    rv_li(c, RV_A2, 4096)
+    rv_ecall(c, 61) // getdents64
+    i64 rd_done = c.code_len
+    rv_w(c, 0) // bge zero, a0, rd_done  (a0 <= 0)
+    rv_mv(c, RV_S1, RV_A0) // nread
+    rv_li(c, RV_S2, 0)     // pos
+
+    i64 rd_inner = c.code_len
+    i64 rd_next = c.code_len
+    rv_w(c, 0) // bge s2, s1, rd_next
+    rv_add_imm(c, RV_S3, RV_SP, 1088)
+    rv_add(c, RV_S3, RV_S3, RV_S2)
+    rv_load(c, RV_S4, RV_S3, 16, 2, false) // d_reclen
+    rv_addi(c, RV_S3, RV_S3, 19)           // d_name
+    // Skip "." and ".."
+    rv_load(c, RV_T0, RV_S3, 0, 1, false)
+    rv_li(c, RV_T1, 46)
+    i64 nd1 = c.code_len
+    rv_w(c, 0) // bne t0, t1, nd1
+    rv_load(c, RV_T0, RV_S3, 1, 1, false)
+    i64 sk1 = c.code_len
+    rv_w(c, 0) // beq t0, zero, sk1
+    i64 nd2 = c.code_len
+    rv_w(c, 0) // bne t0, t1, nd2
+    rv_load(c, RV_T0, RV_S3, 2, 1, false)
+    i64 sk2 = c.code_len
+    rv_w(c, 0) // beq t0, zero, sk2
+    ctx.patch32(c, nd1, rv_encode_b(1, RV_T0, RV_T1, c.code_len - nd1))
+    ctx.patch32(c, nd2, rv_encode_b(1, RV_T0, RV_T1, c.code_len - nd2))
+    // strlen(s3) -> t1
+    rv_li(c, RV_T1, 0)
+    i64 sl_lp = c.code_len
+    rv_add(c, RV_T0, RV_S3, RV_T1)
+    rv_load(c, RV_T4, RV_T0, 0, 1, false)
+    i64 sl_dn = c.code_len
+    rv_w(c, 0) // beq t4, zero, sl_dn
+    rv_addi(c, RV_T1, RV_T1, 1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, sl_lp)
+    ctx.patch32(c, sl_dn, rv_encode_b(0, RV_T4, RV_ZERO, c.code_len - sl_dn))
+    // Check capacity: out_len + t1 + 1 <= max_len
+    rv_load(c, RV_T0, RV_SP, 32, 8, false) // out_len
+    rv_add(c, RV_T4, RV_T0, RV_T1)
+    rv_addi(c, RV_T4, RV_T4, 1)
+    rv_load(c, RV_T5, RV_SP, 40, 8, false) // max_len
+    i64 sk_cap = c.code_len
+    rv_w(c, 0) // bltu t5, t4, sk_cap  (t4 > t5)
+    // dst ptr = out_ptr + out_len
+    rv_load(c, RV_T4, RV_SP, 24, 8, false)
+    rv_add(c, RV_T4, RV_T4, RV_T0)
+    i64 first = c.code_len
+    rv_w(c, 0) // beq t0, zero, first
+    rv_li(c, RV_T5, 10)
+    rv_store(c, RV_T4, 0, RV_T5, 1)
+    rv_addi(c, RV_T4, RV_T4, 1)
+    rv_addi(c, RV_T0, RV_T0, 1)
+    ctx.patch32(c, first, rv_encode_b(0, RV_T0, RV_ZERO, c.code_len - first))
+    rv_add(c, RV_T0, RV_T0, RV_T1)
+    rv_store(c, RV_SP, 32, RV_T0, 8)
+    rv_mv(c, RV_T5, RV_S3)
+    i64 cp_lp = c.code_len
+    i64 cp_dn = c.code_len
+    rv_w(c, 0) // beq t1, zero, cp_dn
+    rv_load(c, RV_T6, RV_T5, 0, 1, false)
+    rv_store(c, RV_T4, 0, RV_T6, 1)
+    rv_addi(c, RV_T5, RV_T5, 1)
+    rv_addi(c, RV_T4, RV_T4, 1)
+    rv_addi(c, RV_T1, RV_T1, -1)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, cp_lp)
+    ctx.patch32(c, cp_dn, rv_encode_b(0, RV_T1, RV_ZERO, c.code_len - cp_dn))
+
+    ctx.patch32(c, sk1, rv_encode_b(0, RV_T0, RV_ZERO, c.code_len - sk1))
+    ctx.patch32(c, sk2, rv_encode_b(0, RV_T0, RV_ZERO, c.code_len - sk2))
+    ctx.patch32(c, sk_cap, rv_encode_b(6, RV_T5, RV_T4, c.code_len - sk_cap))
+    rv_add(c, RV_S2, RV_S2, RV_S4)
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, rd_inner)
+
+    ctx.patch32(c, rd_next, rv_encode_b(5, RV_S2, RV_S1, c.code_len - rd_next))
+    rv_patch_jal(c, rv_jal_ph(c, RV_ZERO), RV_ZERO, rd_outer)
+
+    ctx.patch32(c, rd_done, rv_encode_b(5, RV_ZERO, RV_A0, c.code_len - rd_done))
+    rv_load(c, RV_A0, RV_SP, 16, 8, false)
+    rv_ecall(c, 57) // close
+    rv_load(c, RV_T1, RV_SP, 32, 8, false) // out_len
+    i64 rd_empty = c.code_len
+    rv_w(c, 0) // beq t1, zero, rd_empty
+    rv_load(c, RV_T0, RV_SP, 8, 8, false)  // arena
+    rv_load(c, RV_T4, RV_T0, 8, 8, false)
+    rv_add(c, RV_T4, RV_T4, RV_T1)
+    rv_store(c, RV_T0, 8, RV_T4, 8)
+    rv_load(c, RV_T0, RV_SP, 0, 8, false)  // dst
+    rv_load(c, RV_T4, RV_SP, 24, 8, false) // out_ptr
+    rv_store(c, RV_T0, 0, RV_T4, 8)
+    rv_store(c, RV_T0, 8, RV_T1, 8)
+    i64 rd_end = rv_jal_ph(c, RV_ZERO)
+
+    ctx.patch32(c, rd_fail, rv_encode_b(4, RV_A0, RV_ZERO, c.code_len - rd_fail))
+    ctx.patch32(c, rd_empty, rv_encode_b(0, RV_T1, RV_ZERO, c.code_len - rd_empty))
+    rv_load(c, RV_T0, RV_SP, 0, 8, false)
+    rv_store(c, RV_T0, 0, RV_ZERO, 8)
+    rv_store(c, RV_T0, 8, RV_ZERO, 8)
+    rv_patch_jal(c, rd_end, RV_ZERO, c.code_len)
+    rv_load(c, RV_S4, RV_SP, 5192, 8, false)
+    rv_load(c, RV_S3, RV_SP, 5200, 8, false)
+    rv_load(c, RV_S2, RV_SP, 5208, 8, false)
+    rv_load(c, RV_S1, RV_SP, 5216, 8, false)
+    rv_load(c, RV_RA, RV_SP, 5224, 8, false)
+    rv_add_imm(c, RV_SP, RV_SP, 5232)
     rv_ret(c)
 }
 
@@ -1008,6 +1234,7 @@ private rv_emit_runtime(*ctx.Ctx c) {
     rv_emit_print_utf32(c)
     rv_emit_os_run(c)
     rv_emit_threads(c)
+    rv_emit_fs_extra(c)
 
     // _start
     c.rt_start = c.code_len
@@ -1116,6 +1343,19 @@ private rv_emit_builtin(*ctx.Ctx c, i64 ib) {
         rv_load_v(c, RV_A1, bv)
         rv_call_at(c, c.rt_fs_write_exec)
         rv_store_v(c, dst, RV_A0)
+    } elif bop == ir.BI_FS_EXISTS or bop == ir.BI_FS_MKDIR or bop == ir.BI_FS_REMOVE {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.exists/mkdir/remove is not supported on freestanding") }
+        rv_load_v(c, RV_A0, a)
+        if bop == ir.BI_FS_EXISTS  { rv_call_at(c, c.g_pool[RV_RT_FS_EXISTS]) }
+        elif bop == ir.BI_FS_MKDIR { rv_call_at(c, c.g_pool[RV_RT_FS_MKDIR]) }
+        else                       { rv_call_at(c, c.g_pool[RV_RT_FS_REMOVE]) }
+        rv_store_v(c, dst, RV_A0)
+    } elif bop == ir.BI_FS_READ_DIR {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.read_dir is not supported on freestanding") }
+        rv_load_v(c, RV_A0, a)
+        rv_load_v(c, RV_A1, bv)
+        rv_load_v(c, RV_A2, cv)
+        rv_call_at(c, c.g_pool[RV_RT_FS_READ_DIR])
     } elif bop == ir.BI_OS_ARGC {
         rv_call_at(c, c.rt_os_argc)
         rv_store_v(c, dst, RV_A0)

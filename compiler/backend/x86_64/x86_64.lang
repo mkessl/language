@@ -16,6 +16,10 @@ const i64 RT_PANIC_DIV0   = 99507
 const i64 RT_PANIC_BND    = 99508
 const i64 RT_PANIC_ASSERT = 99509
 const i64 RT_JIT_EXEC     = 99510
+const i64 RT_FS_EXISTS    = 99511
+const i64 RT_FS_MKDIR     = 99512
+const i64 RT_FS_REMOVE    = 99513
+const i64 RT_FS_READ_DIR  = 99514
 const i64 CC_O            = 0
 
 // ===== x86-64 Machine-Code Encoder =====
@@ -1921,6 +1925,233 @@ emit_runtime_ext(*ctx.Ctx c) {
     x_mov_ri(c, ctx.RAX, -1)
     ctx.patch_rel32(c, jit_done, c.code_len)
     x_add_ri(c, ctx.RSP, 8)
+    x_pop(c, ctx.R15)
+    x_pop(c, ctx.R14)
+    x_pop(c, ctx.R13)
+    x_pop(c, ctx.R12)
+    x_pop(c, ctx.RBX)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    emit_linux_fs_extra(c)
+}
+
+private x_copy_path_buf(*ctx.Ctx c, i64 slice_reg, i64 buf_off) {
+    // Copies slice_reg {ptr, len} capped to 1023 bytes + NUL into [rbp + buf_off]
+    x_load(c, ctx.RSI, slice_reg, 0, 8)
+    x_load(c, ctx.RCX, slice_reg, 8, 8)
+    x_mov_ri(c, ctx.RAX, 1023)
+    x_cmp_rr(c, ctx.RCX, ctx.RAX)
+    i64 ok = x_jcc(c, ctx.CC_BE)
+    x_mov_rr(c, ctx.RCX, ctx.RAX)
+    ctx.patch_rel32(c, ok, c.code_len)
+    x_lea(c, ctx.RDI, ctx.RBP, buf_off)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164) // rep movsb
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 1)
+}
+
+private emit_linux_fs_extra(*ctx.Ctx c) {
+    // __rt_fs_exists(rdi = path_slice) -> rax (bool)
+    c.g_pool[RT_FS_EXISTS] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_sub_ri(c, ctx.RSP, 1040)
+    x_copy_path_buf(c, ctx.RDI, -1040)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -1040)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.R10, 0)
+    x_mov_ri(c, ctx.RAX, 269) // faccessat
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    x_setcc(c, ctx.CC_E, ctx.RAX)
+    x_add_ri(c, ctx.RSP, 1040)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_fs_mkdir(rdi = path_slice) -> rax (bool)
+    c.g_pool[RT_FS_MKDIR] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_sub_ri(c, ctx.RSP, 1040)
+    x_copy_path_buf(c, ctx.RDI, -1040)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -1040)
+    x_mov_ri(c, ctx.RDX, 493) // 0755
+    x_mov_ri(c, ctx.RAX, 258) // mkdirat
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    x_setcc(c, ctx.CC_E, ctx.RAX)
+    x_add_ri(c, ctx.RSP, 1040)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_fs_remove(rdi = path_slice) -> rax (bool)
+    c.g_pool[RT_FS_REMOVE] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_sub_ri(c, ctx.RSP, 1040)
+    x_copy_path_buf(c, ctx.RDI, -1040)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -1040)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.RAX, 263) // unlinkat
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rm_ok = x_jcc(c, ctx.CC_E)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -1040)
+    x_mov_ri(c, ctx.RDX, 512) // AT_REMOVEDIR
+    x_mov_ri(c, ctx.RAX, 263)
+    x_syscall(c)
+    ctx.patch_rel32(c, rm_ok, c.code_len)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    x_setcc(c, ctx.CC_E, ctx.RAX)
+    x_add_ri(c, ctx.RSP, 1040)
+    x_pop(c, ctx.RBP)
+    x_ret(c)
+
+    // __rt_fs_read_dir(rdi = dst_slice, rsi = arena, rdx = path_slice)
+    c.g_pool[RT_FS_READ_DIR] = c.code_len
+    x_push(c, ctx.RBP)
+    x_mov_rr(c, ctx.RBP, ctx.RSP)
+    x_push(c, ctx.RBX)
+    x_push(c, ctx.R12)
+    x_push(c, ctx.R13)
+    x_push(c, ctx.R14)
+    x_push(c, ctx.R15)
+    x_sub_ri(c, ctx.RSP, 5208)
+    x_store(c, ctx.RBP, -48, ctx.RDI, 8)
+    x_store(c, ctx.RBP, -56, ctx.RSI, 8)
+    x_copy_path_buf(c, ctx.RDX, -1120)
+    // openat(-100, path_buf, O_RDONLY=0, 0)
+    x_mov_ri(c, ctx.RDI, -100)
+    x_lea(c, ctx.RSI, ctx.RBP, -1120)
+    x_mov_ri(c, ctx.RDX, 0)
+    x_mov_ri(c, ctx.R10, 0)
+    x_mov_ri(c, ctx.RAX, 257)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rd_fail = x_jcc(c, ctx.CC_L)
+    x_store(c, ctx.RBP, -64, ctx.RAX, 8) // fd
+    // Setup arena streaming buffer
+    x_load(c, ctx.R12, ctx.RBP, -56, 8) // arena
+    x_load(c, ctx.RAX, ctx.R12, 0, 8)   // base
+    x_load(c, ctx.RCX, ctx.R12, 8, 8)   // used
+    x_load(c, ctx.RDX, ctx.R12, 16, 8)  // cap
+    x_add_rr(c, ctx.RAX, ctx.RCX)       // out_ptr
+    x_sub_rr(c, ctx.RDX, ctx.RCX)       // max_len
+    x_store(c, ctx.RBP, -72, ctx.RAX, 8)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RBP, -80, ctx.RAX, 8) // out_len
+    x_store(c, ctx.RBP, -88, ctx.RDX, 8) // max_len
+
+    // Outer loop: getdents64(fd, dirent_buf, 4096)
+    i64 rd_outer = c.code_len
+    x_load(c, ctx.RDI, ctx.RBP, -64, 8)
+    x_lea(c, ctx.RSI, ctx.RBP, -5216)
+    x_mov_ri(c, ctx.RDX, 4096)
+    x_mov_ri(c, ctx.RAX, 217)
+    x_syscall(c)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rd_done = x_jcc(c, ctx.CC_LE)
+    x_mov_rr(c, ctx.R12, ctx.RAX) // nread
+    x_mov_ri(c, ctx.R13, 0)       // pos
+
+    // Inner loop over linux_dirent64 entries
+    i64 rd_inner = c.code_len
+    x_cmp_rr(c, ctx.R13, ctx.R12)
+    i64 rd_next_batch = x_jcc(c, ctx.CC_GE)
+    x_lea(c, ctx.R14, ctx.RBP, -5216)
+    x_add_rr(c, ctx.R14, ctx.R13)
+    x_load_zx(c, ctx.R15, ctx.R14, 16, 2) // d_reclen
+    x_lea(c, ctx.RBX, ctx.R14, 19)        // d_name
+    // Skip "." and ".."
+    x_load(c, ctx.RAX, ctx.RBX, 0, 1)
+    x_cmp_ri(c, ctx.RAX, 46) // '.'
+    i64 rd_not_dot = x_jcc(c, ctx.CC_NE)
+    x_load(c, ctx.RAX, ctx.RBX, 1, 1)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rd_skip1 = x_jcc(c, ctx.CC_E)
+    x_cmp_ri(c, ctx.RAX, 46)
+    i64 rd_not_dot2 = x_jcc(c, ctx.CC_NE)
+    x_load(c, ctx.RAX, ctx.RBX, 2, 1)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rd_skip2 = x_jcc(c, ctx.CC_E)
+    ctx.patch_rel32(c, rd_not_dot, c.code_len)
+    ctx.patch_rel32(c, rd_not_dot2, c.code_len)
+    // strlen(rbx) -> rcx
+    x_mov_ri(c, ctx.RCX, 0)
+    i64 rd_sl = c.code_len
+    x_load_sib_u(c, ctx.RAX, ctx.RBX, ctx.RCX, 1, 1)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rd_sl_end = x_jcc(c, ctx.CC_E)
+    x_add_ri(c, ctx.RCX, 1)
+    i64 rd_sl_bk = x_jmp(c)
+    ctx.patch_rel32(c, rd_sl_bk, rd_sl)
+    ctx.patch_rel32(c, rd_sl_end, c.code_len)
+    // Check space: out_len + rcx + 1 <= max_len
+    x_load(c, ctx.RAX, ctx.RBP, -80, 8)
+    x_mov_rr(c, ctx.RDX, ctx.RAX)
+    x_add_rr(c, ctx.RDX, ctx.RCX)
+    x_add_ri(c, ctx.RDX, 1)
+    x_load(c, ctx.RSI, ctx.RBP, -88, 8)
+    x_cmp_rr(c, ctx.RDX, ctx.RSI)
+    i64 rd_skip_cap = x_jcc(c, ctx.CC_A)
+    // Append '\n' if out_len > 0, then name
+    x_load(c, ctx.RDI, ctx.RBP, -72, 8)
+    x_add_rr(c, ctx.RDI, ctx.RAX)
+    x_test_rr(c, ctx.RAX, ctx.RAX)
+    i64 rd_first = x_jcc(c, ctx.CC_E)
+    x_mov_ri(c, ctx.RDX, 10)
+    x_store(c, ctx.RDI, 0, ctx.RDX, 1)
+    x_add_ri(c, ctx.RDI, 1)
+    x_add_ri(c, ctx.RAX, 1)
+    ctx.patch_rel32(c, rd_first, c.code_len)
+    x_add_rr(c, ctx.RAX, ctx.RCX)
+    x_store(c, ctx.RBP, -80, ctx.RAX, 8)
+    x_mov_rr(c, ctx.RSI, ctx.RBX)
+    ctx.e8(c, 243)
+    ctx.e8(c, 164) // rep movsb
+
+    ctx.patch_rel32(c, rd_skip1, c.code_len)
+    ctx.patch_rel32(c, rd_skip2, c.code_len)
+    ctx.patch_rel32(c, rd_skip_cap, c.code_len)
+    x_add_rr(c, ctx.R13, ctx.R15)
+    i64 rd_in_bk = x_jmp(c)
+    ctx.patch_rel32(c, rd_in_bk, rd_inner)
+
+    ctx.patch_rel32(c, rd_next_batch, c.code_len)
+    i64 rd_out_bk = x_jmp(c)
+    ctx.patch_rel32(c, rd_out_bk, rd_outer)
+
+    ctx.patch_rel32(c, rd_done, c.code_len)
+    x_load(c, ctx.RDI, ctx.RBP, -64, 8)
+    x_mov_ri(c, ctx.RAX, 3) // close
+    x_syscall(c)
+    x_load(c, ctx.RCX, ctx.RBP, -80, 8) // out_len
+    x_test_rr(c, ctx.RCX, ctx.RCX)
+    i64 rd_empty = x_jcc(c, ctx.CC_E)
+    x_load(c, ctx.RSI, ctx.RBP, -56, 8) // arena
+    x_load(c, ctx.RAX, ctx.RSI, 8, 8)
+    x_add_rr(c, ctx.RAX, ctx.RCX)
+    x_store(c, ctx.RSI, 8, ctx.RAX, 8)
+    x_load(c, ctx.RDI, ctx.RBP, -48, 8) // dst
+    x_load(c, ctx.RAX, ctx.RBP, -72, 8) // out_ptr
+    x_store(c, ctx.RDI, 0, ctx.RAX, 8)
+    x_store(c, ctx.RDI, 8, ctx.RCX, 8)
+    i64 rd_end = x_jmp(c)
+
+    ctx.patch_rel32(c, rd_fail, c.code_len)
+    ctx.patch_rel32(c, rd_empty, c.code_len)
+    x_load(c, ctx.RDI, ctx.RBP, -48, 8)
+    x_mov_ri(c, ctx.RAX, 0)
+    x_store(c, ctx.RDI, 0, ctx.RAX, 8)
+    x_store(c, ctx.RDI, 8, ctx.RAX, 8)
+    ctx.patch_rel32(c, rd_end, c.code_len)
+    x_add_ri(c, ctx.RSP, 5208)
     x_pop(c, ctx.R15)
     x_pop(c, ctx.R14)
     x_pop(c, ctx.R13)

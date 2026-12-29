@@ -57,6 +57,10 @@ const i64 AG_LBLOFF = 150000
 const i64 AG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind(0=B,1=B.cond), cond]
 const i64 A64_RT_THREAD_SPAWN = 99504
 const i64 A64_RT_THREAD_JOIN  = 99505
+const i64 A64_RT_FS_EXISTS    = 99511
+const i64 A64_RT_FS_MKDIR     = 99512
+const i64 A64_RT_FS_REMOVE    = 99513
+const i64 A64_RT_FS_READ_DIR  = 99514
 
 // ===== AArch64 32-bit Instruction Encoder =====
 
@@ -526,6 +530,234 @@ private a64_emit_threads(*ctx.Ctx c) {
     a64_ldr(c, A64_X0, A64_X19, 0, 8, false)
     a64_mov_imm(c, A64_X1, 65536)
     a64_svc(c, 215) // __NR_munmap
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+}
+
+private a64_copy_cstr(*ctx.Ctx c, i64 slice_reg, i64 sp_off) {
+    // Copies slice_reg {ptr, len} capped to 1023 bytes + NUL into SP + sp_off
+    a64_ldr(c, A64_X9, slice_reg, 0, 8, false)
+    a64_ldr(c, A64_X10, slice_reg, 8, 8, false)
+    a64_mov_imm(c, A64_X13, 1023)
+    a64_cmp(c, A64_X10, A64_X13)
+    i64 ok = c.code_len
+    a64_w(c, 0x54000000)
+    a64_mov_rr(c, A64_X10, A64_X13)
+    a64_patch_bcond(c, ok, c.code_len, A64_LS)
+    a64_add_imm(c, A64_X13, A64_SP, sp_off)
+    i64 lp = c.code_len
+    i64 dn = a64_cbz_ph(c, A64_X10)
+    a64_ldr(c, A64_X14, A64_X9, 0, 1, false)
+    a64_str(c, A64_X14, A64_X13, 0, 1)
+    a64_add_imm(c, A64_X9, A64_X9, 1)
+    a64_add_imm(c, A64_X13, A64_X13, 1)
+    a64_add_imm(c, A64_X10, A64_X10, -1)
+    a64_patch_b(c, a64_b_ph(c), lp, false)
+    a64_patch_cbz(c, dn, c.code_len, A64_X10, false)
+    a64_str(c, A64_XZR, A64_X13, 0, 1)
+}
+
+private a64_emit_fs_extra(*ctx.Ctx c) {
+    if c.target_os == ctx.OS_FREESTANDING {
+        c.g_pool[A64_RT_FS_EXISTS] = c.code_len
+        c.g_pool[A64_RT_FS_MKDIR]  = c.code_len
+        c.g_pool[A64_RT_FS_REMOVE] = c.code_len
+        a64_mov_imm(c, A64_X0, 0)
+        a64_ret(c)
+        c.g_pool[A64_RT_FS_READ_DIR] = c.code_len
+        a64_str(c, A64_XZR, A64_X0, 0, 8)
+        a64_str(c, A64_XZR, A64_X0, 8, 8)
+        a64_ret(c)
+        return
+    }
+
+    // __rt_fs_exists(x0=path_slice) -> x0 (bool)
+    c.g_pool[A64_RT_FS_EXISTS] = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_add_imm(c, A64_SP, A64_SP, -1040)
+    a64_copy_cstr(c, A64_X0, 0)
+    a64_mov_imm(c, A64_X0, -100)
+    a64_mov_rr(c, A64_X1, A64_SP)
+    a64_mov_imm(c, A64_X2, 0)
+    a64_mov_imm(c, A64_X3, 0)
+    a64_svc(c, 48) // faccessat
+    a64_cmp(c, A64_X0, A64_XZR)
+    a64_cset(c, A64_X0, A64_EQ)
+    a64_add_imm(c, A64_SP, A64_SP, 1040)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_fs_mkdir(x0=path_slice) -> x0 (bool)
+    c.g_pool[A64_RT_FS_MKDIR] = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_add_imm(c, A64_SP, A64_SP, -1040)
+    a64_copy_cstr(c, A64_X0, 0)
+    a64_mov_imm(c, A64_X0, -100)
+    a64_mov_rr(c, A64_X1, A64_SP)
+    a64_mov_imm(c, A64_X2, 493) // 0755
+    a64_svc(c, 34) // mkdirat
+    a64_cmp(c, A64_X0, A64_XZR)
+    a64_cset(c, A64_X0, A64_EQ)
+    a64_add_imm(c, A64_SP, A64_SP, 1040)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_fs_remove(x0=path_slice) -> x0 (bool)
+    c.g_pool[A64_RT_FS_REMOVE] = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_add_imm(c, A64_SP, A64_SP, -1040)
+    a64_copy_cstr(c, A64_X0, 0)
+    a64_mov_imm(c, A64_X0, -100)
+    a64_mov_rr(c, A64_X1, A64_SP)
+    a64_mov_imm(c, A64_X2, 0)
+    a64_svc(c, 35) // unlinkat
+    i64 rm_ok = a64_cbz_ph(c, A64_X0)
+    a64_mov_imm(c, A64_X0, -100)
+    a64_mov_rr(c, A64_X1, A64_SP)
+    a64_mov_imm(c, A64_X2, 512) // AT_REMOVEDIR
+    a64_svc(c, 35)
+    a64_patch_cbz(c, rm_ok, c.code_len, A64_X0, false)
+    a64_cmp(c, A64_X0, A64_XZR)
+    a64_cset(c, A64_X0, A64_EQ)
+    a64_add_imm(c, A64_SP, A64_SP, 1040)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_fs_read_dir(x0=dst_slice, x1=arena, x2=path_slice)
+    c.g_pool[A64_RT_FS_READ_DIR] = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_stp_pre(c, A64_X21, A64_X22)
+    a64_add_imm(c, A64_SP, A64_SP, -5200)
+    a64_str(c, A64_X0, A64_SP, 0, 8)  // dst
+    a64_str(c, A64_X1, A64_SP, 8, 8)  // arena
+    a64_copy_cstr(c, A64_X2, 64)
+    a64_mov_imm(c, A64_X0, -100)
+    a64_add_imm(c, A64_X1, A64_SP, 64)
+    a64_mov_imm(c, A64_X2, 0)
+    a64_mov_imm(c, A64_X3, 0)
+    a64_svc(c, 56) // openat
+    a64_cmp(c, A64_X0, A64_XZR)
+    i64 rd_fail = c.code_len
+    a64_w(c, 0x54000000)
+    a64_str(c, A64_X0, A64_SP, 16, 8) // fd
+    a64_ldr(c, A64_X9, A64_SP, 8, 8, false)
+    a64_ldr(c, A64_X10, A64_X9, 0, 8, false)  // base
+    a64_ldr(c, A64_X13, A64_X9, 8, 8, false)  // used
+    a64_ldr(c, A64_X14, A64_X9, 16, 8, false) // cap
+    a64_add_rr(c, A64_X10, A64_X10, A64_X13)  // out_ptr
+    a64_sub_rr(c, A64_X14, A64_X14, A64_X13)  // max_len
+    a64_str(c, A64_X10, A64_SP, 24, 8)
+    a64_str(c, A64_XZR, A64_SP, 32, 8) // out_len
+    a64_str(c, A64_X14, A64_SP, 40, 8) // max_len
+
+    i64 rd_outer = c.code_len
+    a64_ldr(c, A64_X0, A64_SP, 16, 8, false)
+    a64_add_imm(c, A64_X1, A64_SP, 1088)
+    a64_mov_imm(c, A64_X2, 4096)
+    a64_svc(c, 61) // getdents64
+    a64_cmp(c, A64_X0, A64_XZR)
+    i64 rd_done = c.code_len
+    a64_w(c, 0x54000000)
+    a64_mov_rr(c, A64_X19, A64_X0) // nread
+    a64_mov_imm(c, A64_X20, 0)     // pos
+
+    i64 rd_inner = c.code_len
+    a64_cmp(c, A64_X20, A64_X19)
+    i64 rd_next = c.code_len
+    a64_w(c, 0x54000000)
+    a64_add_imm(c, A64_X21, A64_SP, 1088)
+    a64_add_rr(c, A64_X21, A64_X21, A64_X20)
+    a64_ldr(c, A64_X22, A64_X21, 16, 2, false) // d_reclen
+    a64_add_imm(c, A64_X21, A64_X21, 19)       // d_name
+    // Skip "." and ".."
+    a64_ldr(c, A64_X9, A64_X21, 0, 1, false)
+    a64_mov_imm(c, A64_X10, 46)
+    a64_cmp(c, A64_X9, A64_X10)
+    i64 nd1 = c.code_len
+    a64_w(c, 0x54000000)
+    a64_ldr(c, A64_X9, A64_X21, 1, 1, false)
+    i64 sk1 = a64_cbz_ph(c, A64_X9)
+    a64_cmp(c, A64_X9, A64_X10)
+    i64 nd2 = c.code_len
+    a64_w(c, 0x54000000)
+    a64_ldr(c, A64_X9, A64_X21, 2, 1, false)
+    i64 sk2 = a64_cbz_ph(c, A64_X9)
+    a64_patch_bcond(c, nd1, c.code_len, A64_NE)
+    a64_patch_bcond(c, nd2, c.code_len, A64_NE)
+    // strlen(x21) -> x10
+    a64_mov_imm(c, A64_X10, 0)
+    i64 sl_lp = c.code_len
+    a64_add_rr(c, A64_X9, A64_X21, A64_X10)
+    a64_ldr(c, A64_X13, A64_X9, 0, 1, false)
+    i64 sl_dn = a64_cbz_ph(c, A64_X13)
+    a64_add_imm(c, A64_X10, A64_X10, 1)
+    a64_patch_b(c, a64_b_ph(c), sl_lp, false)
+    a64_patch_cbz(c, sl_dn, c.code_len, A64_X13, false)
+    // Check capacity: out_len + x10 + 1 <= max_len
+    a64_ldr(c, A64_X9, A64_SP, 32, 8, false)  // out_len
+    a64_add_rr(c, A64_X13, A64_X9, A64_X10)
+    a64_add_imm(c, A64_X13, A64_X13, 1)
+    a64_ldr(c, A64_X14, A64_SP, 40, 8, false) // max_len
+    a64_cmp(c, A64_X13, A64_X14)
+    i64 sk_cap = c.code_len
+    a64_w(c, 0x54000000)
+    // dst ptr = out_ptr + out_len
+    a64_ldr(c, A64_X13, A64_SP, 24, 8, false)
+    a64_add_rr(c, A64_X13, A64_X13, A64_X9)
+    i64 first = a64_cbz_ph(c, A64_X9)
+    a64_mov_imm(c, A64_X14, 10)
+    a64_str(c, A64_X14, A64_X13, 0, 1)
+    a64_add_imm(c, A64_X13, A64_X13, 1)
+    a64_add_imm(c, A64_X9, A64_X9, 1)
+    a64_patch_cbz(c, first, c.code_len, A64_X9, false)
+    a64_add_rr(c, A64_X9, A64_X9, A64_X10)
+    a64_str(c, A64_X9, A64_SP, 32, 8)
+    // copy x10 bytes from x21 to x13
+    a64_mov_rr(c, A64_X14, A64_X21)
+    i64 cp_lp = c.code_len
+    i64 cp_dn = a64_cbz_ph(c, A64_X10)
+    a64_ldr(c, A64_X15, A64_X14, 0, 1, false)
+    a64_str(c, A64_X15, A64_X13, 0, 1)
+    a64_add_imm(c, A64_X14, A64_X14, 1)
+    a64_add_imm(c, A64_X13, A64_X13, 1)
+    a64_add_imm(c, A64_X10, A64_X10, -1)
+    a64_patch_b(c, a64_b_ph(c), cp_lp, false)
+    a64_patch_cbz(c, cp_dn, c.code_len, A64_X10, false)
+
+    a64_patch_cbz(c, sk1, c.code_len, A64_X9, false)
+    a64_patch_cbz(c, sk2, c.code_len, A64_X9, false)
+    a64_patch_bcond(c, sk_cap, c.code_len, A64_HI)
+    a64_add_rr(c, A64_X20, A64_X20, A64_X22)
+    a64_patch_b(c, a64_b_ph(c), rd_inner, false)
+
+    a64_patch_bcond(c, rd_next, c.code_len, A64_GE)
+    a64_patch_b(c, a64_b_ph(c), rd_outer, false)
+
+    a64_patch_bcond(c, rd_done, c.code_len, A64_LE)
+    a64_ldr(c, A64_X0, A64_SP, 16, 8, false)
+    a64_svc(c, 57) // close
+    a64_ldr(c, A64_X10, A64_SP, 32, 8, false) // out_len
+    i64 rd_empty = a64_cbz_ph(c, A64_X10)
+    a64_ldr(c, A64_X9, A64_SP, 8, 8, false)   // arena
+    a64_ldr(c, A64_X13, A64_X9, 8, 8, false)
+    a64_add_rr(c, A64_X13, A64_X13, A64_X10)
+    a64_str(c, A64_X13, A64_X9, 8, 8)
+    a64_ldr(c, A64_X9, A64_SP, 0, 8, false)   // dst
+    a64_ldr(c, A64_X13, A64_SP, 24, 8, false) // out_ptr
+    a64_str(c, A64_X13, A64_X9, 0, 8)
+    a64_str(c, A64_X10, A64_X9, 8, 8)
+    i64 rd_end = a64_b_ph(c)
+
+    a64_patch_bcond(c, rd_fail, c.code_len, A64_LT)
+    a64_patch_cbz(c, rd_empty, c.code_len, A64_X10, false)
+    a64_ldr(c, A64_X9, A64_SP, 0, 8, false)
+    a64_str(c, A64_XZR, A64_X9, 0, 8)
+    a64_str(c, A64_XZR, A64_X9, 8, 8)
+    a64_patch_b(c, rd_end, c.code_len, false)
+    a64_add_imm(c, A64_SP, A64_SP, 5200)
+    a64_ldp_post(c, A64_X21, A64_X22)
     a64_ldp_post(c, A64_X19, A64_X20)
     a64_ldp_post(c, A64_FP, A64_LR)
     a64_ret(c)
@@ -1030,6 +1262,7 @@ private a64_emit_runtime(*ctx.Ctx c) {
     a64_emit_print_utf32(c)
     a64_emit_os_run(c)
     a64_emit_threads(c)
+    a64_emit_fs_extra(c)
 
     // _start
     c.rt_start = c.code_len
@@ -1140,6 +1373,19 @@ private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
         a64_load_v(c, A64_X1, bv)
         a64_bl_at(c, c.rt_fs_write_exec)
         a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_FS_EXISTS or bop == ir.BI_FS_MKDIR or bop == ir.BI_FS_REMOVE {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.exists/mkdir/remove is not supported on freestanding") }
+        a64_load_v(c, A64_X0, a)
+        if bop == ir.BI_FS_EXISTS  { a64_bl_at(c, c.g_pool[A64_RT_FS_EXISTS]) }
+        elif bop == ir.BI_FS_MKDIR { a64_bl_at(c, c.g_pool[A64_RT_FS_MKDIR]) }
+        else                       { a64_bl_at(c, c.g_pool[A64_RT_FS_REMOVE]) }
+        a64_store_v(c, dst, A64_X0)
+    } elif bop == ir.BI_FS_READ_DIR {
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("fs.read_dir is not supported on freestanding") }
+        a64_load_v(c, A64_X0, a)
+        a64_load_v(c, A64_X1, bv)
+        a64_load_v(c, A64_X2, cv)
+        a64_bl_at(c, c.g_pool[A64_RT_FS_READ_DIR])
     } elif bop == ir.BI_OS_ARGC {
         a64_bl_at(c, c.rt_os_argc)
         a64_store_v(c, dst, A64_X0)

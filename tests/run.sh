@@ -227,6 +227,59 @@ for tgt_f in arm64-linux wasm64-wasi x86_64-windows; do
 done
 
 printf 'import os\nmain() {\n    assert(os.run("exit 0") == 0)\n    assert(os.run("exit 42") == 42)\n}\n' > "$TMP/osrun_t.lang"
+cat > "$TMP/fs_ops_t.lang" << 'EOF'
+import mem
+import fs
+
+bool has_line(ascii s, ascii needle) {
+    i64 i = 0
+    i64 n = i64(s.len)
+    i64 m = i64(needle.len)
+    while i <= n {
+        i64 j = i
+        while j < n and u8(s[j]) != u8(10) { j += 1 }
+        if j - i == m {
+            bool eq = true
+            for k in 0..<m {
+                if u8(s[i + k]) != u8(needle[k]) { eq = false }
+            }
+            if eq { return true }
+        }
+        i = j + 1
+    }
+    return false
+}
+
+main() {
+    mem.Arena a = mem.arena_create(65536)
+    ascii d = "fs_ops_sub"
+    ascii f1 = "fs_ops_sub/a.txt"
+    ascii f2 = "fs_ops_sub/b.txt"
+    fs.remove(f1)
+    fs.remove(f2)
+    fs.remove(d)
+    assert(!fs.exists(d))
+    assert(fs.mkdir(d))
+    assert(fs.exists(d))
+    assert(fs.write_file(f1, "hi"))
+    assert(fs.write_file(f2, "ok"))
+    assert(fs.exists(f1))
+    ascii ents = fs.read_dir(&a, d)
+    assert(has_line(ents, "a.txt"))
+    assert(has_line(ents, "b.txt"))
+    assert(!has_line(ents, "."))
+    assert(!has_line(ents, ".."))
+    assert(fs.remove(f1))
+    assert(!fs.exists(f1))
+    assert(fs.remove(f2))
+    assert(fs.remove(d))
+    assert(!fs.exists(d))
+    assert(fs.read_dir(&a, d).len == 0)
+    println("fs_ops_ok")
+}
+EOF
+(cd "$TMP" && "$LANG" run "$TMP/fs_ops_t.lang" >/dev/null)
+ok "x86_64-linux fs.exists/mkdir/remove/read_dir"
 
 if command -v qemu-aarch64 >/dev/null 2>&1; then
     qemu-aarch64 "$TMP/core_arm64-linux" > "$TMP/core_a64.out"
@@ -240,6 +293,9 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     "$LANG" build "$ROOT/tests/threads.lang" --target arm64-linux -o "$TMP/threads_a64" >/dev/null
     qemu-aarch64 "$TMP/threads_a64" > "$TMP/threads_a64.out"
     if cmp -s "$TMP/tests_threads_lang.c.out" "$TMP/threads_a64.out"; then ok "ARM64 QEMU exact match: tests/threads.lang"; else bad "ARM64 threads mismatch"; fi
+    "$LANG" build "$TMP/fs_ops_t.lang" --target arm64-linux -o "$TMP/fs_ops_a64" >/dev/null
+    (cd "$TMP" && qemu-aarch64 "$TMP/fs_ops_a64" >/dev/null)
+    ok "ARM64 QEMU fs.exists/mkdir/remove/read_dir"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
         set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
@@ -259,6 +315,9 @@ if command -v qemu-riscv64 >/dev/null 2>&1; then
     "$LANG" build "$ROOT/tests/threads.lang" --target riscv64-linux -o "$TMP/threads_rv64" >/dev/null
     qemu-riscv64 "$TMP/threads_rv64" > "$TMP/threads_rv64.out"
     if cmp -s "$TMP/tests_threads_lang.c.out" "$TMP/threads_rv64.out"; then ok "RISC-V 64 QEMU exact match: tests/threads.lang"; else bad "RV64 threads mismatch"; fi
+    "$LANG" build "$TMP/fs_ops_t.lang" --target riscv64-linux -o "$TMP/fs_ops_rv64" >/dev/null
+    (cd "$TMP" && qemu-riscv64 "$TMP/fs_ops_rv64" >/dev/null)
+    ok "RISC-V 64 QEMU fs.exists/mkdir/remove/read_dir"
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target riscv64-linux -o "$TMP/${tc}_rv64" >/dev/null
         set +e; qemu-riscv64 "$TMP/${tc}_rv64" >/dev/null 2>"$TMP/${tc}_rv64.err"; rc=$?; set -e
@@ -350,6 +409,9 @@ if command -v wine >/dev/null 2>&1; then
     "$LANG" build "$TMP/trap_assert_false.lang" --target x86_64-windows -o "$TMP/win_trap.exe" >/dev/null
     set +e; WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/win_trap.exe" >/dev/null 2>"$TMP/win_trap.err"; wrc=$?; set -e
     if [ "$wrc" -ne 0 ] && grep -qi "panic:" "$TMP/win_trap.err"; then ok "Windows PE32+ trap stderr under Wine"; else bad "Windows trap under Wine"; fi
+    "$LANG" build "$TMP/fs_ops_t.lang" --target x86_64-windows -o "$TMP/fs_ops.exe" >/dev/null
+    (cd "$TMP" && WINEPREFIX="$TMP/wpfx" WINEDEBUG=-all wine "$TMP/fs_ops.exe" >/dev/null 2>&1)
+    ok "Windows PE32+ fs.exists/mkdir/remove/read_dir under Wine"
 fi
 
 echo "=== 5. Fuzzer ==="

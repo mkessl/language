@@ -186,12 +186,12 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
 
     // Build .idata in c.g_out[0..]:
     //   2 descriptors (KERNEL32 + null) = 40 bytes
-    //   ILT (17 * 8) = 136 bytes (offset 40)
-    //   IAT (17 * 8) = 136 bytes (offset 176)
-    //   Strings start at offset 312
+    //   ILT (24 * 8) = 192 bytes (offset 40)
+    //   IAT (24 * 8) = 192 bytes (offset 232)
+    //   Strings start at offset 424
     i64 ilt_off = 40
-    i64 iat_off = 176
-    i64 str_off = 312
+    i64 iat_off = 232
+    i64 str_off = 424
 
     // Assemble string pool in c.g_sec[0..]
     i64 cur = 0
@@ -224,6 +224,13 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     pe_add_imp_str(c, 13, idata_rva, str_off, "GetCommandLineA")
     pe_add_imp_str(c, 14, idata_rva, str_off, "CreateProcessA")
     pe_add_imp_str(c, 15, idata_rva, str_off, "GetExitCodeProcess")
+    pe_add_imp_str(c, 16, idata_rva, str_off, "GetFileAttributesA")
+    pe_add_imp_str(c, 17, idata_rva, str_off, "CreateDirectoryA")
+    pe_add_imp_str(c, 18, idata_rva, str_off, "DeleteFileA")
+    pe_add_imp_str(c, 19, idata_rva, str_off, "RemoveDirectoryA")
+    pe_add_imp_str(c, 20, idata_rva, str_off, "FindFirstFileA")
+    pe_add_imp_str(c, 21, idata_rva, str_off, "FindNextFileA")
+    pe_add_imp_str(c, 22, idata_rva, str_off, "FindClose")
     i64 str_len = c.g_pool[99650]
 
     c.g_out_len = 0
@@ -235,11 +242,11 @@ fmt_emit_pe64(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
     ctx.out_u32(c, idata_rva + iat_off)
     // Descriptor 1: null
     for z in 0..<20 { ctx.out_u8(c, 0) }
-    // ILT (16 entries + null)
-    for s in 0..<16 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    // ILT (23 entries + null)
+    for s in 0..<23 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
-    // IAT (16 entries + null)
-    for s in 0..<16 { pe_out_u64(c, c.g_pool[99660 + s]) }
+    // IAT (23 entries + null)
+    for s in 0..<23 { pe_out_u64(c, c.g_pool[99660 + s]) }
     pe_out_u64(c, 0)
     // Strings
     for i in 0..<str_len { ctx.out_u8(c, i64(c.g_sec[i])) }

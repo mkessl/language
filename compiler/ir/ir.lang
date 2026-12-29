@@ -120,6 +120,10 @@ const i64 BI_SYNC_CAS      = 19
 const i64 BI_SYNC_FENCE    = 20
 const i64 BI_SYNC_JOIN     = 21
 const i64 BI_JIT_EXEC      = 22
+const i64 BI_FS_EXISTS     = 23
+const i64 BI_FS_MKDIR      = 24
+const i64 BI_FS_REMOVE     = 25
+const i64 BI_FS_READ_DIR   = 26
 
 ir_init(*ctx.Ctx c) {
     for i in 0..<32 { c.ir_buf[i] = 0 }
