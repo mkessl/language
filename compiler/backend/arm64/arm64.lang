@@ -55,6 +55,8 @@ const i64 AG_VISALL = 120000
 const i64 AG_SLOC   = 140000
 const i64 AG_LBLOFF = 150000
 const i64 AG_JFIX   = 160000 // stride 4: [patch_off, lbl, kind(0=B,1=B.cond), cond]
+const i64 A64_RT_THREAD_SPAWN = 99504
+const i64 A64_RT_THREAD_JOIN  = 99505
 
 // ===== AArch64 32-bit Instruction Encoder =====
 
@@ -75,6 +77,7 @@ private a64_ldp_post(*ctx.Ctx c, i64 r1, i64 r2) {
 }
 
 private a64_ret(*ctx.Ctx c) { a64_w(c, 0xD65F03C0) }
+private a64_blr(*ctx.Ctx c, i64 rn) { a64_w(c, 0xD63F0000 | ((rn & 31) << 5)) }
 
 private a64_svc(*ctx.Ctx c, i64 nr) {
     a64_mov_imm(c, A64_X8, nr)
@@ -450,6 +453,83 @@ private a64_emit_os_run(*ctx.Ctx c) {
 }
 
 // ===== ARM64 Multi-OS Runtime =====
+
+private a64_emit_threads(*ctx.Ctx c) {
+    // __rt_thread_spawn(x0=fn_addr, x1=arg) -> x0=tcb
+    c.g_pool[A64_RT_THREAD_SPAWN] = c.code_len
+    if c.target_os == ctx.OS_FREESTANDING {
+        a64_mov_imm(c, A64_X0, 0)
+        a64_ret(c)
+        c.g_pool[A64_RT_THREAD_JOIN] = c.code_len
+        a64_ret(c)
+        return
+    }
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_mov_rr(c, A64_X19, A64_X0)
+    a64_mov_rr(c, A64_X20, A64_X1)
+    // mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    a64_mov_imm(c, A64_X0, 0)
+    a64_mov_imm(c, A64_X1, 65536)
+    a64_mov_imm(c, A64_X2, 3)
+    a64_mov_imm(c, A64_X3, 34)
+    a64_mov_imm(c, A64_X4, -1)
+    a64_mov_imm(c, A64_X5, 0)
+    a64_svc(c, 222)
+    // tcb = stack_base + 65472 (16-byte aligned; grows downward below tcb)
+    a64_add_imm(c, A64_X1, A64_X0, 65472)
+    a64_str(c, A64_X0, A64_X1, 0, 8)
+    a64_str(c, A64_X19, A64_X1, 8, 8)
+    a64_str(c, A64_X20, A64_X1, 16, 8)
+    a64_mov_imm(c, A64_X9, 1)
+    a64_str(c, A64_X9, A64_X1, 24, 4)
+    a64_mov_rr(c, A64_X19, A64_X1)
+    // clone(flags=0x250F00, child_stack=tcb, ptid=0, tls=0, ctid=&tcb+24)
+    // Includes CLONE_SYSVSEM (0x40000) required by QEMU linux-user and standard pthreads
+    a64_mov_imm(c, A64_X0, 0x250F00)
+    a64_mov_imm(c, A64_X2, 0)
+    a64_mov_imm(c, A64_X3, 0)
+    a64_add_imm(c, A64_X4, A64_X1, 24)
+    a64_svc(c, 220)
+    i64 is_par = a64_cbz_ph(c, A64_X0)
+    // Child thread: SP == tcb
+    a64_ldr(c, A64_X19, A64_SP, 8, 8, false)
+    a64_ldr(c, A64_X0, A64_SP, 16, 8, false)
+    a64_blr(c, A64_X19)
+    a64_mov_imm(c, A64_X0, 0)
+    a64_svc(c, 93) // __NR_exit (thread exit, clears ctid + wakes futex)
+    // Parent thread
+    a64_patch_cbz(c, is_par, c.code_len, A64_X0, true)
+    a64_mov_rr(c, A64_X0, A64_X19)
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+
+    // __rt_thread_join(x0=tcb)
+    c.g_pool[A64_RT_THREAD_JOIN] = c.code_len
+    a64_stp_pre(c, A64_FP, A64_LR)
+    a64_stp_pre(c, A64_X19, A64_X20)
+    a64_mov_rr(c, A64_X19, A64_X0)
+    i64 j_lp = c.code_len
+    a64_w(c, 0xD5033BBF) // dmb ish
+    a64_ldr(c, A64_X2, A64_X19, 24, 4, false)
+    i64 j_dn = a64_cbz_ph(c, A64_X2)
+    a64_add_imm(c, A64_X0, A64_X19, 24)
+    a64_mov_imm(c, A64_X1, 0) // FUTEX_WAIT
+    a64_mov_imm(c, A64_X3, 0)
+    a64_mov_imm(c, A64_X4, 0)
+    a64_mov_imm(c, A64_X5, 0)
+    a64_svc(c, 98) // __NR_futex
+    a64_patch_b(c, a64_b_ph(c), j_lp, false)
+    a64_patch_cbz(c, j_dn, c.code_len, A64_X2, false)
+    a64_w(c, 0xD5033BBF) // dmb ish
+    a64_ldr(c, A64_X0, A64_X19, 0, 8, false)
+    a64_mov_imm(c, A64_X1, 65536)
+    a64_svc(c, 215) // __NR_munmap
+    a64_ldp_post(c, A64_X19, A64_X20)
+    a64_ldp_post(c, A64_FP, A64_LR)
+    a64_ret(c)
+}
 
 private a64_emit_runtime(*ctx.Ctx c) {
     ctx.ensure_code(c, c.code_len + 32768)
@@ -949,6 +1029,7 @@ private a64_emit_runtime(*ctx.Ctx c) {
 
     a64_emit_print_utf32(c)
     a64_emit_os_run(c)
+    a64_emit_threads(c)
 
     // _start
     c.rt_start = c.code_len
@@ -1128,7 +1209,9 @@ private a64_emit_builtin(*ctx.Ctx c, i64 ib) {
     } elif bop == ir.BI_OS_CSTR {
         ctx.fail("os.cstr is not supported on arm64 yet")
     } elif bop == ir.BI_SYNC_JOIN {
-        ctx.fail("sync.join is not supported on arm64 yet")
+        if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.join is not supported on freestanding") }
+        a64_load_v(c, A64_X0, a)
+        a64_bl_at(c, c.g_pool[A64_RT_THREAD_JOIN])
     } else {
         if dst >= 0 {
             a64_mov_imm(c, A64_X9, 0)
@@ -1536,7 +1619,14 @@ private a64_emit_func(*ctx.Ctx c, i64 fid) {
             ctx.fail("extern FFI is not supported on arm64 yet")
         }
         if op == ir.OP_SPAWN {
-            ctx.fail("sync.spawn is not supported on arm64 yet")
+            if c.target_os == ctx.OS_FREESTANDING { ctx.fail("sync.spawn is not supported on freestanding") }
+            a64_load_v(c, A64_X1, a)
+            ctx.add_cf(c, c.code_len, 0 - aux - 1)
+            a64_w(c, 0x90000000 | A64_X0)
+            a64_w(c, 0x91000000 | (A64_X0 << 5) | A64_X0)
+            a64_bl_at(c, c.g_pool[A64_RT_THREAD_SPAWN])
+            a64_store_v(c, dst, A64_X0)
+            continue
         }
         if op == ir.OP_CALL {
             i64 rb = 0
@@ -1628,16 +1718,21 @@ arm64_compile_and_emit(*ctx.Ctx c, *mem.Arena arena, ascii out_path) {
         a64_emit_func(c, fid)
     }
 
-    // Patch all function BL calls
-    for i in 0..<c.cf_cnt {
-        a64_patch_b(c, c.cf_patch[i], c.fn_code_off[c.cf_fn[i]], true)
-    }
-
     // Compute exact code_off, ro_off, bss_off matching format.lang
     i64 code_off = 240
     if c.target_os == ctx.OS_FREESTANDING { code_off = 0 }
     i64 ro_off   = ((code_off + c.code_len) + 4095) & -4096
     i64 bss_off  = ((ro_off + c.ro_len) + 4095) & -4096
+
+    // Patch all function BL calls and ADRP+ADD function-address loads
+    for i in 0..<c.cf_cnt {
+        i64 fid = c.cf_fn[i]
+        if fid >= 0 {
+            a64_patch_b(c, c.cf_patch[i], c.fn_code_off[fid], true)
+        } else {
+            a64_patch_adrp(c, c.cf_patch[i], A64_X0, code_off, code_off + c.fn_code_off[0 - fid - 1])
+        }
+    }
 
     for i in 0..<c.rf_cnt {
         a64_patch_adrp(c, c.rf_patch[i], c.rf_reg[i], code_off, ro_off + c.rf_ro[i])

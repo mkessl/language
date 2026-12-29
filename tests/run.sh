@@ -237,6 +237,9 @@ if command -v qemu-aarch64 >/dev/null 2>&1; then
     "$LANG" build "$TMP/osrun_t.lang" --target arm64-linux -o "$TMP/osrun_a64" >/dev/null
     qemu-aarch64 "$TMP/osrun_a64"
     ok "ARM64 QEMU os.run (exit 0 / 42)"
+    "$LANG" build "$ROOT/tests/threads.lang" --target arm64-linux -o "$TMP/threads_a64" >/dev/null
+    qemu-aarch64 "$TMP/threads_a64" > "$TMP/threads_a64.out"
+    if cmp -s "$TMP/tests_threads_lang.c.out" "$TMP/threads_a64.out"; then ok "ARM64 QEMU exact match: tests/threads.lang"; else bad "ARM64 threads mismatch"; fi
     for tc in div_by_zero i64_add_ovf i64_sub_ovf i64_mul_ovf u64_add_ovf u64_sub_ovf; do
         "$LANG" build "$TMP/trap_${tc}.lang" --target arm64-linux -o "$TMP/${tc}_a64" >/dev/null
         set +e; qemu-aarch64 "$TMP/${tc}_a64" >/dev/null 2>"$TMP/${tc}_a64.err"; rc=$?; set -e
