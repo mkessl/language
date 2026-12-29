@@ -1946,11 +1946,11 @@ private spv_emit_stmt(*ctx.Ctx c, i64 kid, i64 sid) {
         spv_w(c, 4, lh)
         spv_op(c, 4, 248, 2)
         spv_w(c, 4, lh)
-        spv_op(c, 4, 246, 4) // OpLoopMerge
+        i64 cc = spv_emit_expr(c, kid, c.g_pool[sb + 2])
+        spv_op(c, 4, 246, 4) // OpLoopMerge MUST immediately precede OpBranchConditional
         spv_w(c, 4, lm)
         spv_w(c, 4, lc)
         spv_w(c, 4, 0)
-        i64 cc = spv_emit_expr(c, kid, c.g_pool[sb + 2])
         spv_op(c, 4, 250, 4)
         spv_w(c, 4, cc)
         spv_w(c, 4, lb)
