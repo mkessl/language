@@ -243,6 +243,18 @@ x |= 1.0 }'
 expect_fail "cyclic_struct" 'struct Bad { i64 x
 Bad next }
 main() {}'
+expect_fail "ascii_add"     'main() { ascii s = "a" + "b"
+println(s) }'
+expect_fail "ascii_add_eq"  'main() { ascii s = "a"
+s += "b" }'
+expect_fail "struct_add"    'struct P { i64 x }
+main() { P a = P { x = 1 }
+P b = P { x = 2 }
+P c = a + b }'
+expect_fail "bool_add"      'main() { bool b = true + false }'
+expect_fail "float_bit_and" 'main() { f64 x = 1.5 & 1.0 }'
+expect_fail "float_mod"     'main() { f64 x = 1.5 % 1.0 }'
+expect_fail "float_wrap"    'main() { f64 x = 1.5 +% 1.0 }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e

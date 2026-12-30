@@ -1742,6 +1742,7 @@ private i64 low_prec(*ctx.Ctx c, i64 exp_ty, i64 min_prec) {
             lhs = low_do_logic(c, lhs, prec == 2)
             continue
         }
+        i64 op_tok = c.pos
         c.pos += 1
         i64 lty = c.g_pool[decl.LS_EXPR_TY]
         i64 rhs = low_prec(c, lty, prec + 1)
@@ -1767,6 +1768,16 @@ private i64 low_prec(*ctx.Ctx c, i64 exp_ty, i64 min_prec) {
         } elif k == ctx.TK_STAR_WRAP {
             op = ir.OP_MUL
             wrap = 1
+        }
+        i64 uty = types.ty_unwrap(c, lty)
+        if wrap == 0 and (op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL or op == ir.OP_DIV) {
+            if !types.ty_is_num(c, uty) {
+                ctx.fail_at(c, op_tok, "arithmetic operator requires numeric operands")
+            }
+        } else {
+            if !types.ty_is_int(c, uty) {
+                ctx.fail_at(c, op_tok, "integer or bitwise operator requires integer operands")
+            }
         }
         i64 dst = ir.ir_new_val(c)
         i64 idx = ir.ir_emit(c, op, dst, lty, lhs, rhs)
@@ -2331,7 +2342,11 @@ private low_stmt(*ctx.Ctx c) {
             elif ak == ctx.TK_CARET_EQ    { op = ir.OP_XOR }
             elif ak == ctx.TK_SHL_EQ      { op = ir.OP_SHL }
             elif ak == ctx.TK_SHR_EQ      { op = ir.OP_SHR }
-            if op != ir.OP_ADD and op != ir.OP_SUB and op != ir.OP_MUL and op != ir.OP_DIV {
+            if op == ir.OP_ADD or op == ir.OP_SUB or op == ir.OP_MUL or op == ir.OP_DIV {
+                if !types.ty_is_num(c, types.ty_unwrap(c, lty)) {
+                    ctx.fail_cur(c, "arithmetic compound assignment requires numeric type")
+                }
+            } else {
                 if !types.ty_is_int(c, types.ty_unwrap(c, lty)) {
                     ctx.fail_cur(c, "bitwise or modulo compound assignment requires integer type")
                 }
