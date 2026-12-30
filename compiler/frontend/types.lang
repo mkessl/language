@@ -342,6 +342,7 @@ ty_index_field(*ctx.Ctx c, i64 st_id, i64 fi) {
     i64 slot = ctx.span_hash(c, c.ty_buf[fb], c.ty_buf[fb + 1], st_id) & 8191
     for p in 0..<8192 {
         i64 idx = 16384 + ((slot + p) & 8191)
+        if c.sym_ht[idx] == fi + 1 { return }
         if c.sym_ht[idx] == 0 {
             c.sym_ht[idx] = fi + 1
             return
@@ -521,13 +522,14 @@ i64 ty_find_const(*ctx.Ctx c, i64 noff, i64 nlen, i64 target_mod) {
     return -1
 }
 
-// Compute natural C-aligned layout for struct st_id and update its Type entry.
-ty_finish_struct_layout(*ctx.Ctx c, i64 st_id) {
+// Recompute natural C-aligned layout for struct st_id. Returns 1 if changed.
+private i64 ty_update_struct_layout(*ctx.Ctx c, i64 st_id) {
     i64 sb = TB_ST_BASE + st_id * 16
     i64 fstart = c.ty_buf[sb + 4]
     i64 fc = c.ty_buf[sb + 5]
     i64 off = 0
     i64 max_al = 1
+    i64 changed = 0
     for i in 0..<fc {
         i64 fb = TB_FL_BASE + (fstart + i) * 4
         i64 fty = c.ty_buf[fb + 2]
@@ -535,21 +537,31 @@ ty_finish_struct_layout(*ctx.Ctx c, i64 st_id) {
         i64 fsz = ty_size(c, fty)
         if fal > max_al { max_al = fal }
         off = ty_align_up(off, fal)
+        if c.ty_buf[fb + 3] != off { changed = 1 }
         c.ty_buf[fb + 3] = off
         off += fsz
         ty_index_field(c, st_id, fstart + i)
     }
     i64 total = ty_align_up(off, max_al)
-    c.ty_buf[sb + 6] = total
-    c.ty_buf[sb + 7] = max_al
     i64 tid = c.ty_buf[sb + 15]
     i64 tb = TB_TY_BASE + tid * 8
+    if c.ty_buf[sb + 6] != total or c.ty_buf[sb + 7] != max_al or c.ty_buf[tb + 1] != total or c.ty_buf[tb + 2] != max_al {
+        changed = 1
+    }
+    c.ty_buf[sb + 6] = total
+    c.ty_buf[sb + 7] = max_al
     c.ty_buf[tb + 1] = total
     c.ty_buf[tb + 2] = max_al
+    return changed
 }
 
-// Compute tagged-union layout (8-byte tag at offset 0, payload at offset 8).
-ty_finish_union_layout(*ctx.Ctx c, i64 un_id) {
+// Compute natural C-aligned layout for struct st_id and update its Type entry.
+ty_finish_struct_layout(*ctx.Ctx c, i64 st_id) {
+    if ty_update_struct_layout(c, st_id) != 0 { return }
+}
+
+// Recompute tagged-union layout (8-byte tag at offset 0, payload at offset 8). Returns 1 if changed.
+private i64 ty_update_union_layout(*ctx.Ctx c, i64 un_id) {
     i64 ub = TB_UN_BASE + un_id * 16
     i64 vs = c.ty_buf[ub + 4]
     i64 vc = c.ty_buf[ub + 5]
@@ -566,10 +578,98 @@ ty_finish_union_layout(*ctx.Ctx c, i64 un_id) {
         }
     }
     i64 total = ty_align_up(8 + max_p, max_al)
-    c.ty_buf[ub + 6] = total
-    c.ty_buf[ub + 7] = max_al
     i64 tid = c.ty_buf[ub + 15]
     i64 tb = TB_TY_BASE + tid * 8
+    i64 changed = 0
+    if c.ty_buf[ub + 6] != total or c.ty_buf[ub + 7] != max_al or c.ty_buf[tb + 1] != total or c.ty_buf[tb + 2] != max_al {
+        changed = 1
+    }
+    c.ty_buf[ub + 6] = total
+    c.ty_buf[ub + 7] = max_al
     c.ty_buf[tb + 1] = total
     c.ty_buf[tb + 2] = max_al
+    return changed
+}
+
+// Compute tagged-union layout (8-byte tag at offset 0, payload at offset 8).
+ty_finish_union_layout(*ctx.Ctx c, i64 un_id) {
+    if ty_update_union_layout(c, un_id) != 0 { return }
+}
+
+// Fixed-point layout pass over all concrete structs, unions, and composite types so
+// forward-declared and cross-module embedded value types get exact sizes and offsets
+// regardless of declaration or import order.
+ty_finish_all_layouts(*ctx.Ctx c) {
+    i64 st_cnt = c.ty_buf[TB_ST_CNT]
+    i64 un_cnt = c.ty_buf[TB_UN_CNT]
+    i64 ty_cnt = c.ty_buf[TB_TY_CNT]
+    for iter in 0..<128 {
+        i64 changed = 0
+        for i in 0..<st_cnt {
+            i64 sb = TB_ST_BASE + i * 16
+            if c.ty_buf[sb + 15] != 0 {
+                if ty_update_struct_layout(c, i) != 0 { changed = 1 }
+            }
+        }
+        for i in 0..<un_cnt {
+            i64 ub = TB_UN_BASE + i * 16
+            if c.ty_buf[ub + 15] != 0 {
+                if ty_update_union_layout(c, i) != 0 { changed = 1 }
+            }
+        }
+        for tid in 16..<ty_cnt {
+            i64 tb = TB_TY_BASE + tid * 8
+            i64 k = c.ty_buf[tb]
+            if k == TYK_DISTINCT {
+                i64 uty = c.ty_buf[tb + 3]
+                if uty != 0 {
+                    i64 sz = ty_size(c, uty)
+                    i64 al = ty_align(c, uty)
+                    if c.ty_buf[tb + 1] != sz or c.ty_buf[tb + 2] != al {
+                        c.ty_buf[tb + 1] = sz
+                        c.ty_buf[tb + 2] = al
+                        changed = 1
+                    }
+                }
+            } elif k == TYK_ARRAY {
+                i64 elem = c.ty_buf[tb + 3]
+                i64 cnt = c.ty_buf[tb + 4]
+                i64 al = ty_align(c, elem)
+                i64 esz = ty_align_up(ty_size(c, elem), al)
+                i64 sz = esz * cnt
+                if c.ty_buf[tb + 1] != sz or c.ty_buf[tb + 2] != al {
+                    c.ty_buf[tb + 1] = sz
+                    c.ty_buf[tb + 2] = al
+                    changed = 1
+                }
+            } elif k == TYK_OPT {
+                i64 elem = c.ty_buf[tb + 3]
+                i64 al = ty_align(c, elem)
+                if al < 8 { al = 8 }
+                i64 sz = ty_align_up(8 + ty_size(c, elem), al)
+                if c.ty_buf[tb + 1] != sz or c.ty_buf[tb + 2] != al {
+                    c.ty_buf[tb + 1] = sz
+                    c.ty_buf[tb + 2] = al
+                    changed = 1
+                }
+            } elif k == TYK_RESULT {
+                i64 ok_ty = c.ty_buf[tb + 3]
+                i64 err_ty = c.ty_buf[tb + 4]
+                i64 psz = ty_size(c, ok_ty)
+                i64 esz = ty_size(c, err_ty)
+                if esz > psz { psz = esz }
+                i64 al = 8
+                if ty_align(c, ok_ty) > al { al = ty_align(c, ok_ty) }
+                if ty_align(c, err_ty) > al { al = ty_align(c, err_ty) }
+                i64 sz = ty_align_up(8 + psz, al)
+                if c.ty_buf[tb + 1] != sz or c.ty_buf[tb + 2] != al {
+                    c.ty_buf[tb + 1] = sz
+                    c.ty_buf[tb + 2] = al
+                    changed = 1
+                }
+            }
+        }
+        if changed == 0 { return }
+    }
+    ctx.fail_cur(c, "cyclic value type layout detected")
 }

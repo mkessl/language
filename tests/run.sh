@@ -42,6 +42,74 @@ SKIP_CMP=1 check_equiv "examples/parallel_sum.lang"
 "$TMP/asm_bin" >/dev/null
 ok "asm interop: tests/asm/main.lang"
 
+mkdir -p "$TMP/layout_mod"
+cat > "$TMP/layout_mod/sub.lang" << 'EOF'
+struct Leaf {
+    i64 a
+    i64 b
+    u8 tag
+}
+EOF
+cat > "$TMP/layout_mod/main.lang" << 'EOF'
+import sub
+
+type LeafAlias = sub.Leaf
+
+struct Box<T> {
+    T item
+    i64 extra
+}
+
+struct Outer {
+    sub.Leaf first
+    Forward mid
+    [2]Forward pair
+    LeafAlias aliased
+    Box<Forward> boxed
+    TagUnion u
+    i64 sentinel
+}
+
+union TagUnion {
+    Empty
+    Pair Forward
+}
+
+struct Forward {
+    sub.Leaf leaf
+    i64 k
+}
+
+main() {
+    sub.Leaf l1 = sub.Leaf { a = 11, b = 22, tag = u8(3) }
+    sub.Leaf l2 = sub.Leaf { a = 44, b = 55, tag = u8(7) }
+    Forward f1 = Forward { leaf = l1, k = 101 }
+    Forward f2 = Forward { leaf = l2, k = 202 }
+    Outer o = Outer {
+        first = l1,
+        mid = f1,
+        pair = [f1, f2],
+        aliased = LeafAlias(l2),
+        boxed = Box<Forward> { item = f2, extra = 303 },
+        u = TagUnion.Pair(f1),
+        sentinel = 999999
+    }
+    assert(o.first.a == 11 and o.first.b == 22 and o.first.tag == u8(3))
+    assert(o.mid.leaf.a == 11 and o.mid.k == 101)
+    assert(o.pair[0].k == 101 and o.pair[1].leaf.b == 55 and o.pair[1].k == 202)
+    assert(o.boxed.item.leaf.a == 44 and o.boxed.extra == 303)
+    assert(o.sentinel == 999999)
+    switch o.u {
+        TagUnion.Empty { assert(false) }
+        TagUnion.Pair(p) { assert(p.leaf.b == 22 and p.k == 101) }
+    }
+    println("layout_ok")
+}
+EOF
+"$LANG" build "$TMP/layout_mod/main.lang" -o "$TMP/layout_bin" >/dev/null
+layout_out="$("$TMP/layout_bin")"
+if [ "$layout_out" = "layout_ok" ]; then ok "deferred fixed-point struct/union/cross-module layout"; else bad "deferred layout test failed: $layout_out"; fi
+
 echo "=== 2. Runtime Traps ==="
 expect_trap() {
     name="$1"; src="$2"
@@ -172,6 +240,9 @@ _ { println(0) } } }"
 
 expect_fail "bit_flt_asgn"  'main() { f64 x = 1.5
 x |= 1.0 }'
+expect_fail "cyclic_struct" 'struct Bad { i64 x
+Bad next }
+main() {}'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e

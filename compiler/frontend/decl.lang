@@ -1113,6 +1113,7 @@ ld_pass1_decls(*ctx.Ctx c) {
             ld_parse_union_body(c, i)
         }
     }
+    types.ty_finish_all_layouts(c)
 
     // Sub-pass 1C: Register all functions, externs, and gpu kernels
     c.pos = 0
