@@ -81,7 +81,7 @@ const i64 GB_LAND = 17
 const i64 GB_LOR  = 18
 
 // Pool layout inside c.g_pool ([]i64, 131072 entries):
-//   0..31:        globals (0=kcnt, 1=pcnt, 2=lcnt, 3=ecnt, 4=scnt, 5=slcnt, 6=cur_k, 7=pos)
+//   0..31:        globals (0=kcnt, 1=pcnt, 2=lcnt, 3=ecnt, 4=scnt, 5=slcnt, 6=cur_k, 7=pos, 9=blk_tmp_sp)
 //   32..511:      kernels[0..31] * 12: [noff, nlen, pstart, pcnt, lstart, lcnt, body_s, 0..]
 //   512..2559:    params[0..255] * 8:  [noff, nlen, scalar, is_buf, binding, 0..]
 //   2560..6655:   locals[0..511] * 8:  [noff, nlen, scalar, reg_id, 0..]
@@ -89,14 +89,20 @@ const i64 GB_LOR  = 18
 //   40960..73727: stmts[0..4095] * 8:  [kind, target, expr, val_expr, body, else_body, lstart, lcnt]
 //   73728..90111: stmt_lists[0..16383]
 //   90112..98303: SPIR-V / PTX emitter scratch (next_id, type ids, reg counters, section lens)
+//   98304..131071: nested block statement ID temp stack (32768 entries)
 
-const i64 GP_KBASE  = 32
-const i64 GP_PBASE  = 512
-const i64 GP_LBASE  = 2560
-const i64 GP_EBASE  = 8192
-const i64 GP_SBASE  = 40960
-const i64 GP_SLBASE = 73728
-const i64 GP_SCR    = 90112
+const i64 GP_KBASE     = 32
+const i64 GP_PBASE     = 512
+const i64 GP_LBASE     = 2560
+const i64 GP_EBASE     = 8192
+const i64 GP_SBASE     = 40960
+const i64 GP_SLBASE    = 73728
+const i64 GP_SCR       = 90112
+const i64 GP_BLK_TMP   = 98304
+const i64 GP_BLK_CAP   = 32768
+const i64 GP_MAX_EXPRS = 4096
+const i64 GP_MAX_STMTS = 4096
+const i64 GP_MAX_SLIST = 16384
 
 private i64 gpu_pk(*ctx.Ctx c) {
     i64 p = c.g_pool[7]
@@ -141,6 +147,9 @@ private i64  gpu_bytes(i64 s) {
 
 private i64 gpu_add_expr(*ctx.Ctx c, i64 kind, i64 ty, i64 a, i64 b, i64 op) {
     i64 id = c.g_pool[3]
+    if id >= GP_MAX_EXPRS {
+        ctx.fail_at(c, c.g_pool[7], "gpu kernel expression pool overflow")
+    }
     c.g_pool[3] = id + 1
     i64 base = GP_EBASE + id * 8
     c.g_pool[base]     = kind
@@ -156,6 +165,9 @@ private i64 gpu_add_expr(*ctx.Ctx c, i64 kind, i64 ty, i64 a, i64 b, i64 op) {
 
 private i64 gpu_add_stmt(*ctx.Ctx c, i64 kind, i64 tgt, i64 expr, i64 vexpr, i64 body) {
     i64 id = c.g_pool[4]
+    if id >= GP_MAX_STMTS {
+        ctx.fail_at(c, c.g_pool[7], "gpu kernel statement pool overflow")
+    }
     c.g_pool[4] = id + 1
     i64 base = GP_SBASE + id * 8
     c.g_pool[base]     = kind
@@ -399,25 +411,30 @@ private i64 gpu_parse_prec(*ctx.Ctx c, i64 min_p, i64 hint) {
 private i64 gpu_parse_block(*ctx.Ctx c) {
     gpu_expect(c, ctx.TK_LBRACE)
     gpu_skip_nl(c)
-    // Collect nested block statement IDs in g_pool[110000 + depth*64].
-    i64 depth = c.g_pool[8]
-    c.g_pool[8] = depth + 1
-    i64 tmp_base = 110000 + depth * 64
+    // Collect nested block statement IDs on a contiguous stack in g_pool[GP_BLK_TMP..].
+    i64 sp = c.g_pool[9]
     i64 cnt = 0
     while gpu_pk(c) != ctx.TK_RBRACE and gpu_pk(c) != ctx.TK_EOF {
         i64 s = gpu_parse_stmt(c)
-        if s > 0 and cnt < 64 {
-            c.g_pool[tmp_base + cnt] = s
+        if s > 0 {
+            if sp + cnt >= GP_BLK_CAP {
+                ctx.fail_at(c, c.g_pool[7], "gpu kernel block statement buffer overflow")
+            }
+            c.g_pool[GP_BLK_TMP + sp + cnt] = s
             cnt += 1
+            c.g_pool[9] = sp + cnt
         }
         gpu_skip_nl(c)
     }
     gpu_expect(c, ctx.TK_RBRACE)
-    c.g_pool[8] = depth
+    c.g_pool[9] = sp
     i64 ls = c.g_pool[5]
+    if ls + cnt > GP_MAX_SLIST {
+        ctx.fail_at(c, c.g_pool[7], "gpu kernel statement list overflow")
+    }
     c.g_pool[5] = ls + cnt
     for i in 0..<cnt {
-        c.g_pool[GP_SLBASE + ls + i] = c.g_pool[tmp_base + i]
+        c.g_pool[GP_SLBASE + ls + i] = c.g_pool[GP_BLK_TMP + sp + i]
     }
     i64 bid = gpu_add_stmt(c, GST_BLOCK, 0, 0, 0, 0)
     c.g_pool[GP_SBASE + bid * 8 + 6] = ls
@@ -478,6 +495,9 @@ private i64 gpu_parse_stmt(*ctx.Ctx c) {
         i64 ince   = gpu_add_expr(c, GE_BINARY, vty, vref, one, GB_ADD)
         i64 s_inc  = gpu_add_stmt(c, GST_ASSIGN, lid, ince, 0, 0)
         i64 ls1 = c.g_pool[5]
+        if ls1 + 4 > GP_MAX_SLIST {
+            ctx.fail_at(c, c.g_pool[7], "gpu kernel statement list overflow")
+        }
         c.g_pool[5] = ls1 + 2
         c.g_pool[GP_SLBASE + ls1]     = inner
         c.g_pool[GP_SLBASE + ls1 + 1] = s_inc
@@ -582,7 +602,8 @@ private gpu_parse_all_kernels(*ctx.Ctx c) {
     c.g_pool[4] = 1 // scnt (reserve 0)
     c.g_pool[5] = 0 // slcnt
     c.g_pool[7] = 0 // pos
-    c.g_pool[8] = 0 // block depth
+    c.g_pool[8] = 0 // unused
+    c.g_pool[9] = 0 // block temp stack pointer
 
     while gpu_pk(c) != ctx.TK_EOF {
         gpu_skip_nl(c)

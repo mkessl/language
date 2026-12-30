@@ -279,6 +279,39 @@ for bck in spirv msl ptx wgsl; do
 done
 if [ "$(od -An -tx4 -N4 "$TMP/gpumath.spirv" | tr -d ' \n')" = "07230203" ]; then ok "GPU math intrinsics 4/4 backends (GLSL.std.450 + MSL/PTX/WGSL)"; else bad "GPU math SPIR-V"; fi
 
+python3 - "$TMP/gpularge.lang" << 'PYEOF'
+import sys
+lines = [
+    "import gpu",
+    "gpu bigblock([]u32 dst, u32 n) {",
+    "    u32 i = gpu.global_id_x()",
+    "    if i < n {",
+    "        u32 acc = u32(0)",
+]
+for k in range(1, 110):
+    lines.append(f"        acc = acc + u32({k})")
+    if k == 40:
+        lines.append("        if i == u32(0) {")
+        for m in range(1, 12):
+            lines.append(f"            acc = acc + u32({m})")
+        lines.append("        }")
+lines.append("        acc = acc + u32(7777)")
+lines.append("        dst[i] = acc")
+lines.append("    }")
+lines.append("}")
+with open(sys.argv[1], "w") as f:
+    f.write("\n".join(lines) + "\n")
+PYEOF
+for bck in spirv msl ptx wgsl; do
+    "$LANG" gpu "$TMP/gpularge.lang" --backend "$bck" -o "$TMP/gpularge.$bck" >/dev/null
+    test -s "$TMP/gpularge.$bck"
+done
+if [ "$(od -An -tx4 -N4 "$TMP/gpularge.spirv" | tr -d ' \n')" = "07230203" ] && grep -q "7777" "$TMP/gpularge.wgsl" && grep -q "7777" "$TMP/gpularge.msl" && grep -q "7777" "$TMP/gpularge.ptx"; then
+    ok "GPU large block (>110 statements + nested block) emitted without truncation"
+else
+    bad "GPU large block truncated past 64 statements"
+fi
+
 printf "_start:\n    mov rax, 60\n    mov rdi, 42\n    syscall\n" > "$TMP/e42.asm"
 "$LANG" asm "$TMP/e42.asm" -o "$TMP/e42" >/dev/null
 set +e; "$TMP/e42"; ec=$?; set -e
