@@ -255,6 +255,11 @@ expect_fail "bool_add"      'main() { bool b = true + false }'
 expect_fail "float_bit_and" 'main() { f64 x = 1.5 & 1.0 }'
 expect_fail "float_mod"     'main() { f64 x = 1.5 % 1.0 }'
 expect_fail "float_wrap"    'main() { f64 x = 1.5 +% 1.0 }'
+expect_fail "neg_ascii"     'main() { ascii s = -"a" }'
+expect_fail "neg_bool"      'main() { bool b = -true }'
+expect_fail "not_int"       'main() { bool b = !42 }'
+expect_fail "bitnot_float"  'main() { f64 x = ~1.5 }'
+expect_fail "bitnot_bool"   'main() { bool b = ~true }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e

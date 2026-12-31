@@ -1522,17 +1522,25 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
 private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
     i64 k = decl.ld_peek(c)
     if k == ctx.TK_MINUS {
+        i64 op_tok = c.pos
         c.pos += 1
         i64 v = low_unary(c, exp_ty)
         i64 ty = c.g_pool[decl.LS_EXPR_TY]
+        if !types.ty_is_num(c, types.ty_unwrap(c, ty)) {
+            ctx.fail_at(c, op_tok, "unary '-' requires numeric operand")
+        }
         i64 dst = ir.ir_new_val(c)
         ir.ir_emit(c, ir.OP_NEG, dst, ty, v, -1)
         c.g_pool[decl.LS_IS_LVAL] = 0
         return dst
     }
     if k == ctx.TK_BANG {
+        i64 op_tok = c.pos
         c.pos += 1
         i64 v = low_unary(c, types.T_BOOL)
+        if types.ty_unwrap(c, c.g_pool[decl.LS_EXPR_TY]) != types.T_BOOL {
+            ctx.fail_at(c, op_tok, "logical '!' requires bool operand")
+        }
         i64 dst = ir.ir_new_val(c)
         ir.ir_emit(c, ir.OP_NOT, dst, types.T_BOOL, v, -1)
         c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
@@ -1540,9 +1548,13 @@ private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
         return dst
     }
     if k == ctx.TK_TILDE {
+        i64 op_tok = c.pos
         c.pos += 1
         i64 v = low_unary(c, exp_ty)
         i64 ty = c.g_pool[decl.LS_EXPR_TY]
+        if !types.ty_is_int(c, types.ty_unwrap(c, ty)) {
+            ctx.fail_at(c, op_tok, "bitwise '~' requires integer operand")
+        }
         i64 dst = ir.ir_new_val(c)
         ir.ir_emit(c, ir.OP_BITNOT, dst, ty, v, -1)
         c.g_pool[decl.LS_IS_LVAL] = 0
