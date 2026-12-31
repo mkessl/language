@@ -1702,6 +1702,10 @@ private i64 low_do_cmp(*ctx.Ctx c, i64 lhs, i64 k) {
 }
 
 private i64 low_do_logic(*ctx.Ctx c, i64 lhs, bool is_and) {
+    i64 op_tok = c.pos
+    if types.ty_unwrap(c, c.g_pool[decl.LS_EXPR_TY]) != types.T_BOOL {
+        ctx.fail_at(c, op_tok, "logical operator requires bool operands")
+    }
     c.pos += 1
     decl.ld_skip_nl(c)
     i64 res_p = ir.ir_alloca(c, types.T_BOOL)
@@ -1717,6 +1721,9 @@ private i64 low_do_logic(*ctx.Ctx c, i64 lhs, bool is_and) {
     i64 np = 2
     if is_and { np = 3 }
     i64 rhs = low_prec(c, types.T_BOOL, np)
+    if types.ty_unwrap(c, c.g_pool[decl.LS_EXPR_TY]) != types.T_BOOL {
+        ctx.fail_at(c, op_tok, "logical operator requires bool operands")
+    }
     ir.ir_store(c, types.T_BOOL, res_p, rhs, 0)
     ir.ir_label(c, l_end)
     c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
