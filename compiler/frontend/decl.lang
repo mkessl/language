@@ -596,6 +596,11 @@ ld_parse_struct_body(*ctx.Ctx c, i64 st_id) {
         if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected struct field name") }
         i64 nt = c.pos
         c.pos += 1
+        for j in 0..<fcnt {
+            if ctx.span_eq(c, c.g_pool[tmp_base + j * 4], c.g_pool[tmp_base + j * 4 + 1], c.tk_off[nt], c.tk_len[nt]) {
+                ctx.fail_at(c, nt, "duplicate struct field name")
+            }
+        }
         c.g_pool[tmp_base + fcnt * 4]     = c.tk_off[nt]
         c.g_pool[tmp_base + fcnt * 4 + 1] = c.tk_len[nt]
         c.g_pool[tmp_base + fcnt * 4 + 2] = fty
@@ -630,6 +635,11 @@ ld_parse_union_body(*ctx.Ctx c, i64 un_id) {
         if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected union variant name") }
         i64 nt = c.pos
         c.pos += 1
+        for j in 0..<vcnt {
+            if ctx.span_eq(c, c.g_pool[tmp_base + j * 4], c.g_pool[tmp_base + j * 4 + 1], c.tk_off[nt], c.tk_len[nt]) {
+                ctx.fail_at(c, nt, "duplicate union variant name")
+            }
+        }
         i64 pty = types.T_VOID
         if ld_peek(c) != ctx.TK_NL and ld_peek(c) != ctx.TK_RBRACE and ld_peek(c) != ctx.TK_COMMA {
             pty = ld_parse_type(c)
@@ -668,6 +678,13 @@ private ld_parse_fn_params(*ctx.Ctx c, i64 fid) {
         if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected parameter name") }
         i64 nt = c.pos
         c.pos += 1
+        if !ctx.tok_is_str(c, nt, "_") {
+            for j in 0..<pcnt {
+                if ctx.span_eq(c, c.g_pool[tmp_base + j * 4], c.g_pool[tmp_base + j * 4 + 1], c.tk_off[nt], c.tk_len[nt]) {
+                    ctx.fail_at(c, nt, "duplicate function parameter name")
+                }
+            }
+        }
         c.g_pool[tmp_base + pcnt * 4]     = c.tk_off[nt]
         c.g_pool[tmp_base + pcnt * 4 + 1] = c.tk_len[nt]
         c.g_pool[tmp_base + pcnt * 4 + 2] = pty
@@ -996,8 +1013,15 @@ ld_pass1_decls(*ctx.Ctx c) {
             while c.pos < c.tk_cnt {
                 ld_skip_nl(c)
                 if ld_peek(c) == ctx.TK_RBRACE { break }
+                if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected enum variant name") }
                 i64 vt = c.pos
                 c.pos += 1
+                for j in 0..<vc {
+                    i64 pvb = types.TB_EV_BASE + (vs + j) * 4
+                    if ctx.span_eq(c, c.ty_buf[pvb], c.ty_buf[pvb + 1], c.tk_off[vt], c.tk_len[vt]) {
+                        ctx.fail_at(c, vt, "duplicate enum variant name")
+                    }
+                }
                 if ld_peek(c) == ctx.TK_ASSIGN {
                     c.pos += 1
                     next_val = ld_eval_const_int(c)

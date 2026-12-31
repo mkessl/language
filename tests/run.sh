@@ -289,6 +289,17 @@ expect_fail "coerce_ptr"    'main() { f64 y = 1.0
 *i64 p = &y }'
 expect_fail "coerce_dist"   'type Meters = i64
 main() { Meters m = 42 }'
+expect_fail "dup_field"     'struct P { i64 x
+i64 x }
+main() {}'
+expect_fail "dup_enum_var"  'enum E { A
+A }
+main() {}'
+expect_fail "dup_union_var" 'union U { A i64
+A f64 }
+main() {}'
+expect_fail "dup_fn_param"  'i64 f(i64 x, i64 x) { return x }
+main() {}'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
