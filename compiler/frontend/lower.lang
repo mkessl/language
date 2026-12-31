@@ -369,8 +369,12 @@ private i64 low_builtin_print(*ctx.Ctx c, bool with_nl) {
 }
 
 private i64 low_builtin_assert(*ctx.Ctx c) {
+    i64 atok = c.pos
     decl.ld_expect(c, ctx.TK_LPAREN)
     i64 cond = low_expr(c, types.T_BOOL)
+    if types.ty_unwrap(c, c.g_pool[decl.LS_EXPR_TY]) != types.T_BOOL {
+        ctx.fail_at(c, atok, "assert condition must be bool")
+    }
     decl.ld_expect(c, ctx.TK_RPAREN)
     i64 l_ok = ir.ir_new_lbl(c)
     i64 l_fail = ir.ir_new_lbl(c)
@@ -2287,6 +2291,7 @@ private low_stmt(*ctx.Ctx c) {
         return
     }
     if k == ctx.TK_RETURN {
+        i64 rtok = c.pos
         if c.g_pool[decl.LS_IN_DEFER] != 0 {
             ctx.fail_cur(c, "'return' is not allowed inside defer")
         }
@@ -2299,10 +2304,15 @@ private low_stmt(*ctx.Ctx c) {
             if types.ty_kind(c, rty) == types.TYK_RESULT and types.ty_elem(c, rty) == types.T_VOID {
                 i64 z = ir.ir_const_i(c, types.T_I64, 0)
                 ir.ir_store(c, types.T_I64, sret, z, 0)
+            } elif rty != types.T_VOID {
+                ctx.fail_at(c, rtok, "non-void function must return a value")
             }
             low_emit_defers(c, 0)
             ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
             return
+        }
+        if rty == types.T_VOID {
+            ctx.fail_at(c, rtok, "void function cannot return a value")
         }
         i64 rv = low_expr(c, rty)
         i64 sty = c.g_pool[decl.LS_EXPR_TY]

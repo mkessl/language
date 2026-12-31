@@ -272,6 +272,11 @@ bool eq = a == b }'
 expect_fail "cmp_bool_ord"  'main() { bool b = true < false }'
 expect_fail "cmp_opt_ord"   'main() { ?i64 x = none
 bool b = x < none }'
+expect_fail "assert_int"    'main() { assert(1) }'
+expect_fail "ret_missing"   'i64 f() { return }
+main() { println(f()) }'
+expect_fail "ret_in_void"   'f() { return 42 }
+main() { f() }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
