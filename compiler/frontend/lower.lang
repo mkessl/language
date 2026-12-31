@@ -1658,6 +1658,7 @@ private i64 low_do_coalesce(*ctx.Ctx c, i64 lhs) {
 }
 
 private i64 low_do_cmp(*ctx.Ctx c, i64 lhs, i64 k) {
+    i64 op_tok = c.pos
     i64 cop = ir.CMP_EQ
     if k == ctx.TK_NE   { cop = ir.CMP_NE }
     elif k == ctx.TK_LT { cop = ir.CMP_LT }
@@ -1673,6 +1674,9 @@ private i64 low_do_cmp(*ctx.Ctx c, i64 lhs, i64 k) {
     c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
 
     if types.ty_kind(c, lty) == types.TYK_OPT and rty == types.T_NONE {
+        if cop != ir.CMP_EQ and cop != ir.CMP_NE {
+            ctx.fail_at(c, op_tok, "ordering comparison not supported for optional")
+        }
         i64 tag = ir.ir_load(c, types.T_I64, lhs, 0)
         i64 z = ir.ir_const_i(c, types.T_I64, 0)
         i64 dst = ir.ir_new_val(c)
@@ -1681,6 +1685,9 @@ private i64 low_do_cmp(*ctx.Ctx c, i64 lhs, i64 k) {
         return dst
     }
     if (lty == types.T_ASCII or lty == types.T_UTF32) and (cop == ir.CMP_EQ or cop == ir.CMP_NE) {
+        if rty != lty {
+            ctx.fail_at(c, op_tok, "cannot compare string with incompatible type")
+        }
         i64 eqv = ir.ir_new_val(c)
         i64 esz = 1
         if lty == types.T_UTF32 { esz = 4 }
@@ -1695,8 +1702,19 @@ private i64 low_do_cmp(*ctx.Ctx c, i64 lhs, i64 k) {
     }
 
     rhs = low_coerce(c, rhs, rty, lty)
+    i64 ulty = types.ty_unwrap(c, lty)
+    i64 uk = types.ty_kind(c, ulty)
+    if cop == ir.CMP_EQ or cop == ir.CMP_NE {
+        if !types.ty_is_num(c, ulty) and uk != types.TYK_BOOL and uk != types.TYK_ENUM and uk != types.TYK_PTR {
+            ctx.fail_at(c, op_tok, "equality comparison not supported for this type")
+        }
+    } else {
+        if !types.ty_is_num(c, ulty) and uk != types.TYK_PTR {
+            ctx.fail_at(c, op_tok, "ordering comparison requires numeric or pointer operands")
+        }
+    }
     i64 dst = ir.ir_new_val(c)
-    i64 idx = ir.ir_emit(c, ir.OP_CMP, dst, types.ty_unwrap(c, lty), lhs, rhs)
+    i64 idx = ir.ir_emit(c, ir.OP_CMP, dst, ulty, lhs, rhs)
     c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = cop
     return dst
 }

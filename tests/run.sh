@@ -263,6 +263,15 @@ expect_fail "bitnot_bool"   'main() { bool b = ~true }'
 expect_fail "and_int_lhs"   'main() { bool b = 1 and true }'
 expect_fail "and_int_rhs"   'main() { bool b = true and 2 }'
 expect_fail "or_ascii"      'main() { bool b = "a" or "b" }'
+expect_fail "cmp_str_int"   'main() { bool b = "a" == 1 }'
+expect_fail "cmp_str_ord"   'main() { bool b = "a" < "b" }'
+expect_fail "cmp_struct_eq" 'struct P { i64 x }
+main() { P a = P { x = 1 }
+P b = P { x = 1 }
+bool eq = a == b }'
+expect_fail "cmp_bool_ord"  'main() { bool b = true < false }'
+expect_fail "cmp_opt_ord"   'main() { ?i64 x = none
+bool b = x < none }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
