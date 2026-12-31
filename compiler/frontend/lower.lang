@@ -234,6 +234,7 @@ private i64 low_coerce(*ctx.Ctx c, i64 val, i64 src_ty, i64 dst_ty) {
         c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = src_ty
         return dst
     }
+    ctx.fail_cur(c, "type error: incompatible types")
     return val
 }
 

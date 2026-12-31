@@ -277,6 +277,18 @@ expect_fail "ret_missing"   'i64 f() { return }
 main() { println(f()) }'
 expect_fail "ret_in_void"   'f() { return 42 }
 main() { f() }'
+expect_fail "coerce_str_i"  'main() { i64 x = "hello" }'
+expect_fail "coerce_i_str"  'main() { ascii s = 42 }'
+expect_fail "coerce_f_i"    'main() { i64 x = 3.14 }'
+expect_fail "coerce_i_f"    'main() { f64 x = 42 }'
+expect_fail "coerce_arrlen" 'main() { [3]i64 a = [1, 2] }'
+expect_fail "coerce_struct" 'struct A { i64 x }
+struct B { i64 x }
+main() { A a = B { x = 1 } }'
+expect_fail "coerce_ptr"    'main() { f64 y = 1.0
+*i64 p = &y }'
+expect_fail "coerce_dist"   'type Meters = i64
+main() { Meters m = 42 }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
