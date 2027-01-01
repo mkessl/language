@@ -692,6 +692,7 @@ i64 parse_f64_bits(*Ctx c, i64 off, i64 len) {
     i64 i = off
     i64 end = off + len
     i64 int_p = 0
+    i64 extra_pow10 = 0
     i64 frac_p = 0
     i64 frac_div = 1
     bool in_frac = false
@@ -705,9 +706,13 @@ i64 parse_f64_bits(*Ctx c, i64 off, i64 len) {
         } elif ch >= 48 and ch <= 57 {
             i64 d = ch - 48
             if !in_frac {
-                int_p = int_p * 10 + d
+                if int_p < 900000000000000000 {
+                    int_p = int_p * 10 + d
+                } else {
+                    extra_pow10 += 1
+                }
             } else {
-                if frac_div < 1000000000000000 {
+                if extra_pow10 == 0 and frac_div < 1000000000000000 {
                     frac_p = frac_p * 10 + d
                     frac_div = frac_div * 10
                 }
@@ -718,7 +723,7 @@ i64 parse_f64_bits(*Ctx c, i64 off, i64 len) {
         }
     }
     if int_p == 0 and frac_p == 0 { return 0 }
-    // Convert (int_p + frac_p / frac_div) into 53-bit significand + exponent
+    // Convert (int_p + frac_p / frac_div) * 10^extra_pow10 into 53-bit significand + exponent
     i64 exp = 0
     i64 mant = 0
     if int_p > 0 {
@@ -729,20 +734,30 @@ i64 parse_f64_bits(*Ctx c, i64 off, i64 len) {
             msb += 1
         }
         exp = msb
-        i64 rem_bits = 52 - msb
-        mant = int_p << rem_bits
-        i64 fp = frac_p
-        i64 b = rem_bits - 1
-        while b >= 0 {
-            fp = fp * 2
-            if fp >= frac_div {
-                mant = mant | (1 << b)
-                fp = fp - frac_div
+        if msb <= 52 {
+            i64 rem_bits = 52 - msb
+            mant = int_p << rem_bits
+            i64 fp = frac_p
+            i64 b = rem_bits - 1
+            while b >= 0 {
+                fp = fp * 2
+                if fp >= frac_div {
+                    mant = mant | (1 << b)
+                    fp = fp - frac_div
+                }
+                b -= 1
             }
-            b -= 1
+            // Round to nearest
+            if fp * 2 >= frac_div { mant += 1 }
+        } else {
+            i64 sh = msb - 52
+            mant = int_p >> sh
+            i64 low = int_p & ((1 << sh) - 1)
+            i64 half = 1 << (sh - 1)
+            if low > half or (low == half and (frac_p > 0 or (mant & 1) != 0)) {
+                mant += 1
+            }
         }
-        // Round to nearest
-        if fp * 2 >= frac_div { mant += 1 }
     } else {
         i64 fp = frac_p
         exp = -1
@@ -767,7 +782,32 @@ i64 parse_f64_bits(*Ctx c, i64 off, i64 len) {
         mant = mant >> 1
         exp += 1
     }
+    while extra_pow10 > 0 {
+        i64 prod = mant * 5
+        exp += 1
+        i64 sh = 0
+        i64 tmp = prod
+        while tmp >= (1 << 53) {
+            tmp = tmp >> 1
+            sh += 1
+        }
+        exp += sh
+        mant = tmp
+        if sh > 0 {
+            i64 low = prod & ((1 << sh) - 1)
+            i64 half = 1 << (sh - 1)
+            if low > half or (low == half and (mant & 1) != 0) {
+                mant += 1
+            }
+        }
+        if mant >= (1 << 53) {
+            mant = mant >> 1
+            exp += 1
+        }
+        extra_pow10 -= 1
+    }
     i64 biased = exp + 1023
+    if biased >= 2047 { return 2047 << 52 }
     return (biased << 52) | (mant & 0xFFFFFFFFFFFFF)
 }
 

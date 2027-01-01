@@ -498,10 +498,25 @@ private i64 lex_chunk(*ctx.Ctx c, i64 start_off, i64 limit, i64 end_off, i64 mod
             i64 so = i
             i += 1
             while i < end_off and i64(src[i]) != 34 {
-                if i64(src[i]) == 92 { i += 1 }
+                i64 sc = i64(src[i])
+                if sc == 10 or sc == 13 {
+                    c.tk_cnt = t
+                    ctx.fail_off(c, mod_id, so, "unterminated string literal")
+                }
+                if sc == 92 {
+                    i += 1
+                    if i >= end_off or i64(src[i]) == 10 or i64(src[i]) == 13 {
+                        c.tk_cnt = t
+                        ctx.fail_off(c, mod_id, so, "unterminated string escape")
+                    }
+                }
                 i += 1
             }
-            if i < end_off { i += 1 }
+            if i >= end_off or i64(src[i]) != 34 {
+                c.tk_cnt = t
+                ctx.fail_off(c, mod_id, so, "unterminated string literal")
+            }
+            i += 1
             c.tk_kind[t] = ctx.TK_STR
             c.tk_off[t]  = so
             c.tk_len[t]  = i - so

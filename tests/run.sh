@@ -175,6 +175,21 @@ EOF
 esc_out="$("$TMP/escape_ok_bin")"
 if [ "$esc_out" = "escape_ok" ]; then ok "returning valid local ascii, heap slices, and pointers"; else bad "escape_ok test failed: $esc_out"; fi
 
+cat > "$TMP/big_float.lang" << 'EOF'
+main() {
+    f64 a = 10000000000000000.0
+    f64 b = 9007199254740992.0
+    f64 c = 10000000000000000000.0
+    assert(a / 100000000.0 == 100000000.0)
+    assert(b / 1048576.0 == 8589934592.0)
+    assert(c / a == 1000.0)
+    println("big_float_ok")
+}
+EOF
+"$LANG" build "$TMP/big_float.lang" -o "$TMP/big_float_bin" >/dev/null
+bf_out="$("$TMP/big_float_bin")"
+if [ "$bf_out" = "big_float_ok" ]; then ok "large float literals (>= 2^53) in parse_f64_bits"; else bad "big_float test failed: $bf_out"; fi
+
 echo "=== 2. Runtime Traps ==="
 expect_trap() {
     name="$1"; src="$2"
@@ -445,6 +460,10 @@ expect_fail "dup_tparam"    'struct Box<T, T> { T x }
 main() {}'
 expect_fail "bad_const"     'const i64 K
 main() {}'
+expect_fail "str_unterm_nl" 'main() { ascii s = "hello
+}'
+expect_fail "str_unterm_ef" 'main() { ascii s = "hello'
+expect_fail "str_trail_esc" 'main() { ascii s = "hello\'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
@@ -759,6 +778,11 @@ EOF
     if [ "$wasi_fs_out" = "wasi_fs_ok" ]; then ok "WASM64 WASI fs.write_file/fs.read_file round-trip"; else bad "WASM64 WASI fs round-trip mismatch: $wasi_fs_out"; fi
 fi
 if "$LANG" check "$ROOT/compiler/main.lang" >/dev/null; then ok "fast lang check (compiler/main.lang)"; else bad "lang check failed"; fi
+set +e
+"$LANG" check "$ROOT/examples/hello.lang" --unknown-flag >/dev/null 2>&1; rc_uf=$?
+"$LANG" build "$ROOT/examples/hello.lang" -o >/dev/null 2>&1; rc_mo=$?
+set -e
+if [ "$rc_uf" -ne 0 ] && [ "$rc_uf" -lt 128 ] && [ "$rc_mo" -ne 0 ] && [ "$rc_mo" -lt 128 ]; then ok "rejects unknown CLI flags and missing option arguments"; else bad "CLI flag validation failed (uf=$rc_uf mo=$rc_mo)"; fi
 "$LANG" run "$ROOT/examples/wc.lang" -- "$ROOT/README.md" > "$TMP/run_wc.out"
 if cmp -s "$TMP/examples_wc_lang.c.out" "$TMP/run_wc.out"; then ok "lang run -- CLI args (examples/wc.lang)"; else bad "lang run -- wc mismatch"; fi
 cat > "$TMP/run_args.lang" << 'EOF'

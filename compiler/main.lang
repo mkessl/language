@@ -270,19 +270,24 @@ main() {
             run_arg_start = ai + 1
             break
         }
-        if fl == "-o" and ai + 1 < argc {
+        if fl == "-o" {
+            if ai + 1 >= argc { ctx.fail("missing argument after -o") }
             ai += 1
             out_path = os.arg(&arena, ai)
-        } elif fl == "--asm" and ai + 1 < argc {
+        } elif fl == "--asm" {
+            if ai + 1 >= argc { ctx.fail("missing argument after --asm") }
             ai += 1
             asm_path = os.arg(&arena, ai)
-        } elif fl == "--check" and ai + 1 < argc {
+        } elif fl == "--check" {
+            if ai + 1 >= argc { ctx.fail("missing argument after --check") }
             ai += 1
             check_path = os.arg(&arena, ai)
-        } elif fl == "--backend" and ai + 1 < argc {
+        } elif fl == "--backend" {
+            if ai + 1 >= argc { ctx.fail("missing argument after --backend") }
             ai += 1
             gpu_backend = os.arg(&arena, ai)
-        } elif fl == "--target" and ai + 1 < argc {
+        } elif fl == "--target" {
+            if ai + 1 >= argc { ctx.fail("missing argument after --target") }
             ai += 1
             ascii ts = os.arg(&arena, ai)
             if !parse_target(&c, ts) { ctx.fail("invalid --target") }
@@ -298,6 +303,8 @@ main() {
             c.fast_mode = 1
         } elif fl == "-O2" {
             c.fast_mode = 0
+        } else {
+            ctx.fail("unknown command-line option")
         }
         ai += 1
     }
