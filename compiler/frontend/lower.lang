@@ -1985,6 +1985,7 @@ private low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
 }
 
 private low_switch(*ctx.Ctx c) {
+    i64 sw_tok = c.pos
     c.pos += 1
     i64 scrut = low_expr(c, -1)
     i64 sty = c.g_pool[decl.LS_EXPR_TY]
@@ -1993,6 +1994,9 @@ private low_switch(*ctx.Ctx c) {
         return
     }
     i64 sk = types.ty_kind(c, sty)
+    if sk != types.TYK_OPT and sk != types.TYK_RESULT and sk != types.TYK_ENUM and sk != types.TYK_UNION {
+        ctx.fail_at(c, sw_tok, "switch requires integer, enum, union, ?T, or T!E")
+    }
     decl.ld_skip_nl(c)
     decl.ld_expect(c, ctx.TK_LBRACE)
 
@@ -2001,14 +2005,16 @@ private low_switch(*ctx.Ctx c) {
         tag_val = ir.ir_load(c, types.T_I64, scrut, 0)
     }
     i64 l_end = ir.ir_new_lbl(c)
+    i64 sw_base = c.g_pool[decl.LS_SW_SP]
     i64 arm_cnt = 0
-    i64 seen_mask = 0
 
     while c.pos < c.tk_cnt {
         decl.ld_skip_nl(c)
         if decl.ld_peek(c) == ctx.TK_RBRACE { break }
 
+        i64 arm_tok = c.pos
         i64 want_tag = 0
+        i64 arm_key = 0
         i64 bind_tk = -1
         i64 bind_ty = types.T_VOID
 
@@ -2016,10 +2022,13 @@ private low_switch(*ctx.Ctx c) {
             if decl.ld_peek(c) == ctx.TK_NONE {
                 c.pos += 1
                 want_tag = 0
+                arm_key = 0
             } elif decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "some") {
                 c.pos += 1
                 want_tag = 1
+                arm_key = 1
                 decl.ld_expect(c, ctx.TK_LPAREN)
+                if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected binding name in switch arm") }
                 bind_tk = c.pos
                 c.pos += 1
                 decl.ld_expect(c, ctx.TK_RPAREN)
@@ -2031,8 +2040,13 @@ private low_switch(*ctx.Ctx c) {
             if decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "ok") {
                 c.pos += 1
                 want_tag = 0
+                arm_key = 0
                 if decl.ld_peek(c) == ctx.TK_LPAREN {
+                    if types.ty_elem(c, sty) == types.T_VOID {
+                        ctx.fail_cur(c, "void result 'ok' arm cannot bind a value")
+                    }
                     c.pos += 1
+                    if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected binding name in switch arm") }
                     bind_tk = c.pos
                     c.pos += 1
                     decl.ld_expect(c, ctx.TK_RPAREN)
@@ -2041,7 +2055,9 @@ private low_switch(*ctx.Ctx c) {
             } elif decl.ld_peek(c) == ctx.TK_IDENT and ctx.tok_is_str(c, c.pos, "err") {
                 c.pos += 1
                 want_tag = 1
+                arm_key = 1
                 decl.ld_expect(c, ctx.TK_LPAREN)
+                if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected binding name in switch arm") }
                 bind_tk = c.pos
                 c.pos += 1
                 decl.ld_expect(c, ctx.TK_RPAREN)
@@ -2051,44 +2067,59 @@ private low_switch(*ctx.Ctx c) {
             }
         } elif sk == types.TYK_ENUM {
             // Enum.Variant
-            decl.ld_parse_type(c)
+            i64 arm_ty = decl.ld_parse_type(c)
+            if arm_ty != sty {
+                ctx.fail_at(c, arm_tok, "switch arm enum type mismatch")
+            }
             decl.ld_expect(c, ctx.TK_DOT)
+            if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected enum variant name in switch") }
             i64 vtk = c.pos
             c.pos += 1
             i64 vi = types.ty_find_enum_var(c, types.ty_elem(c, sty), c.tk_off[vtk], c.tk_len[vtk])
-            if vi < 0 { ctx.fail_cur(c, "unknown enum variant in switch") }
+            if vi < 0 { ctx.fail_at(c, vtk, "unknown enum variant in switch") }
             want_tag = c.ty_buf[types.TB_EV_BASE + vi * 4 + 2]
-        } elif sk == types.TYK_UNION {
+            arm_key = vi
+        } else {
             // Union.Variant or Union<T>.Variant(bind)
-            decl.ld_parse_type(c)
+            i64 arm_ty = decl.ld_parse_type(c)
+            if arm_ty != sty {
+                ctx.fail_at(c, arm_tok, "switch arm union type mismatch")
+            }
             decl.ld_expect(c, ctx.TK_DOT)
+            if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected union variant name in switch") }
             i64 vtk = c.pos
             c.pos += 1
             i64 vi = types.ty_find_union_var(c, types.ty_elem(c, sty), c.tk_off[vtk], c.tk_len[vtk])
-            if vi < 0 { ctx.fail_cur(c, "unknown union variant in switch") }
+            if vi < 0 { ctx.fail_at(c, vtk, "unknown union variant in switch") }
             i64 vb = types.TB_UV_BASE + vi * 4
             want_tag = c.ty_buf[vb + 3]
+            arm_key = vi
             if decl.ld_peek(c) == ctx.TK_LPAREN {
+                if c.ty_buf[vb + 2] == types.T_VOID {
+                    ctx.fail_cur(c, "payload-less union variant cannot bind a value")
+                }
                 c.pos += 1
+                if decl.ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected binding name in switch arm") }
                 bind_tk = c.pos
                 c.pos += 1
                 decl.ld_expect(c, ctx.TK_RPAREN)
                 bind_ty = c.ty_buf[vb + 2]
             }
-        } else {
-            ctx.fail_cur(c, "switch requires integer, enum, union, ?T, or T!E")
         }
 
-        i64 wt = ir.ir_const_i(c, types.T_I64, want_tag)
-        if want_tag >= 0 and want_tag < 63 {
-            i64 bit = 1 << want_tag
-            if (seen_mask & bit) == 0 {
-                seen_mask = seen_mask | bit
-                arm_cnt += 1
+        for prev in 0..<arm_cnt {
+            if c.g_pool[decl.LP_SW_BASE + sw_base + prev] == arm_key {
+                ctx.fail_at(c, arm_tok, "duplicate switch arm")
             }
-        } else {
-            arm_cnt += 1
         }
+        if sw_base + arm_cnt >= 4096 {
+            ctx.fail_at(c, arm_tok, "too many nested switch arms")
+        }
+        c.g_pool[decl.LP_SW_BASE + sw_base + arm_cnt] = arm_key
+        arm_cnt += 1
+        c.g_pool[decl.LS_SW_SP] = sw_base + arm_cnt
+
+        i64 wt = ir.ir_const_i(c, types.T_I64, want_tag)
         i64 eq = ir.ir_new_val(c)
         i64 ci = ir.ir_emit(c, ir.OP_CMP, eq, types.T_I64, tag_val, wt)
         c.ir_buf[ir.IB_IN_BASE + ci * 8 + 6] = ir.CMP_EQ
@@ -2116,6 +2147,7 @@ private low_switch(*ctx.Ctx c) {
         ir.ir_label(c, l_nxt)
     }
     decl.ld_expect(c, ctx.TK_RBRACE)
+    c.g_pool[decl.LS_SW_SP] = sw_base
     if sk == types.TYK_ENUM {
         i64 ecnt = c.ty_buf[types.TB_EN_BASE + types.ty_elem(c, sty) * 8 + 5]
         if arm_cnt < ecnt { ctx.fail_cur(c, "non-exhaustive enum switch") }
@@ -2508,6 +2540,7 @@ private low_one_func(*ctx.Ctx c, i64 fid) {
     c.g_pool[decl.LS_ARG_SP]    = 0
     c.g_pool[decl.LS_DEFER_CNT] = 0
     c.g_pool[decl.LS_IN_DEFER]  = 0
+    c.g_pool[decl.LS_SW_SP]     = 0
     c.g_pool[decl.LS_RET_TY]    = ret_ty
     c.g_pool[decl.LS_SRET_VAL]  = -1
 

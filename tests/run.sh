@@ -392,6 +392,40 @@ A f64 }
 main() {}'
 expect_fail "dup_fn_param"  'i64 f(i64 x, i64 x) { return x }
 main() {}'
+expect_fail "sw_bad_scrut"  'main() { switch "hi" {} }'
+expect_fail "sw_enum_mism"  'enum A { X
+Y }
+enum B { X }
+main() { A a = A.X
+switch a { B.X {}
+A.Y {} } }'
+expect_fail "sw_union_mism" 'union U1 { A
+B i64 }
+union U2 { A }
+main() { U1 u = U1.A
+switch u { U2.A {}
+U1.B(v) {} } }'
+expect_fail "sw_dup_enum"   'enum E { A = 100
+B = 200 }
+main() { E e = E.A
+switch e { E.A {}
+E.A {} } }'
+expect_fail "sw_dup_opt"    'main() { ?i64 x = none
+switch x { none {}
+none {}
+some(v) {} } }'
+expect_fail "sw_void_ok_b"  'enum E { Err }
+!E f() { return E.Err }
+main() { switch f() { ok(v) {}
+err(e) {} } }'
+expect_fail "sw_void_u_b"   'union U { Empty
+Val i64 }
+main() { U u = U.Empty
+switch u { U.Empty(x) {}
+U.Val(v) {} } }'
+expect_fail "sw_bad_bind"   'main() { ?i64 x = none
+switch x { none {}
+some(123) {} } }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e

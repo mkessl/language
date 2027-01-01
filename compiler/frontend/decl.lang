@@ -10,6 +10,7 @@ const i64 LP_LOC_BASE   = 70000
 const i64 LP_LOOP_BASE  = 78000
 const i64 LP_ARG_BASE   = 79000
 const i64 LP_DEFER_BASE = 82000
+const i64 LP_SW_BASE    = 85000
 
 const i64 LS_EXPR_TY   = 80000
 const i64 LS_IS_LVAL   = 80001
@@ -27,6 +28,7 @@ const i64 LS_DEFER_CNT = 80012
 const i64 LS_IN_DEFER  = 80013
 const i64 LS_ESC_LOC   = 80014
 const i64 LS_LVAL_IDX  = 80015
+const i64 LS_SW_SP     = 80016
 
 ld_skip_nl(*ctx.Ctx c) {
     while c.pos < c.tk_cnt and c.tk_kind[c.pos] == ctx.TK_NL { c.pos += 1 }
