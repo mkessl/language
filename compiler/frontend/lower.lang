@@ -58,6 +58,13 @@ private low_pop_scope(*ctx.Ctx c, i64 saved_cnt) {
     c.g_pool[decl.LS_SCOPE] = c.g_pool[decl.LS_SCOPE] - 1
 }
 
+private low_clear_lval(*ctx.Ctx c) {
+    c.g_pool[decl.LS_IS_LVAL]  = 0
+    c.g_pool[decl.LS_LVAL_LOC] = 0
+    c.g_pool[decl.LS_ESC_LOC]  = 0
+    c.g_pool[decl.LS_LVAL_IDX] = -1
+}
+
 private low_emit_defers(*ctx.Ctx c, i64 target_cnt) {
     i64 cur = c.g_pool[decl.LS_DEFER_CNT]
     if cur <= target_cnt { return }
@@ -815,6 +822,8 @@ private i64 low_struct_lit(*ctx.Ctx c, i64 st_ty) {
     }
     decl.ld_expect(c, ctx.TK_RBRACE)
     c.g_pool[decl.LS_EXPR_TY] = st_ty
+    low_clear_lval(c)
+    c.g_pool[decl.LS_LVAL_LOC] = 1
     return ptr
 }
 
@@ -846,6 +855,7 @@ private i64 low_union_ctor(*ctx.Ctx c, i64 un_ty) {
         }
     }
     c.g_pool[decl.LS_EXPR_TY] = un_ty
+    low_clear_lval(c)
     return ptr
 }
 
@@ -853,9 +863,14 @@ private i64 low_cast_expr(*ctx.Ctx c, i64 dst_ty) {
     decl.ld_expect(c, ctx.TK_LPAREN)
     i64 v = low_expr(c, -1)
     i64 src_ty = c.g_pool[decl.LS_EXPR_TY]
+    i64 src_esc = c.g_pool[decl.LS_ESC_LOC]
     decl.ld_expect(c, ctx.TK_RPAREN)
     c.g_pool[decl.LS_EXPR_TY] = dst_ty
-    if src_ty == dst_ty { return v }
+    low_clear_lval(c)
+    if src_ty == dst_ty {
+        c.g_pool[decl.LS_ESC_LOC] = src_esc
+        return v
+    }
     // Special case: u8(ascii_1byte) -> load byte at slice.ptr[0]
     if dst_ty == types.T_U8 and src_ty == types.T_ASCII {
         i64 dptr = ir.ir_load(c, types.ty_ptr(c, types.T_U8), v, 0)
@@ -863,12 +878,16 @@ private i64 low_cast_expr(*ctx.Ctx c, i64 dst_ty) {
     }
     // Special case: ascii([]u8) or []u8(ascii) -> transparent aggregate copy
     if (dst_ty == types.T_ASCII and types.ty_kind(c, src_ty) == types.TYK_SLICE) or (src_ty == types.T_ASCII and types.ty_kind(c, dst_ty) == types.TYK_SLICE) {
+        c.g_pool[decl.LS_ESC_LOC] = src_esc
         return v
     }
     // Distinct cast (e.g. Meters(42) or i64(dist))
     i64 du = types.ty_unwrap(c, dst_ty)
     i64 su = types.ty_unwrap(c, src_ty)
-    if du == su { return v }
+    if du == su {
+        c.g_pool[decl.LS_ESC_LOC] = src_esc
+        return v
+    }
     i64 dst = ir.ir_new_val(c)
     i64 idx = ir.ir_emit(c, ir.OP_CAST, dst, du, v, -1)
     c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = su
@@ -977,6 +996,7 @@ private i64 low_fn_call(*ctx.Ctx c, i64 fid) {
     i64 tfl = c.ir_buf[tfb + 11]
     i64 ret_ty = c.ir_buf[tfb + 4]
     c.g_pool[decl.LS_EXPR_TY] = ret_ty
+    low_clear_lval(c)
 
     // External call (dynamic C FFI or .asm interop)
     if (tfl & 1) != 0 {
@@ -1008,8 +1028,7 @@ private i64 low_fn_call(*ctx.Ctx c, i64 fid) {
 // ===== Primary & Postfix Expressions =====
 
 private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
-    c.g_pool[decl.LS_IS_LVAL]  = 0
-    c.g_pool[decl.LS_LVAL_LOC] = 0
+    low_clear_lval(c)
     c.g_pool[decl.LS_LVAL_PTR] = -1
 
     i64 k = decl.ld_peek(c)
@@ -1123,6 +1142,8 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
             }
         }
         c.g_pool[decl.LS_EXPR_TY] = arr_ty
+        low_clear_lval(c)
+        c.g_pool[decl.LS_LVAL_LOC] = 1
         return ptr
     }
     if k != ctx.TK_IDENT {
@@ -1135,15 +1156,21 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
         if c.tk_len[tk] >= 5 and c.tk_len[tk] <= 7 {
             if ctx.tok_is_str(c, tk, "println") {
                 c.pos += 1
-                return low_builtin_print(c, true)
+                i64 r = low_builtin_print(c, true)
+                low_clear_lval(c)
+                return r
             }
             if ctx.tok_is_str(c, tk, "print") {
                 c.pos += 1
-                return low_builtin_print(c, false)
+                i64 r = low_builtin_print(c, false)
+                low_clear_lval(c)
+                return r
             }
             if ctx.tok_is_str(c, tk, "assert") {
                 c.pos += 1
-                return low_builtin_assert(c)
+                i64 r = low_builtin_assert(c)
+                low_clear_lval(c)
+                return r
             }
         }
     }
@@ -1155,7 +1182,9 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
             if ctx.tok_is_str(c, tk, "mem") or ctx.tok_is_str(c, tk, "fs") or ctx.tok_is_str(c, tk, "os") or ctx.tok_is_str(c, tk, "time") or ctx.tok_is_str(c, tk, "sync") or ctx.tok_is_str(c, tk, "math") {
                 i64 fn_tk = c.pos + 2
                 c.pos += 3
-                return low_builtin_mod_call(c, tk, fn_tk)
+                i64 r = low_builtin_mod_call(c, tk, fn_tk)
+                low_clear_lval(c)
+                return r
             }
         }
     }
@@ -1187,6 +1216,8 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
         c.g_pool[decl.LS_IS_LVAL]  = 1
         c.g_pool[decl.LS_LVAL_LOC] = 1
         c.g_pool[decl.LS_LVAL_PTR] = lptr
+        c.g_pool[decl.LS_ESC_LOC]  = c.g_pool[lb + 5]
+        c.g_pool[decl.LS_LVAL_IDX] = li
         if types.ty_is_agg(c, lty) { return lptr }
         return ir.ir_load(c, lty, lptr, 0)
     }
@@ -1302,7 +1333,7 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
             i64 tk = types.ty_kind(c, ty)
             // .len on slice / ascii / utf32 / array
             if c.tk_len[ftk] == 3 and ctx.tok_is_str(c, ftk, "len") {
-                c.g_pool[decl.LS_IS_LVAL] = 0
+                low_clear_lval(c)
                 if tk == types.TYK_ARRAY {
                     c.g_pool[decl.LS_EXPR_TY] = types.T_U64
                     val = ir.ir_const_i(c, types.T_U64, types.ty_ext1(c, ty))
@@ -1320,6 +1351,8 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
                 }
             }
             // Auto-deref *Struct
+            i64 prev_loc = c.g_pool[decl.LS_LVAL_LOC]
+            i64 prev_esc = c.g_pool[decl.LS_ESC_LOC]
             i64 base_ptr = val
             i64 st_ty = ty
             bool was_ptr = false
@@ -1336,9 +1369,12 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
             i64 fty = c.ty_buf[fb + 2]
             i64 foff = c.ty_buf[fb + 3]
             i64 fptr = ir.ir_ptr_off(c, types.ty_ptr(c, fty), base_ptr, foff)
-            c.g_pool[decl.LS_EXPR_TY] = fty
-            c.g_pool[decl.LS_IS_LVAL] = 1
-            if was_ptr { c.g_pool[decl.LS_LVAL_LOC] = 0 }
+            c.g_pool[decl.LS_EXPR_TY]  = fty
+            c.g_pool[decl.LS_IS_LVAL]  = 1
+            c.g_pool[decl.LS_ESC_LOC]  = 0
+            c.g_pool[decl.LS_LVAL_IDX] = -1
+            if was_ptr { c.g_pool[decl.LS_LVAL_LOC] = prev_esc }
+            else       { c.g_pool[decl.LS_LVAL_LOC] = prev_loc }
             c.g_pool[decl.LS_LVAL_PTR] = fptr
             if types.ty_is_agg(c, fty) { val = fptr }
             else                       { val = ir.ir_load(c, fty, fptr, 0) }
@@ -1350,6 +1386,7 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
             c.pos += 1
             i64 tk = types.ty_kind(c, ty)
             bool src_local_arr = (tk == types.TYK_ARRAY and c.g_pool[decl.LS_LVAL_LOC] != 0)
+            bool src_esc_slice = (types.ty_is_slice_like(c, ty) and c.g_pool[decl.LS_ESC_LOC] != 0)
             i64 data_ptr = val
             i64 len_val = -1
             i64 elem_ty = types.ty_elem(c, ty)
@@ -1414,9 +1451,8 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
                 ir.ir_store(c, types.ty_ptr(c, elem_ty), sp, new_ptr, 0)
                 ir.ir_store(c, types.T_U64, sp, new_len, 8)
                 c.g_pool[decl.LS_EXPR_TY] = res_ty
-                c.g_pool[decl.LS_IS_LVAL] = 0
-                if src_local_arr { c.g_pool[decl.LS_LVAL_LOC] = 1 }
-                else             { c.g_pool[decl.LS_LVAL_LOC] = 0 }
+                low_clear_lval(c)
+                if src_local_arr or src_esc_slice { c.g_pool[decl.LS_ESC_LOC] = 1 }
                 val = sp
                 continue
             }
@@ -1435,13 +1471,17 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
                 ir.ir_store(c, types.ty_ptr(c, types.T_U8), sp, eptr, 0)
                 ir.ir_store(c, types.T_U64, sp, one, 8)
                 c.g_pool[decl.LS_EXPR_TY] = types.T_ASCII
-                c.g_pool[decl.LS_IS_LVAL] = 0
+                low_clear_lval(c)
+                if src_esc_slice { c.g_pool[decl.LS_ESC_LOC] = 1 }
                 val = sp
                 continue
             }
             c.g_pool[decl.LS_EXPR_TY]  = elem_ty
             c.g_pool[decl.LS_IS_LVAL]  = 1
-            c.g_pool[decl.LS_LVAL_LOC] = 0
+            c.g_pool[decl.LS_ESC_LOC]  = 0
+            c.g_pool[decl.LS_LVAL_IDX] = -1
+            if src_local_arr or src_esc_slice { c.g_pool[decl.LS_LVAL_LOC] = 1 }
+            else                              { c.g_pool[decl.LS_LVAL_LOC] = 0 }
             c.g_pool[decl.LS_LVAL_PTR] = eptr
             if types.ty_is_agg(c, elem_ty) { val = eptr }
             else                           { val = ir.ir_load(c, elem_ty, eptr, 0) }
@@ -1474,7 +1514,7 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
                 ir.ir_label(c, l_ok)
                 i64 elem = types.ty_elem(c, ty)
                 c.g_pool[decl.LS_EXPR_TY] = elem
-                c.g_pool[decl.LS_IS_LVAL] = 0
+                low_clear_lval(c)
                 if types.ty_is_agg(c, elem) {
                     val = ir.ir_ptr_off(c, types.ty_ptr(c, elem), val, 8)
                 } else {
@@ -1505,7 +1545,7 @@ private i64 low_postfix_tail(*ctx.Ctx c, i64 val) {
                 ir.ir_label(c, l_ok)
                 i64 ok_ty = types.ty_elem(c, ty)
                 c.g_pool[decl.LS_EXPR_TY] = ok_ty
-                c.g_pool[decl.LS_IS_LVAL] = 0
+                low_clear_lval(c)
                 if ok_ty == types.T_VOID {
                     val = -1
                 } elif types.ty_is_agg(c, ok_ty) {
@@ -1536,7 +1576,7 @@ private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
         }
         i64 dst = ir.ir_new_val(c)
         ir.ir_emit(c, ir.OP_NEG, dst, ty, v, -1)
-        c.g_pool[decl.LS_IS_LVAL] = 0
+        low_clear_lval(c)
         return dst
     }
     if k == ctx.TK_BANG {
@@ -1549,7 +1589,7 @@ private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
         i64 dst = ir.ir_new_val(c)
         ir.ir_emit(c, ir.OP_NOT, dst, types.T_BOOL, v, -1)
         c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
-        c.g_pool[decl.LS_IS_LVAL] = 0
+        low_clear_lval(c)
         return dst
     }
     if k == ctx.TK_TILDE {
@@ -1562,7 +1602,7 @@ private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
         }
         i64 dst = ir.ir_new_val(c)
         ir.ir_emit(c, ir.OP_BITNOT, dst, ty, v, -1)
-        c.g_pool[decl.LS_IS_LVAL] = 0
+        low_clear_lval(c)
         return dst
     }
     if k == ctx.TK_AMP {
@@ -1570,22 +1610,26 @@ private i64 low_unary(*ctx.Ctx c, i64 exp_ty) {
         i64 v = low_unary(c, -1)
         if c.g_pool[decl.LS_IS_LVAL] == 0 { ctx.fail_cur(c, "cannot take address of non-lvalue") }
         i64 ptr = c.g_pool[decl.LS_LVAL_PTR]
+        i64 was_loc = c.g_pool[decl.LS_LVAL_LOC]
         i64 elem_ty = c.g_pool[decl.LS_EXPR_TY]
         c.g_pool[decl.LS_EXPR_TY] = types.ty_ptr(c, elem_ty)
-        c.g_pool[decl.LS_IS_LVAL] = 0
-        // Keep LS_LVAL_LOC set so 'return &local' is caught by escape analysis
+        low_clear_lval(c)
+        c.g_pool[decl.LS_ESC_LOC] = was_loc
         if v < -999999 { return ptr }
         return ptr
     }
     if k == ctx.TK_STAR {
         c.pos += 1
         i64 v = low_unary(c, -1)
+        i64 was_esc = c.g_pool[decl.LS_ESC_LOC]
         i64 pty = c.g_pool[decl.LS_EXPR_TY]
         if types.ty_kind(c, pty) != types.TYK_PTR { ctx.fail_cur(c, "dereference of non-pointer") }
         i64 ety = types.ty_elem(c, pty)
         c.g_pool[decl.LS_EXPR_TY]  = ety
         c.g_pool[decl.LS_IS_LVAL]  = 1
-        c.g_pool[decl.LS_LVAL_LOC] = 0
+        c.g_pool[decl.LS_LVAL_LOC] = was_esc
+        c.g_pool[decl.LS_ESC_LOC]  = 0
+        c.g_pool[decl.LS_LVAL_IDX] = -1
         c.g_pool[decl.LS_LVAL_PTR] = v
         if types.ty_is_agg(c, ety) { return v }
         return ir.ir_load(c, ety, v, 0)
@@ -1617,6 +1661,7 @@ private i64 low_bin_prec(i64 k) {
 
 private i64 low_do_coalesce(*ctx.Ctx c, i64 lhs) {
     i64 lty = c.g_pool[decl.LS_EXPR_TY]
+    i64 lhs_esc = c.g_pool[decl.LS_ESC_LOC]
     i64 lk = types.ty_kind(c, lty)
     if lk != types.TYK_OPT and lk != types.TYK_RESULT {
         ctx.fail_cur(c, "'??' requires ?T or T!E on left-hand side")
@@ -1648,6 +1693,7 @@ private i64 low_do_coalesce(*ctx.Ctx c, i64 lhs) {
 
     ir.ir_label(c, l_fb)
     i64 rhs = low_unary(c, ok_ty)
+    i64 rhs_esc = c.g_pool[decl.LS_ESC_LOC]
     rhs = low_coerce(c, rhs, c.g_pool[decl.LS_EXPR_TY], ok_ty)
     if types.ty_is_agg(c, ok_ty) {
         ir.ir_memcpy(c, res_ptr, rhs, types.ty_size(c, ok_ty))
@@ -1657,7 +1703,8 @@ private i64 low_do_coalesce(*ctx.Ctx c, i64 lhs) {
     ir.ir_label(c, l_end)
 
     c.g_pool[decl.LS_EXPR_TY] = ok_ty
-    c.g_pool[decl.LS_IS_LVAL] = 0
+    low_clear_lval(c)
+    if lhs_esc != 0 or rhs_esc != 0 { c.g_pool[decl.LS_ESC_LOC] = 1 }
     if types.ty_is_agg(c, ok_ty) { return res_ptr }
     return ir.ir_load(c, ok_ty, res_ptr, 0)
 }
@@ -1675,7 +1722,7 @@ private i64 low_do_cmp(*ctx.Ctx c, i64 lhs, i64 k) {
     i64 lty = c.g_pool[decl.LS_EXPR_TY]
     i64 rhs = low_prec(c, lty, 4)
     i64 rty = c.g_pool[decl.LS_EXPR_TY]
-    c.g_pool[decl.LS_IS_LVAL] = 0
+    low_clear_lval(c)
     c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
 
     if types.ty_kind(c, lty) == types.TYK_OPT and rty == types.T_NONE {
@@ -1750,7 +1797,7 @@ private i64 low_do_logic(*ctx.Ctx c, i64 lhs, bool is_and) {
     ir.ir_store(c, types.T_BOOL, res_p, rhs, 0)
     ir.ir_label(c, l_end)
     c.g_pool[decl.LS_EXPR_TY] = types.T_BOOL
-    c.g_pool[decl.LS_IS_LVAL] = 0
+    low_clear_lval(c)
     return ir.ir_load(c, types.T_BOOL, res_p, 0)
 }
 
@@ -1825,7 +1872,7 @@ private i64 low_prec(*ctx.Ctx c, i64 exp_ty, i64 min_prec) {
         i64 idx = ir.ir_emit(c, op, dst, lty, lhs, rhs)
         if wrap != 0 { c.ir_buf[ir.IB_IN_BASE + idx * 8 + 6] = 1 }
         c.g_pool[decl.LS_EXPR_TY] = lty
-        c.g_pool[decl.LS_IS_LVAL] = 0
+        low_clear_lval(c)
         lhs = dst
     }
     return lhs
@@ -2318,7 +2365,8 @@ private low_stmt(*ctx.Ctx c) {
         i64 rv = low_expr(c, rty)
         i64 sty = c.g_pool[decl.LS_EXPR_TY]
         // Escape check: reject returning '&local' pointer or slice of local stack array
-        if (types.ty_kind(c, rty) == types.TYK_PTR or types.ty_is_slice_like(c, rty)) and c.g_pool[decl.LS_LVAL_LOC] != 0 {
+        i64 rk = types.ty_kind(c, rty)
+        if (rk == types.TYK_PTR or types.ty_is_slice_like(c, rty) or rk == types.TYK_OPT or rk == types.TYK_RESULT) and c.g_pool[decl.LS_ESC_LOC] != 0 {
             ctx.fail_cur(c, "escape error: cannot return pointer or slice to local stack variable")
         }
         if types.ty_is_int(c, sty) and types.ty_is_int(c, rty) and sty != rty {
@@ -2345,12 +2393,14 @@ private low_stmt(*ctx.Ctx c) {
         decl.ld_expect(c, ctx.TK_ASSIGN)
         i64 init_v = low_expr(c, vty)
         i64 isty = c.g_pool[decl.LS_EXPR_TY]
+        i64 init_esc = c.g_pool[decl.LS_ESC_LOC]
         if types.ty_is_int(c, isty) and types.ty_is_int(c, vty) and isty != vty {
             ctx.fail_cur(c, "type error: implicit integer conversion not allowed")
         }
         init_v = low_coerce(c, init_v, isty, vty)
         i64 lptr = low_copy_to_alloca(c, init_v, vty)
-        loc_add(c, c.tk_off[ntk], c.tk_len[ntk], vty, lptr)
+        i64 li = loc_add(c, c.tk_off[ntk], c.tk_len[ntk], vty, lptr)
+        c.g_pool[decl.LP_LOC_BASE + li * 8 + 5] = init_esc
         return
     }
 
@@ -2359,6 +2409,7 @@ private low_stmt(*ctx.Ctx c) {
     i64 lty = c.g_pool[decl.LS_EXPR_TY]
     i64 is_lv = c.g_pool[decl.LS_IS_LVAL]
     i64 lv_ptr = c.g_pool[decl.LS_LVAL_PTR]
+    i64 lv_idx = c.g_pool[decl.LS_LVAL_IDX]
     i64 ak = decl.ld_peek(c)
     bool is_asgn = (ak == ctx.TK_ASSIGN or ak == ctx.TK_PLUS_EQ or ak == ctx.TK_MINUS_EQ or ak == ctx.TK_STAR_EQ or ak == ctx.TK_SLASH_EQ)
     if ak == ctx.TK_PERCENT_EQ or ak == ctx.TK_AMP_EQ or ak == ctx.TK_PIPE_EQ or ak == ctx.TK_CARET_EQ or ak == ctx.TK_SHL_EQ or ak == ctx.TK_SHR_EQ {
@@ -2369,11 +2420,20 @@ private low_stmt(*ctx.Ctx c) {
         c.pos += 1
         i64 rhs = low_expr(c, lty)
         i64 rsty = c.g_pool[decl.LS_EXPR_TY]
+        i64 rhs_esc = c.g_pool[decl.LS_ESC_LOC]
         if types.ty_is_int(c, rsty) and types.ty_is_int(c, lty) and rsty != lty {
             ctx.fail_cur(c, "type error: implicit integer conversion not allowed")
         }
         rhs = low_coerce(c, rhs, rsty, lty)
         if ak == ctx.TK_ASSIGN {
+            if lv_idx >= 0 {
+                i64 lbb = decl.LP_LOC_BASE + lv_idx * 8
+                if c.g_pool[decl.LS_SCOPE] > c.g_pool[lbb + 4] {
+                    if rhs_esc != 0 { c.g_pool[lbb + 5] = 1 }
+                } else {
+                    c.g_pool[lbb + 5] = rhs_esc
+                }
+            }
             if types.ty_is_agg(c, lty) {
                 ir.ir_memcpy(c, lv_ptr, rhs, types.ty_size(c, lty))
             } else {

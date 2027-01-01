@@ -110,6 +110,71 @@ EOF
 layout_out="$("$TMP/layout_bin")"
 if [ "$layout_out" = "layout_ok" ]; then ok "deferred fixed-point struct/union/cross-module layout"; else bad "deferred layout test failed: $layout_out"; fi
 
+cat > "$TMP/escape_ok.lang" << 'EOF'
+import mem
+
+struct Pair {
+    i64 a
+    i64 b
+}
+
+ascii make_str() {
+    ascii s = "hello"
+    return s
+}
+
+[]i64 make_buf(*mem.Arena a, u64 n) {
+    []i64 buf = mem.alloc<i64>(a, n)
+    for i in 0..<i64(n) { buf[i] = i * 10 }
+    return buf
+}
+
+[]i64 sub_buf(*mem.Arena a) {
+    []i64 buf = make_buf(a, 5)
+    []i64 sub = buf[1..3]
+    return sub
+}
+
+*i64 id_ptr(*i64 p) {
+    return p
+}
+
+*i64 field_ptr(*Pair p) {
+    return &p.b
+}
+
+*i64 elem_ptr([]i64 s) {
+    return &s[2]
+}
+
+*i64 cleared_ptr(*i64 q) {
+    i64 local = 99
+    *i64 p = &local
+    p = q
+    return p
+}
+
+main() {
+    mem.Arena ar = mem.arena_create(65536)
+    ascii s = make_str()
+    assert(s == "hello")
+    []i64 b = make_buf(&ar, 4)
+    assert(b.len == 4 and b[3] == 30)
+    []i64 sub = sub_buf(&ar)
+    assert(sub.len == 3 and sub[0] == 10 and sub[2] == 30)
+    i64 x = 77
+    assert(*id_ptr(&x) == 77)
+    Pair pr = Pair { a = 1, b = 42 }
+    assert(*field_ptr(&pr) == 42)
+    assert(*elem_ptr(b) == 20)
+    assert(*cleared_ptr(&x) == 77)
+    println("escape_ok")
+}
+EOF
+"$LANG" build "$TMP/escape_ok.lang" -o "$TMP/escape_ok_bin" >/dev/null
+esc_out="$("$TMP/escape_ok_bin")"
+if [ "$esc_out" = "escape_ok" ]; then ok "returning valid local ascii, heap slices, and pointers"; else bad "escape_ok test failed: $esc_out"; fi
+
 echo "=== 2. Runtime Traps ==="
 expect_trap() {
     name="$1"; src="$2"
@@ -197,6 +262,33 @@ main() { *i64 p = bad() }'
 expect_fail "escape_slice"  '[]i64 bad() { [3]i64 a = [1, 2, 3]
 return a[0..2] }
 main() { []i64 s = bad() }'
+expect_fail "escape_ptr_v"  '*i64 bad() { i64 x = 42
+*i64 p = &x
+return p }
+main() { *i64 p = bad() }'
+expect_fail "escape_sl_v"   '[]i64 bad() { [3]i64 a = [1, 2, 3]
+[]i64 s = a[0..2]
+return s }
+main() { []i64 s = bad() }'
+expect_fail "escape_arr_el" '*i64 bad() { [3]i64 a = [1, 2, 3]
+return &a[0] }
+main() { *i64 p = bad() }'
+expect_fail "escape_arr_lt" '[]i64 bad() { return [1, 2, 3][0..2] }
+main() { []i64 s = bad() }'
+expect_fail "escape_cond"   '*i64 bad(*i64 q, bool b) { i64 x = 1
+*i64 p = q
+if b { p = &x }
+return p }
+main() { i64 v = 0
+*i64 r = bad(&v, true) }'
+expect_fail "escape_opt"    '?*i64 bad() { i64 x = 1
+return &x }
+main() { ?*i64 p = bad() }'
+expect_fail "escape_pfld"   'struct S { i64 v }
+*i64 bad() { S s = S { v = 1 }
+*S p = &s
+return &p.v }
+main() { *i64 p = bad() }'
 expect_fail "uninit_var"    'main() { i64 x
 println(x) }'
 expect_fail "bool_not_int"  'main() { i64 x = true }'
