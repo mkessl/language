@@ -226,6 +226,12 @@ i64 ld_parse_type_params(*ctx.Ctx c) {
     i64 cnt = 0
     while c.pos < c.tk_cnt and !ld_at_gt(c) {
         if c.tk_kind[c.pos] != ctx.TK_IDENT { ctx.fail_cur(c, "expected type parameter name") }
+        for j in 0..<cnt {
+            i64 pb = types.TB_TP_BASE + (start + j) * 4
+            if ctx.span_eq(c, c.ty_buf[pb], c.ty_buf[pb + 1], c.tk_off[c.pos], c.tk_len[c.pos]) {
+                ctx.fail_at(c, c.pos, "duplicate generic type parameter name")
+            }
+        }
         i64 b = types.TB_TP_BASE + (start + cnt) * 4
         c.ty_buf[b]     = c.tk_off[c.pos]
         c.ty_buf[b + 1] = c.tk_len[c.pos]
@@ -931,6 +937,14 @@ i64 ld_infer_fn_call(*ctx.Ctx c, i64 orig_fid, i64 arg_base, i64 arg_cnt) {
 
 // ===== Pass 1: Scan & Register All Top-Level Declarations Across All Modules =====
 
+private ld_check_dup_type(*ctx.Ctx c, i64 nt) {
+    i64 off = c.tk_off[nt]
+    i64 len = c.tk_len[nt]
+    if types.ty_find_struct(c, off, len, c.cur_mod) >= 0 or types.ty_find_union(c, off, len, c.cur_mod) >= 0 or types.ty_find_enum(c, off, len, c.cur_mod) >= 0 or types.ty_find_distinct(c, off, len, c.cur_mod) >= 0 {
+        ctx.fail_at(c, nt, "duplicate type declaration in module")
+    }
+}
+
 ld_pass1_decls(*ctx.Ctx c) {
     types.ty_init(c)
     ir.ir_init(c)
@@ -954,7 +968,9 @@ ld_pass1_decls(*ctx.Ctx c) {
         }
         if k == ctx.TK_STRUCT {
             c.pos += 1
+            if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected struct name") }
             i64 nt = c.pos
+            ld_check_dup_type(c, nt)
             c.pos += 1
             i64 tpc = ld_parse_type_params(c)
             i64 tps = c.g_pool[80020]
@@ -979,7 +995,9 @@ ld_pass1_decls(*ctx.Ctx c) {
         }
         if k == ctx.TK_UNION {
             c.pos += 1
+            if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected union name") }
             i64 nt = c.pos
+            ld_check_dup_type(c, nt)
             c.pos += 1
             i64 tpc = ld_parse_type_params(c)
             i64 tps = c.g_pool[80020]
@@ -1004,7 +1022,9 @@ ld_pass1_decls(*ctx.Ctx c) {
         }
         if k == ctx.TK_ENUM {
             c.pos += 1
+            if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected enum name") }
             i64 nt = c.pos
+            ld_check_dup_type(c, nt)
             c.pos += 1
             ld_skip_nl(c)
             ld_expect(c, ctx.TK_LBRACE)
@@ -1052,7 +1072,9 @@ ld_pass1_decls(*ctx.Ctx c) {
         }
         if k == ctx.TK_TYPE {
             c.pos += 1
+            if ld_peek(c) != ctx.TK_IDENT { ctx.fail_cur(c, "expected type name") }
             i64 nt = c.pos
+            ld_check_dup_type(c, nt)
             c.pos += 1
             ld_expect(c, ctx.TK_ASSIGN)
             i64 tpos = c.pos
@@ -1075,7 +1097,14 @@ ld_pass1_decls(*ctx.Ctx c) {
             // Skip type to find name before '='
             i64 eqp = c.pos
             while eqp < c.tk_cnt and c.tk_kind[eqp] != ctx.TK_ASSIGN and c.tk_kind[eqp] != ctx.TK_NL { eqp += 1 }
+            if eqp >= c.tk_cnt or c.tk_kind[eqp] != ctx.TK_ASSIGN or eqp <= tpos + 1 {
+                ctx.fail_cur(c, "malformed const declaration (expected 'const Type name = value')")
+            }
             i64 nt = eqp - 1
+            if c.tk_kind[nt] != ctx.TK_IDENT { ctx.fail_at(c, nt, "expected constant name") }
+            if types.ty_find_const(c, c.tk_off[nt], c.tk_len[nt], c.cur_mod) >= 0 {
+                ctx.fail_at(c, nt, "duplicate constant declaration in module")
+            }
             c.pos = eqp + 1
             i64 cval = ld_eval_const_int(c)
             i64 id = c.ty_buf[types.TB_CN_CNT]
@@ -1204,6 +1233,13 @@ ld_pass1_decls(*ctx.Ctx c) {
         i64 sig_pos = c.pos
         i64 nt = ld_find_fn_name_tok(c)
         if nt < 0 { ctx.fail_cur(c, "malformed top-level declaration") }
+        if c.tk_kind[nt] != ctx.TK_IDENT { ctx.fail_at(c, nt, "expected function name") }
+        if ir.ir_find_fn(c, c.tk_off[nt], c.tk_len[nt], c.cur_mod) >= 0 {
+            ctx.fail_at(c, nt, "duplicate function declaration in module")
+        }
+        if types.ty_find_const(c, c.tk_off[nt], c.tk_len[nt], c.cur_mod) >= 0 {
+            ctx.fail_at(c, nt, "function name conflicts with constant in module")
+        }
 
         // Check for generic type params after function name
         i64 tps = 0

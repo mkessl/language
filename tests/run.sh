@@ -426,6 +426,25 @@ U.Val(v) {} } }'
 expect_fail "sw_bad_bind"   'main() { ?i64 x = none
 switch x { none {}
 some(123) {} } }'
+expect_fail "dup_fn"        'i64 f() { return 1 }
+i64 f() { return 2 }
+main() { println(f()) }'
+expect_fail "dup_struct"    'struct S { i64 a }
+struct S { i64 b }
+main() {}'
+expect_fail "dup_type_kind" 'struct T { i64 a }
+enum T { A }
+main() {}'
+expect_fail "dup_const"     'const i64 K = 1
+const i64 K = 2
+main() {}'
+expect_fail "dup_fn_const"  'const i64 X = 1
+i64 X() { return 2 }
+main() {}'
+expect_fail "dup_tparam"    'struct Box<T, T> { T x }
+main() {}'
+expect_fail "bad_const"     'const i64 K
+main() {}'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
