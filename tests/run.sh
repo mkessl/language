@@ -190,6 +190,48 @@ EOF
 bf_out="$("$TMP/big_float_bin")"
 if [ "$bf_out" = "big_float_ok" ]; then ok "large float literals (>= 2^53) in parse_f64_bits"; else bad "big_float test failed: $bf_out"; fi
 
+cat > "$TMP/def_ret.lang" << 'EOF'
+enum E { Bad }
+
+!E check_ok(i64 x, *i64 cleaned) {
+    defer { *cleaned = 1 }
+    if x < 0 { return E.Bad }
+}
+
+i64 via_if(bool b) {
+    if b { return 10 } else { return 20 }
+}
+
+i64 via_sw(i64 x) {
+    switch x {
+        1 { return 100 }
+        _ { return 200 }
+    }
+}
+
+i64 via_inf(i64 x) {
+    while true {
+        if x > 0 { return x }
+        return -x
+    }
+}
+
+main() {
+    i64 cl = 0
+    switch check_ok(5, &cl) {
+        ok { assert(cl == 1) }
+        err(_) { assert(false) }
+    }
+    assert(via_if(true) == 10 and via_if(false) == 20)
+    assert(via_sw(1) == 100 and via_sw(9) == 200)
+    assert(via_inf(7) == 7 and via_inf(-3) == 3)
+    println("def_ret_ok")
+}
+EOF
+"$LANG" build "$TMP/def_ret.lang" -o "$TMP/def_ret_bin" >/dev/null
+dr_out="$("$TMP/def_ret_bin")"
+if [ "$dr_out" = "def_ret_ok" ]; then ok "definite return paths and implicit void!Err ok return"; else bad "def_ret test failed: $dr_out"; fi
+
 echo "=== 2. Runtime Traps ==="
 expect_trap() {
     name="$1"; src="$2"
@@ -496,6 +538,16 @@ expect_fail "un_void_call"  'union U { Empty
 Val i64 }
 main() { U x = U.Empty() }'
 expect_fail "for_bad_rng"   'main() { for i in 1.0..<5.0 { println(i) } }'
+expect_fail "no_ret_empty"  'i64 f() { i64 x = 1 }
+main() { println(f()) }'
+expect_fail "no_ret_if"     'i64 f(bool b) { if b { return 1 } }
+main() { println(f(true)) }'
+expect_fail "no_ret_sw"     'i64 f(i64 x) { switch x { 1 { return 1 }
+_ { i64 y = 2 } } }
+main() { println(f(1)) }'
+expect_fail "no_ret_wbrk"   'i64 f(bool b) { while true { if b { break }
+return 1 } }
+main() { println(f(false)) }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e

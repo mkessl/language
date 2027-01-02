@@ -115,6 +115,7 @@ private low_loop_jump(*ctx.Ctx c, i64 slot_off) {
         ctx.fail_cur(c, "'continue' outside loop")
     }
     i64 lb = decl.LP_LOOP_BASE + (lsp - 1) * 4
+    if slot_off == 0 { c.g_pool[lb + 3] = 1 }
     low_emit_defers(c, c.g_pool[lb + 2])
     ir.ir_jmp(c, c.g_pool[lb + slot_off])
 }
@@ -1922,14 +1923,15 @@ i64 low_expr(*ctx.Ctx c, i64 exp_ty) {
 
 // ===== Statements & Control Flow =====
 
-private low_block(*ctx.Ctx c) {
+private bool low_block(*ctx.Ctx c) {
     decl.ld_expect(c, ctx.TK_LBRACE)
     i64 saved = low_push_scope(c)
     i64 saved_def = c.g_pool[decl.LS_DEFER_CNT]
+    bool term = false
     while c.pos < c.tk_cnt {
         decl.ld_skip_nl(c)
         if decl.ld_peek(c) == ctx.TK_RBRACE { break }
-        low_stmt(c)
+        if low_stmt(c) { term = true }
     }
     decl.ld_expect(c, ctx.TK_RBRACE)
     if c.g_pool[decl.LS_DEFER_CNT] > saved_def {
@@ -1942,6 +1944,7 @@ private low_block(*ctx.Ctx c) {
         c.g_pool[decl.LS_DEFER_CNT] = saved_def
     }
     low_pop_scope(c, saved)
+    return term
 }
 
 private low_switch_int_pat(*ctx.Ctx c, i64 scrut, i64 sty, i64 cmp_ty, i64 l_arm) {
@@ -1984,12 +1987,13 @@ private low_switch_int_pat(*ctx.Ctx c, i64 scrut, i64 sty, i64 cmp_ty, i64 l_arm
     }
 }
 
-private low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
+private bool low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
     i64 cmp_ty = types.ty_unwrap(c, sty)
     decl.ld_skip_nl(c)
     decl.ld_expect(c, ctx.TK_LBRACE)
     i64 l_end = ir.ir_new_lbl(c)
     bool has_default = false
+    bool all_ret = true
     while c.pos < c.tk_cnt {
         decl.ld_skip_nl(c)
         if decl.ld_peek(c) == ctx.TK_RBRACE { break }
@@ -1998,7 +2002,7 @@ private low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
             has_default = true
             c.pos += 1
             decl.ld_skip_nl(c)
-            low_block(c)
+            if !low_block(c) { all_ret = false }
             ir.ir_jmp(c, l_end)
             continue
         }
@@ -2011,7 +2015,7 @@ private low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
         ir.ir_jmp(c, l_nxt)
         ir.ir_label(c, l_arm)
         decl.ld_skip_nl(c)
-        low_block(c)
+        if !low_block(c) { all_ret = false }
         ir.ir_jmp(c, l_end)
         ir.ir_label(c, l_nxt)
     }
@@ -2020,16 +2024,16 @@ private low_switch_int(*ctx.Ctx c, i64 scrut, i64 sty) {
         ctx.fail_cur(c, "integer switch requires a '_' default arm")
     }
     ir.ir_label(c, l_end)
+    return all_ret
 }
 
-private low_switch(*ctx.Ctx c) {
+private bool low_switch(*ctx.Ctx c) {
     i64 sw_tok = c.pos
     c.pos += 1
     i64 scrut = low_expr(c, -1)
     i64 sty = c.g_pool[decl.LS_EXPR_TY]
     if types.ty_is_int(c, types.ty_unwrap(c, sty)) {
-        low_switch_int(c, scrut, sty)
-        return
+        return low_switch_int(c, scrut, sty)
     }
     i64 sk = types.ty_kind(c, sty)
     if sk != types.TYK_OPT and sk != types.TYK_RESULT and sk != types.TYK_ENUM and sk != types.TYK_UNION {
@@ -2045,6 +2049,7 @@ private low_switch(*ctx.Ctx c) {
     i64 l_end = ir.ir_new_lbl(c)
     i64 sw_base = c.g_pool[decl.LS_SW_SP]
     i64 arm_cnt = 0
+    bool all_ret = true
 
     while c.pos < c.tk_cnt {
         decl.ld_skip_nl(c)
@@ -2179,7 +2184,7 @@ private low_switch(*ctx.Ctx c) {
             loc_add(c, c.tk_off[bind_tk], c.tk_len[bind_tk], bind_ty, bp)
         }
         decl.ld_skip_nl(c)
-        low_block(c)
+        if !low_block(c) { all_ret = false }
         low_pop_scope(c, saved)
         ir.ir_jmp(c, l_end)
         ir.ir_label(c, l_nxt)
@@ -2196,6 +2201,7 @@ private low_switch(*ctx.Ctx c) {
         if arm_cnt < 2 { ctx.fail_cur(c, "non-exhaustive switch") }
     }
     ir.ir_label(c, l_end)
+    return arm_cnt > 0 and all_ret
 }
 
 private low_for(*ctx.Ctx c) {
@@ -2219,6 +2225,7 @@ private low_for(*ctx.Ctx c) {
     c.g_pool[decl.LP_LOOP_BASE + lsp * 4]     = l_end
     c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 1] = l_step
     c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 2] = c.g_pool[decl.LS_DEFER_CNT]
+    c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 3] = 0
     c.g_pool[decl.LS_LOOP_SP] = lsp + 1
 
     if nk == ctx.TK_DOTDOT or nk == ctx.TK_DOTDOT_LT {
@@ -2317,12 +2324,12 @@ private low_for(*ctx.Ctx c) {
     low_pop_scope(c, saved)
 }
 
-private low_stmt(*ctx.Ctx c) {
+private bool low_stmt(*ctx.Ctx c) {
     ir.ir_ensure(c, 512)
     i64 k = decl.ld_peek(c)
     if k == ctx.TK_NL {
         c.pos += 1
-        return
+        return false
     }
     if k == ctx.TK_IF {
         c.pos += 1
@@ -2334,7 +2341,8 @@ private low_stmt(*ctx.Ctx c) {
         ir.ir_br(c, cond, l_t, l_f)
         ir.ir_label(c, l_t)
         decl.ld_skip_nl(c)
-        low_block(c)
+        bool all_ret = low_block(c)
+        bool has_else = false
         ir.ir_jmp(c, l_end)
         ir.ir_label(c, l_f)
 
@@ -2350,13 +2358,14 @@ private low_stmt(*ctx.Ctx c) {
                 ir.ir_br(c, c2, l_t2, l_f2)
                 ir.ir_label(c, l_t2)
                 decl.ld_skip_nl(c)
-                low_block(c)
+                if !low_block(c) { all_ret = false }
                 ir.ir_jmp(c, l_end)
                 ir.ir_label(c, l_f2)
             } elif decl.ld_peek(c) == ctx.TK_ELSE {
+                has_else = true
                 c.pos += 1
                 decl.ld_skip_nl(c)
-                low_block(c)
+                if !low_block(c) { all_ret = false }
                 break
             } else {
                 c.pos = saved_pos
@@ -2364,7 +2373,7 @@ private low_stmt(*ctx.Ctx c) {
             }
         }
         ir.ir_label(c, l_end)
-        return
+        return has_else and all_ret
     }
     if k == ctx.TK_WHILE {
         c.pos += 1
@@ -2375,8 +2384,14 @@ private low_stmt(*ctx.Ctx c) {
         c.g_pool[decl.LP_LOOP_BASE + lsp * 4]     = l_end
         c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 1] = l_hdr
         c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 2] = c.g_pool[decl.LS_DEFER_CNT]
+        c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 3] = 0
         c.g_pool[decl.LS_LOOP_SP] = lsp + 1
 
+        bool is_inf = false
+        if decl.ld_peek(c) == ctx.TK_TRUE and c.pos + 1 < c.tk_cnt {
+            i64 nk2 = c.tk_kind[c.pos + 1]
+            if nk2 == ctx.TK_LBRACE or nk2 == ctx.TK_NL { is_inf = true }
+        }
         ir.ir_label(c, l_hdr)
         i64 cond = low_expr(c, types.T_BOOL)
         if c.g_pool[decl.LS_EXPR_TY] != types.T_BOOL { ctx.fail_cur(c, "while condition must be bool") }
@@ -2386,30 +2401,30 @@ private low_stmt(*ctx.Ctx c) {
         low_block(c)
         ir.ir_jmp(c, l_hdr)
         ir.ir_label(c, l_end)
+        bool broke = (c.g_pool[decl.LP_LOOP_BASE + lsp * 4 + 3] != 0)
         c.g_pool[decl.LS_LOOP_SP] = lsp
-        return
+        return is_inf and !broke
     }
     if k == ctx.TK_FOR {
         low_for(c)
-        return
+        return false
     }
     if k == ctx.TK_SWITCH {
-        low_switch(c)
-        return
+        return low_switch(c)
     }
     if k == ctx.TK_DEFER {
         low_defer_stmt(c)
-        return
+        return false
     }
     if k == ctx.TK_BREAK {
         c.pos += 1
         low_loop_jump(c, 0)
-        return
+        return false
     }
     if k == ctx.TK_CONTINUE {
         c.pos += 1
         low_loop_jump(c, 1)
-        return
+        return false
     }
     if k == ctx.TK_RETURN {
         i64 rtok = c.pos
@@ -2430,7 +2445,7 @@ private low_stmt(*ctx.Ctx c) {
             }
             low_emit_defers(c, 0)
             ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
-            return
+            return true
         }
         if rty == types.T_VOID {
             ctx.fail_at(c, rtok, "void function cannot return a value")
@@ -2454,7 +2469,7 @@ private low_stmt(*ctx.Ctx c) {
             low_emit_defers(c, 0)
             ir.ir_emit(c, ir.OP_RET, -1, rty, rv, -1)
         }
-        return
+        return true
     }
 
     // Variable declaration: Type name = expr
@@ -2474,7 +2489,7 @@ private low_stmt(*ctx.Ctx c) {
         i64 lptr = low_copy_to_alloca(c, init_v, vty)
         i64 li = loc_add(c, c.tk_off[ntk], c.tk_len[ntk], vty, lptr)
         c.g_pool[decl.LP_LOC_BASE + li * 8 + 5] = init_esc
-        return
+        return false
     }
 
     // Assignment, compound assignment, or expression statement
@@ -2541,6 +2556,7 @@ private low_stmt(*ctx.Ctx c) {
             ctx.fail_cur(c, "unhandled error result (use '?', '??', 'switch', or assign it)")
         }
     }
+    return false
 }
 
 // ===== Lower All Functions (Including Monomorphized Generics Worklist) =====
@@ -2609,11 +2625,19 @@ private low_one_func(*ctx.Ctx c, i64 fid) {
     }
 
     c.pos = c.ir_buf[fb + 12]
-    low_block(c)
+    bool did_ret = low_block(c)
 
-    // Ensure trailing return for void functions
+    // Ensure trailing return for void / !E functions and reject missing returns in value functions
     if ret_ty == types.T_VOID {
         ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+    } elif types.ty_kind(c, ret_ty) == types.TYK_RESULT and types.ty_elem(c, ret_ty) == types.T_VOID {
+        if !did_ret {
+            i64 z = ir.ir_const_i(c, types.T_I64, 0)
+            ir.ir_store(c, types.T_I64, c.g_pool[decl.LS_SRET_VAL], z, 0)
+            ir.ir_emit(c, ir.OP_RET, -1, types.T_VOID, -1, -1)
+        }
+    } elif !did_ret {
+        ctx.fail_at(c, c.ir_buf[fb + 12], "missing return statement in non-void function")
     }
 
     c.ir_buf[fb + 7]  = istart
