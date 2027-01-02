@@ -308,44 +308,66 @@ private i64 lex_punct(*ctx.Ctx c, i64 i, i64 end_off, i64 mod_id) {
     return i + ln
 }
 
+private bool is_ident_ch(i64 ch) {
+    return (ch >= 97 and ch <= 122) or (ch >= 65 and ch <= 90) or (ch >= 48 and ch <= 57) or ch == 95
+}
+
 private i64 lex_number(*ctx.Ctx c, i64 so, i64 end_off, i64 mod_id) {
     i64 i = so
     i64 ch = i64(c.src[so])
     i64 val = 0
     if ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 120 or i64(c.src[i + 1]) == 88) {
         i += 2
+        i64 digits = 0
+        i64 sig_digits = 0
         while i < end_off {
             i64 d = i64(c.src[i])
             if d == 95 {
                 i += 1
-            } elif d >= 48 and d <= 57 {
-                val = (val << 4) | (d - 48)
-                i += 1
-            } elif d >= 65 and d <= 70 {
-                val = (val << 4) | (d - 55)
-                i += 1
-            } elif d >= 97 and d <= 102 {
-                val = (val << 4) | (d - 87)
+            } elif (d >= 48 and d <= 57) or (d >= 65 and d <= 70) or (d >= 97 and d <= 102) {
+                i64 hv = 0
+                if d >= 48 and d <= 57 { hv = d - 48 }
+                elif d >= 65 and d <= 70 { hv = d - 55 }
+                else { hv = d - 87 }
+                if sig_digits > 0 or hv != 0 { sig_digits += 1 }
+                if sig_digits > 16 { ctx.fail_off(c, mod_id, so, "hex integer literal overflows 64 bits") }
+                val = (val << 4) | hv
+                digits += 1
                 i += 1
             } else {
                 break
             }
         }
+        if digits == 0 { ctx.fail_off(c, mod_id, so, "expected hex digits after 0x") }
+        if i < end_off and is_ident_ch(i64(c.src[i])) {
+            ctx.fail_off(c, mod_id, so, "invalid digit in hex literal")
+        }
     } elif ch == 48 and i + 1 < end_off and (i64(c.src[i + 1]) == 98 or i64(c.src[i + 1]) == 66) {
         i += 2
+        i64 digits = 0
+        i64 sig_digits = 0
         while i < end_off {
             i64 d = i64(c.src[i])
             if d == 95 {
                 i += 1
             } elif d == 48 or d == 49 {
-                val = (val << 1) | (d - 48)
+                i64 bv = d - 48
+                if sig_digits > 0 or bv != 0 { sig_digits += 1 }
+                if sig_digits > 64 { ctx.fail_off(c, mod_id, so, "binary integer literal overflows 64 bits") }
+                val = (val << 1) | bv
+                digits += 1
                 i += 1
             } else {
                 break
             }
         }
+        if digits == 0 { ctx.fail_off(c, mod_id, so, "expected binary digits after 0b") }
+        if i < end_off and is_ident_ch(i64(c.src[i])) {
+            ctx.fail_off(c, mod_id, so, "invalid digit in binary literal")
+        }
     } else {
         bool is_flt = false
+        bool overflow = false
         u64 uval = u64(0)
         i64 d_cnt = 0
         while i < end_off {
@@ -359,7 +381,11 @@ private i64 lex_number(*ctx.Ctx c, i64 so, i64 end_off, i64 mod_id) {
                     i64 uv = i64(uval)
                     if uv >= 0 and (uv < 1844674407370955161 or (uv == 1844674407370955161 and d <= 53)) {
                         uval = uval * u64(10) + u64(d - 48)
+                    } else {
+                        overflow = true
                     }
+                } else {
+                    overflow = true
                 }
                 if d_cnt > 0 or d != 48 { d_cnt += 1 }
                 i += 1
@@ -381,9 +407,19 @@ private i64 lex_number(*ctx.Ctx c, i64 so, i64 end_off, i64 mod_id) {
             }
         }
         if is_flt {
+            if i < end_off and is_ident_ch(i64(c.src[i])) {
+                ctx.fail_off(c, mod_id, so, "invalid suffix in float literal")
+            }
+            if i + 1 < end_off and i64(c.src[i]) == 46 and i64(c.src[i + 1]) >= 48 and i64(c.src[i + 1]) <= 57 {
+                ctx.fail_off(c, mod_id, so, "invalid float literal")
+            }
             i64 fbits = ctx.parse_f64_bits(c, so, i - so)
             add_tok(c, ctx.TK_FLOAT, so, i - so, fbits, mod_id)
             return i
+        }
+        if overflow { ctx.fail_off(c, mod_id, so, "integer literal overflows 64 bits") }
+        if i < end_off and is_ident_ch(i64(c.src[i])) {
+            ctx.fail_off(c, mod_id, so, "invalid suffix in integer literal")
         }
     }
     add_tok(c, ctx.TK_INT, so, i - so, val, mod_id)
@@ -474,7 +510,7 @@ private i64 lex_chunk(*ctx.Ctx c, i64 start_off, i64 limit, i64 end_off, i64 mod
                 continue
             }
             i64 nc = i64(src[i])
-            if (nc < 48 or nc > 57) and nc != 95 and nc != 46 and nc != 120 and nc != 88 and nc != 98 and nc != 66 {
+            if (nc < 48 or nc > 57) and (nc < 65 or nc > 90) and (nc < 97 or nc > 122) and nc != 95 and nc != 46 {
                 c.tk_kind[t] = ctx.TK_INT
                 c.tk_off[t]  = so
                 c.tk_len[t]  = 1
@@ -508,6 +544,11 @@ private i64 lex_chunk(*ctx.Ctx c, i64 start_off, i64 limit, i64 end_off, i64 mod
                     if i >= end_off or i64(src[i]) == 10 or i64(src[i]) == 13 {
                         c.tk_cnt = t
                         ctx.fail_off(c, mod_id, so, "unterminated string escape")
+                    }
+                    i64 esc = i64(src[i])
+                    if esc != 110 and esc != 114 and esc != 116 and esc != 48 and esc != 92 and esc != 34 and esc != 39 {
+                        c.tk_cnt = t
+                        ctx.fail_off(c, mod_id, i - 1, "unknown escape sequence in string literal")
                     }
                 }
                 i += 1

@@ -464,6 +464,18 @@ expect_fail "str_unterm_nl" 'main() { ascii s = "hello
 }'
 expect_fail "str_unterm_ef" 'main() { ascii s = "hello'
 expect_fail "str_trail_esc" 'main() { ascii s = "hello\'
+expect_fail "str_bad_esc"   'main() { ascii s = "\q" }'
+expect_fail "hex_empty"     'main() { i64 x = 0x }'
+expect_fail "hex_bad_dig"   'main() { i64 x = 0x10g }'
+expect_fail "hex_overflow"  'main() { u64 x = 0x1_0000_0000_0000_0000 }'
+expect_fail "bin_empty"     'main() { i64 x = 0b }'
+expect_fail "bin_bad_dig"   'main() { i64 x = 0b102 }'
+expect_fail "bin_overflow"  'main() { u64 x = 0b10000000000000000000000000000000000000000000000000000000000000000 }'
+expect_fail "dec_overflow"  'main() { u64 x = 18446744073709551616 }'
+expect_fail "dec_bad_sfx"   'main() { i64 x = 123abc }'
+expect_fail "dec1_bad_sfx"  'main() { i64 x = 1a }'
+expect_fail "flt_bad_sfx"   'main() { f64 x = 1.5f }'
+expect_fail "flt_two_dots"  'main() { f64 x = 1.2.3 }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
