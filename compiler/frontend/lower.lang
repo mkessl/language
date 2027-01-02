@@ -35,6 +35,20 @@ private i64 loc_find(*ctx.Ctx c, i64 noff, i64 nlen) {
 }
 
 private i64 loc_add(*ctx.Ctx c, i64 noff, i64 nlen, i64 ty_id, i64 ptr_val) {
+    i64 cur_sc = c.g_pool[decl.LS_SCOPE]
+    i64 key = loc_key(c, noff, nlen)
+    i64 i = c.g_pool[decl.LS_LOC_CNT] - 1
+    while i >= 0 {
+        i64 lb0 = decl.LP_LOC_BASE + i * 8
+        i64 lsc = c.g_pool[lb0 + 4]
+        if lsc < cur_sc and !(cur_sc == 1 and lsc == 0) { break }
+        if c.g_pool[lb0 + 6] == key {
+            if nlen <= 7 or ctx.span_eq(c, c.g_pool[lb0], nlen, noff, nlen) {
+                ctx.fail_cur(c, "duplicate local variable in same scope")
+            }
+        }
+        i -= 1
+    }
     i64 idx = c.g_pool[decl.LS_LOC_CNT]
     c.g_pool[decl.LS_LOC_CNT] = idx + 1
     i64 lb = decl.LP_LOC_BASE + idx * 8
@@ -42,9 +56,9 @@ private i64 loc_add(*ctx.Ctx c, i64 noff, i64 nlen, i64 ty_id, i64 ptr_val) {
     c.g_pool[lb + 1] = nlen
     c.g_pool[lb + 2] = ty_id
     c.g_pool[lb + 3] = ptr_val
-    c.g_pool[lb + 4] = c.g_pool[decl.LS_SCOPE]
+    c.g_pool[lb + 4] = cur_sc
     c.g_pool[lb + 5] = 0
-    c.g_pool[lb + 6] = loc_key(c, noff, nlen)
+    c.g_pool[lb + 6] = key
     return idx
 }
 
@@ -798,6 +812,8 @@ private i64 low_struct_lit(*ctx.Ctx c, i64 st_ty) {
     i64 ptr = ir.ir_alloca(c, st_ty)
     ir.ir_memzero(c, ptr, types.ty_size(c, st_ty))
     i64 st_id = types.ty_elem(c, st_ty)
+    i64 lit_base = c.g_pool[decl.LS_LIT_SP]
+    i64 lit_cnt = 0
     while c.pos < c.tk_cnt {
         decl.ld_skip_nl(c)
         if decl.ld_peek(c) == ctx.TK_RBRACE { break }
@@ -807,11 +823,23 @@ private i64 low_struct_lit(*ctx.Ctx c, i64 st_ty) {
         decl.ld_expect(c, ctx.TK_ASSIGN)
         i64 fi = types.ty_find_field(c, st_id, c.tk_off[ftk], c.tk_len[ftk])
         if fi < 0 { ctx.fail_cur(c, "unknown struct field in literal") }
+        for j in 0..<lit_cnt {
+            if c.g_pool[decl.LP_LIT_BASE + lit_base + j] == fi {
+                ctx.fail_cur(c, "duplicate field in struct literal")
+            }
+        }
+        c.g_pool[decl.LP_LIT_BASE + lit_base + lit_cnt] = fi
+        lit_cnt += 1
+        c.g_pool[decl.LS_LIT_SP] = lit_base + lit_cnt
         i64 fb = types.TB_FL_BASE + fi * 4
         i64 fty = c.ty_buf[fb + 2]
         i64 foff = c.ty_buf[fb + 3]
         i64 v = low_expr(c, fty)
-        v = low_coerce(c, v, c.g_pool[decl.LS_EXPR_TY], fty)
+        i64 vty = c.g_pool[decl.LS_EXPR_TY]
+        if types.ty_is_int(c, vty) and types.ty_is_int(c, fty) and vty != fty {
+            ctx.fail_cur(c, "type error: implicit integer conversion not allowed")
+        }
+        v = low_coerce(c, v, vty, fty)
         if types.ty_is_agg(c, fty) {
             i64 fp = ir.ir_ptr_off(c, types.ty_ptr(c, fty), ptr, foff)
             ir.ir_memcpy(c, fp, v, types.ty_size(c, fty))
@@ -820,6 +848,7 @@ private i64 low_struct_lit(*ctx.Ctx c, i64 st_ty) {
         }
         if decl.ld_peek(c) == ctx.TK_COMMA { c.pos += 1 }
     }
+    c.g_pool[decl.LS_LIT_SP] = lit_base
     decl.ld_expect(c, ctx.TK_RBRACE)
     c.g_pool[decl.LS_EXPR_TY] = st_ty
     low_clear_lval(c)
@@ -845,7 +874,11 @@ private i64 low_union_ctor(*ctx.Ctx c, i64 un_ty) {
     if pty != types.T_VOID {
         decl.ld_expect(c, ctx.TK_LPAREN)
         i64 pv = low_expr(c, pty)
-        pv = low_coerce(c, pv, c.g_pool[decl.LS_EXPR_TY], pty)
+        i64 pvty = c.g_pool[decl.LS_EXPR_TY]
+        if types.ty_is_int(c, pvty) and types.ty_is_int(c, pty) and pvty != pty {
+            ctx.fail_cur(c, "type error: implicit integer conversion not allowed")
+        }
+        pv = low_coerce(c, pv, pvty, pty)
         decl.ld_expect(c, ctx.TK_RPAREN)
         if types.ty_is_agg(c, pty) {
             i64 pp = ir.ir_ptr_off(c, types.ty_ptr(c, pty), ptr, 8)
@@ -853,6 +886,8 @@ private i64 low_union_ctor(*ctx.Ctx c, i64 un_ty) {
         } else {
             ir.ir_store(c, pty, ptr, pv, 8)
         }
+    } elif decl.ld_peek(c) == ctx.TK_LPAREN {
+        ctx.fail_cur(c, "payload-less union variant does not take arguments")
     }
     c.g_pool[decl.LS_EXPR_TY] = un_ty
     low_clear_lval(c)
@@ -1116,6 +1151,9 @@ private i64 low_primary(*ctx.Ctx c, i64 exp_ty) {
             i64 ev = low_expr(c, elem_exp)
             i64 ety = c.g_pool[decl.LS_EXPR_TY]
             if elem_exp < 0 { elem_exp = ety }
+            if types.ty_is_int(c, ety) and types.ty_is_int(c, elem_exp) and ety != elem_exp {
+                ctx.fail_cur(c, "type error: implicit integer conversion not allowed")
+            }
             ev = low_coerce(c, ev, ety, elem_exp)
             c.g_pool[decl.LP_ARG_BASE + (arg_base + cnt) * 2] = ev
             cnt += 1
@@ -2188,6 +2226,9 @@ private low_for(*ctx.Ctx c) {
         c.pos += 1
         i64 hi = low_expr(c, fty)
         i64 hty = c.g_pool[decl.LS_EXPR_TY]
+        if !types.ty_is_int(c, fty) or !types.ty_is_int(c, hty) {
+            ctx.fail_cur(c, "for range bounds must be integers")
+        }
         // If lo was default i64 literal and hi is u64 (like 0..<items.len), promote lo to hi's type
         i64 iv_ty = fty
         if fty == types.T_I64 and hty == types.T_U64 {
@@ -2541,6 +2582,7 @@ private low_one_func(*ctx.Ctx c, i64 fid) {
     c.g_pool[decl.LS_DEFER_CNT] = 0
     c.g_pool[decl.LS_IN_DEFER]  = 0
     c.g_pool[decl.LS_SW_SP]     = 0
+    c.g_pool[decl.LS_LIT_SP]    = 0
     c.g_pool[decl.LS_RET_TY]    = ret_ty
     c.g_pool[decl.LS_SRET_VAL]  = -1
 

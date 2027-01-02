@@ -476,6 +476,26 @@ expect_fail "dec_bad_sfx"   'main() { i64 x = 123abc }'
 expect_fail "dec1_bad_sfx"  'main() { i64 x = 1a }'
 expect_fail "flt_bad_sfx"   'main() { f64 x = 1.5f }'
 expect_fail "flt_two_dots"  'main() { f64 x = 1.2.3 }'
+expect_fail "dup_local"     'main() { i64 x = 1
+i64 x = 2 }'
+expect_fail "dup_loc_param" 'i64 f(i64 x) { i64 x = 2
+return x }
+main() { println(f(1)) }'
+expect_fail "dup_lit_field" 'struct P { i64 x
+i64 y }
+main() { P p = P { x = 1, x = 2 } }'
+expect_fail "lit_int_conv"  'struct P { i64 x }
+main() { u64 u = 1
+P p = P { x = u } }'
+expect_fail "arr_int_conv"  'main() { u64 u = 1
+[2]i64 a = [0, u] }'
+expect_fail "un_int_conv"   'union U { A i64 }
+main() { u64 u = 1
+U x = U.A(u) }'
+expect_fail "un_void_call"  'union U { Empty
+Val i64 }
+main() { U x = U.Empty() }'
+expect_fail "for_bad_rng"   'main() { for i in 1.0..<5.0 { println(i) } }'
 printf "private i64 secret() { return 42 }\n" > "$TMP/priv_mod.lang"
 printf "import priv_mod\nmain() { println(priv_mod.secret()) }\n" > "$TMP/priv_main.lang"
 set +e; "$LANG" build "$TMP/priv_main.lang" -o "$TMP/priv_bin" >/dev/null 2>&1; rc=$?; set -e
