@@ -1082,6 +1082,56 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
         if (op == ir.OP_NEG or op == ir.OP_MUL) and opt_fold_float_op(c, b, vc) {
             continue
         }
+        if op == ir.OP_BITNOT and types.ty_is_int(c, ty) and types.ty_size(c, ty) == 8 and a >= 0 and a < vc and c.g_pool[OPT_A0 + a] == 1 and dst >= 0 and dst < vc {
+            i64 res = ~c.g_pool[OPT_A1 + a]
+            c.ir_buf[b] = ir.OP_CONST_I
+            c.ir_buf[b + 3] = -1
+            c.ir_buf[b + 6] = res
+            c.g_pool[OPT_A0 + dst] = 1
+            c.g_pool[OPT_A1 + dst] = res
+            continue
+        }
+        if op == ir.OP_CMP and (types.ty_is_int(c, ty) or ty == types.T_BOOL) and a >= 0 and bv >= 0 and a < vc and bv < vc and dst >= 0 and dst < vc {
+            bool folded_cmp = false
+            i64 cmp_res = 0
+            if a == bv {
+                folded_cmp = true
+                if aux1 == ir.CMP_EQ or aux1 == ir.CMP_LE or aux1 == ir.CMP_GE { cmp_res = 1 }
+            } elif c.g_pool[OPT_A0 + a] == 1 and c.g_pool[OPT_A0 + bv] == 1 and (types.ty_size(c, ty) == 8 or ty == types.T_BOOL) {
+                i64 av = c.g_pool[OPT_A1 + a]
+                i64 bval = c.g_pool[OPT_A1 + bv]
+                folded_cmp = true
+                if aux1 == ir.CMP_EQ {
+                    if av == bval { cmp_res = 1 }
+                } elif aux1 == ir.CMP_NE {
+                    if av != bval { cmp_res = 1 }
+                } elif types.ty_is_signed(c, ty) or ty == types.T_BOOL {
+                    if aux1 == ir.CMP_LT   { if av < bval  { cmp_res = 1 } }
+                    elif aux1 == ir.CMP_LE { if av <= bval { cmp_res = 1 } }
+                    elif aux1 == ir.CMP_GT { if av > bval  { cmp_res = 1 } }
+                    elif aux1 == ir.CMP_GE { if av >= bval { cmp_res = 1 } }
+                    else { folded_cmp = false }
+                } else {
+                    u64 ua = u64(av)
+                    u64 ub = u64(bval)
+                    if aux1 == ir.CMP_LT   { if ua < ub  { cmp_res = 1 } }
+                    elif aux1 == ir.CMP_LE { if ua <= ub { cmp_res = 1 } }
+                    elif aux1 == ir.CMP_GT { if ua > ub  { cmp_res = 1 } }
+                    elif aux1 == ir.CMP_GE { if ua >= ub { cmp_res = 1 } }
+                    else { folded_cmp = false }
+                }
+            }
+            if folded_cmp {
+                c.ir_buf[b]     = ir.OP_CONST_I
+                c.ir_buf[b + 2] = types.T_BOOL
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = cmp_res
+                c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = cmp_res
+                continue
+            }
+        }
         if op == ir.OP_BR and a >= 0 and a < vc and c.g_pool[OPT_A0 + a] == 1 {
             i64 tgt = c.ir_buf[b + 7]
             if c.g_pool[OPT_A1 + a] != 0 { tgt = c.ir_buf[b + 6] }
@@ -1106,6 +1156,10 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
                 if op == ir.OP_ADD and (sgn or (av >= 0 and bval >= 0)) { res = av + bval }
                 elif op == ir.OP_SUB and (sgn or (av >= 0 and bval >= 0 and av >= bval)) { res = av - bval }
                 elif op == ir.OP_MUL and (sgn or (av >= 0 and bval >= 0)) and av > -1000000000 and av < 1000000000 and bval > -1000000000 and bval < 1000000000 { res = av * bval }
+                elif op == ir.OP_DIV and bval != 0 and (sgn or (av >= 0 and bval > 0)) { res = av / bval }
+                elif op == ir.OP_MOD and bval != 0 and (sgn or (av >= 0 and bval > 0)) { res = av % bval }
+                elif op == ir.OP_SHL and bval >= 0 and bval < 64 { res = av << bval }
+                elif op == ir.OP_SHR and bval >= 0 and bval < 64 and (sgn or av >= 0) { res = av >> bval }
                 elif op == ir.OP_AND { res = av & bval }
                 elif op == ir.OP_OR  { res = av | bval }
                 elif op == ir.OP_XOR { res = av ^ bval }
@@ -1142,8 +1196,28 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
                 c.ir_buf[b + 6] = 0
                 c.g_pool[OPT_A0 + dst] = 1
                 c.g_pool[OPT_A1 + dst] = 0
-            } elif op == ir.OP_OR and cb and bval == 0     { al_src = a }
-            elif op == ir.OP_XOR and cb and bval == 0      { al_src = a }
+            } elif op == ir.OP_AND and ((cb and bval == 0) or (ca and av == 0)) {
+                c.ir_buf[b] = ir.OP_CONST_I
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = 0
+                c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = 0
+            } elif op == ir.OP_AND and a == bv              { al_src = a }
+            elif op == ir.OP_AND and types.ty_size(c, ty) == 8 and cb and bval == -1 { al_src = a }
+            elif op == ir.OP_AND and types.ty_size(c, ty) == 8 and ca and av == -1   { al_src = bv }
+            elif op == ir.OP_OR and cb and bval == 0        { al_src = a }
+            elif op == ir.OP_OR and ca and av == 0          { al_src = bv }
+            elif op == ir.OP_OR and a == bv                 { al_src = a }
+            elif op == ir.OP_OR and types.ty_size(c, ty) == 8 and ((cb and bval == -1) or (ca and av == -1)) {
+                c.ir_buf[b] = ir.OP_CONST_I
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = -1
+                c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = -1
+            } elif op == ir.OP_XOR and cb and bval == 0     { al_src = a }
+            elif op == ir.OP_XOR and ca and av == 0         { al_src = bv }
             elif op == ir.OP_XOR and a == bv {
                 c.ir_buf[b] = ir.OP_CONST_I
                 c.ir_buf[b + 3] = -1
@@ -1153,8 +1227,15 @@ private opt_const_fold_sr(*ctx.Ctx c, i64 fid) {
                 c.g_pool[OPT_A1 + dst] = 0
             } elif (op == ir.OP_SHL or op == ir.OP_SHR) and cb and bval == 0 {
                 al_src = a
-            } elif op == ir.OP_DIV and !types.ty_is_signed(c, ty) and cb and bval == 1 {
+            } elif op == ir.OP_DIV and cb and bval == 1 {
                 al_src = a
+            } elif op == ir.OP_MOD and cb and bval == 1 {
+                c.ir_buf[b] = ir.OP_CONST_I
+                c.ir_buf[b + 3] = -1
+                c.ir_buf[b + 4] = -1
+                c.ir_buf[b + 6] = 0
+                c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = 0
             }
             if al_src >= 0 {
                 if !has_alias {
@@ -3178,11 +3259,92 @@ private opt_mt_init_worker(*ctx.Ctx w, *ctx.Ctx c) {
     w.g_pool = mem.alloc_i64(c.arena, 94112)
 }
 
+private opt_strength_reduce_pow2(*ctx.Ctx c, i64 fid) {
+    i64 fb = ir.IB_FN_BASE + fid * 16
+    i64 is = c.ir_buf[fb + 7]
+    i64 ic = c.ir_buf[fb + 8]
+    i64 vc = c.ir_buf[fb + 9]
+    if ic <= 0 or vc >= 14000 { return }
+    for v in 0..<vc { c.g_pool[OPT_A0 + v] = 0 }
+    i64 hits = 0
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_CONST_I {
+            i64 dst = c.ir_buf[b + 1]
+            if dst >= 0 and dst < vc {
+                c.g_pool[OPT_A0 + dst] = 1
+                c.g_pool[OPT_A1 + dst] = c.ir_buf[b + 6]
+            }
+        } elif op == ir.OP_DIV or op == ir.OP_MOD {
+            i64 ty = c.ir_buf[b + 2]
+            i64 bv = c.ir_buf[b + 4]
+            if types.ty_is_int(c, ty) and !types.ty_is_signed(c, ty) and bv >= 0 and bv < vc and c.g_pool[OPT_A0 + bv] == 1 {
+                i64 sh = opt_pow2_log(c.g_pool[OPT_A1 + bv])
+                if sh > 0 and sh < types.ty_size(c, ty) * 8 { hits += 1 }
+            }
+        }
+    }
+    if hits == 0 { return }
+    ir.ir_ensure(c, ic + hits + 16)
+    i64 new_is = c.ir_buf[ir.IB_INST_CNT]
+    for k in 0..<ic {
+        i64 b = ir.IB_IN_BASE + (is + k) * 8
+        i64 op = c.ir_buf[b]
+        if op == ir.OP_DIV or op == ir.OP_MOD {
+            i64 dst = c.ir_buf[b + 1]
+            i64 ty  = c.ir_buf[b + 2]
+            i64 a   = c.ir_buf[b + 3]
+            i64 bv  = c.ir_buf[b + 4]
+            if types.ty_is_int(c, ty) and !types.ty_is_signed(c, ty) and bv >= 0 and bv < vc and c.g_pool[OPT_A0 + bv] == 1 {
+                i64 bval = c.g_pool[OPT_A1 + bv]
+                i64 sh = opt_pow2_log(bval)
+                if sh > 0 and sh < types.ty_size(c, ty) * 8 {
+                    i64 kv = vc
+                    vc += 1
+                    i64 ci = c.ir_buf[ir.IB_INST_CNT]
+                    c.ir_buf[ir.IB_INST_CNT] = ci + 1
+                    i64 cb = ir.IB_IN_BASE + ci * 8
+                    c.ir_buf[cb]     = ir.OP_CONST_I
+                    c.ir_buf[cb + 1] = kv
+                    c.ir_buf[cb + 2] = ty
+                    c.ir_buf[cb + 3] = -1
+                    c.ir_buf[cb + 4] = -1
+                    c.ir_buf[cb + 5] = -1
+                    if op == ir.OP_DIV { c.ir_buf[cb + 6] = sh }
+                    else               { c.ir_buf[cb + 6] = bval - 1 }
+                    c.ir_buf[cb + 7] = 0
+
+                    i64 oi = c.ir_buf[ir.IB_INST_CNT]
+                    c.ir_buf[ir.IB_INST_CNT] = oi + 1
+                    i64 ob = ir.IB_IN_BASE + oi * 8
+                    if op == ir.OP_DIV { c.ir_buf[ob] = ir.OP_SHR }
+                    else               { c.ir_buf[ob] = ir.OP_AND }
+                    c.ir_buf[ob + 1] = dst
+                    c.ir_buf[ob + 2] = ty
+                    c.ir_buf[ob + 3] = a
+                    c.ir_buf[ob + 4] = kv
+                    c.ir_buf[ob + 5] = -1
+                    c.ir_buf[ob + 6] = 0
+                    c.ir_buf[ob + 7] = 0
+                    continue
+                }
+            }
+        }
+        opt_copy_inst(c, b)
+    }
+    c.ir_buf[fb + 7] = new_is
+    c.ir_buf[fb + 8] = c.ir_buf[ir.IB_INST_CNT] - new_is
+    c.ir_buf[fb + 9] = vc
+    opt_dce_iter(c, fid)
+}
+
 private opt_stage4_loops(*ctx.Ctx c, i64 n) {
     for fid in 0..<n {
         i64 fb = ir.IB_FN_BASE + fid * 16
         i64 fl = c.ir_buf[fb + 11]
         if (fl & 1) != 0 or (fl & 2) != 0 or (fl & 4) != 0 or (fl & 16) == 0 { continue }
+        opt_strength_reduce_pow2(c, fid)
         i64 fflags = opt_scan_fn_flags(c, fid)
         if (fflags & 3) != 0 {
             bool lp_changed = false

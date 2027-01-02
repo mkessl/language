@@ -232,6 +232,39 @@ EOF
 dr_out="$("$TMP/def_ret_bin")"
 if [ "$dr_out" = "def_ret_ok" ]; then ok "definite return paths and implicit void!Err ok return"; else bad "def_ret test failed: $dr_out"; fi
 
+cat > "$TMP/opt_fold.lang" << 'EOF'
+u64 udiv_pow2(u64 x) { return x / u64(16) }
+u64 umod_pow2(u64 x) { return x % u64(32) }
+i64 fold_ident(i64 x) {
+    i64 a = (x & 0) + (0 | x) + (0 ^ x)
+    i64 b = (x & x) + (x | x) + (x / 1) + (x % 1)
+    i64 c = (x & -1) + (x | -1)
+    i64 d = ~0 + (100 / 7) + (100 % 7) + (1 << 5) + (64 >> 3)
+    if x == x and !(x < x) and (10 < 20) and (u64(0) < u64(1)) {
+        return a + b + c + d
+    }
+    return -999
+}
+
+main() {
+    assert(udiv_pow2(u64(255)) == u64(15))
+    assert(udiv_pow2(u64(0xFFFF_FFFF_FFFF_FFF0)) == u64(0x0FFF_FFFF_FFFF_FFFF))
+    assert(umod_pow2(u64(100)) == u64(4))
+    assert(umod_pow2(u64(0xFFFF_FFFF_FFFF_FFFF)) == u64(31))
+    assert(fold_ident(10) == (20 + 30 + 9 + (-1 + 14 + 2 + 32 + 8)))
+    println("opt_fold_ok")
+}
+EOF
+"$LANG" build "$TMP/opt_fold.lang" -o "$TMP/opt_fold_o2" --ir > "$TMP/opt_fold.ir"
+"$LANG" build "$TMP/opt_fold.lang" -O0 -o "$TMP/opt_fold_o0" >/dev/null
+of_o2="$("$TMP/opt_fold_o2")"
+of_o0="$("$TMP/opt_fold_o0")"
+if [ "$of_o2" = "opt_fold_ok" ] && [ "$of_o0" = "opt_fold_ok" ] && ! grep -q "div " "$TMP/opt_fold.ir" && ! grep -q "mod " "$TMP/opt_fold.ir"; then
+    ok "IR constant folding, algebraic identities, and unsigned pow2 strength reduction"
+else
+    bad "opt_fold test failed (o2=$of_o2 o0=$of_o0)"
+fi
+
 echo "=== 2. Runtime Traps ==="
 expect_trap() {
     name="$1"; src="$2"
