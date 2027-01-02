@@ -167,6 +167,34 @@ private append_quoted_arg(*ctx.Ctx c, ascii arg) {
     ctx.out_u8(c, 39)
 }
 
+private i64 build_run_bin(*ctx.Ctx c, u64 nonce) {
+    c.g_out_len = 0
+    if c.target_os == ctx.OS_WINDOWS {
+        ctx.out_str(c, "lang_run_")
+        ctx.out_hex_n(c, i64(nonce), 16)
+        ctx.out_str(c, ".exe")
+    } else {
+        ctx.out_str(c, "/tmp/lang_run_")
+        ctx.out_hex_n(c, i64(nonce), 16)
+    }
+    i64 n = c.g_out_len
+    for i in 0..<n { c.path_buf[i] = c.g_out[i] }
+    return n
+}
+
+private cleanup_run_bin(*ctx.Ctx c, ascii run_bin) {
+    c.g_out_len = 0
+    if c.target_os == ctx.OS_WINDOWS {
+        ctx.out_str(c, "cmd.exe /c del /f /q ")
+    } else {
+        ctx.out_str(c, "rm -f ")
+    }
+    ctx.out_str(c, run_bin)
+    ascii rm_cmd = ascii(c.g_out[0..<c.g_out_len])
+    i64 rm_rc = os.run(rm_cmd)
+    if rm_rc < 0 { return }
+}
+
 private i64 exec_run_bin(*ctx.Ctx c, *mem.Arena arena, ascii run_bin, u64 run_arg_start, u64 argc) {
     if run_arg_start >= argc {
         return os.run(run_bin)
@@ -235,7 +263,11 @@ main() {
     } elif a1 == "run" {
         mode = 1
         ascii a2 = os.arg(&arena, 2)
-        if a2 == "--jit" and argc >= 4 {
+        if a2 == "--jit" {
+            if argc < 4 {
+                print_usage()
+                os.exit(1)
+            }
             use_jit = 1
             file_arg_idx = 3
             in_path = os.arg(&arena, 3)
@@ -267,41 +299,55 @@ main() {
     while ai < argc {
         ascii fl = os.arg(&arena, ai)
         if fl == "--" {
+            if mode != 1 { ctx.fail("'--' program arguments are only valid with 'lang run'") }
             run_arg_start = ai + 1
             break
         }
         if fl == "-o" {
+            if mode == 1 or mode == 2 { ctx.fail("-o is not valid for this command") }
             if ai + 1 >= argc { ctx.fail("missing argument after -o") }
             ai += 1
             out_path = os.arg(&arena, ai)
         } elif fl == "--asm" {
+            if mode != 0 and mode != 1 { ctx.fail("--asm is only valid with 'lang build' or 'lang run'") }
             if ai + 1 >= argc { ctx.fail("missing argument after --asm") }
             ai += 1
             asm_path = os.arg(&arena, ai)
         } elif fl == "--check" {
+            if mode != 5 { ctx.fail("--check is only valid with 'lang doc'") }
             if ai + 1 >= argc { ctx.fail("missing argument after --check") }
             ai += 1
             check_path = os.arg(&arena, ai)
         } elif fl == "--backend" {
+            if mode != 3 { ctx.fail("--backend is only valid with 'lang gpu'") }
             if ai + 1 >= argc { ctx.fail("missing argument after --backend") }
             ai += 1
             gpu_backend = os.arg(&arena, ai)
+            if gpu_backend != "spirv" and gpu_backend != "msl" and gpu_backend != "ptx" and gpu_backend != "wgsl" {
+                ctx.fail("invalid --backend (expected spirv, msl, ptx, or wgsl)")
+            }
         } elif fl == "--target" {
+            if mode != 0 { ctx.fail("--target is only valid with 'lang build'") }
             if ai + 1 >= argc { ctx.fail("missing argument after --target") }
             ai += 1
             ascii ts = os.arg(&arena, ai)
             if !parse_target(&c, ts) { ctx.fail("invalid --target") }
         } elif fl == "--ir" {
+            if mode != 0 and mode != 1 and mode != 2 { ctx.fail("--ir is only valid with build, run, or check") }
             c.dump_ir = 1
         } elif fl == "--time" {
             c.show_time = 1
         } elif fl == "--no-checks" {
+            if mode != 0 and mode != 1 { ctx.fail("--no-checks is only valid with 'lang build' or 'lang run'") }
             c.no_checks = 1
         } elif fl == "--jit" {
+            if mode != 1 { ctx.fail("--jit is only valid with 'lang run'") }
             use_jit = 1
         } elif fl == "-O0" {
+            if mode != 0 and mode != 1 { ctx.fail("-O0 is only valid with 'lang build' or 'lang run'") }
             c.fast_mode = 1
         } elif fl == "-O2" {
+            if mode != 0 and mode != 1 { ctx.fail("-O2 is only valid with 'lang build' or 'lang run'") }
             c.fast_mode = 0
         } else {
             ctx.fail("unknown command-line option")
@@ -384,8 +430,8 @@ main() {
             if jrc != 0 { os.exit(jrc) }
             return
         }
-        ascii run_bin = "/tmp/lang_run"
-        if c.target_os == ctx.OS_WINDOWS { run_bin = "lang_run.exe" }
+        i64 rbn = build_run_bin(&c, time.now_ns())
+        ascii run_bin = ascii(c.path_buf[0..<rbn])
         if c.target_arch == ctx.ARCH_ARM64 {
             arm64.arm64_compile_and_emit(&c, &arena, run_bin)
             tp = mark_phase(&c, 4, tp)
@@ -400,6 +446,7 @@ main() {
         }
         if c.show_time != 0 { print_phase_times(&c, t0) }
         i64 rc = exec_run_bin(&c, &arena, run_bin, run_arg_start, argc)
+        cleanup_run_bin(&c, run_bin)
         mem.arena_destroy(&arena)
         if rc != 0 { os.exit(rc) }
         return

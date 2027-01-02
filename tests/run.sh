@@ -898,8 +898,20 @@ if "$LANG" check "$ROOT/compiler/main.lang" >/dev/null; then ok "fast lang check
 set +e
 "$LANG" check "$ROOT/examples/hello.lang" --unknown-flag >/dev/null 2>&1; rc_uf=$?
 "$LANG" build "$ROOT/examples/hello.lang" -o >/dev/null 2>&1; rc_mo=$?
+"$LANG" gpu "$ROOT/examples/gpu.lang" --backend bogus >/dev/null 2>&1; rc_gb=$?
+"$LANG" build "$ROOT/examples/hello.lang" --jit >/dev/null 2>&1; rc_bj=$?
+"$LANG" run "$ROOT/examples/hello.lang" --target x86_64-linux >/dev/null 2>&1; rc_rt=$?
+"$LANG" check "$ROOT/examples/hello.lang" -o "$TMP/no_out" >/dev/null 2>&1; rc_co=$?
+"$LANG" run --jit >/dev/null 2>&1; rc_rj=$?
 set -e
-if [ "$rc_uf" -ne 0 ] && [ "$rc_uf" -lt 128 ] && [ "$rc_mo" -ne 0 ] && [ "$rc_mo" -lt 128 ]; then ok "rejects unknown CLI flags and missing option arguments"; else bad "CLI flag validation failed (uf=$rc_uf mo=$rc_mo)"; fi
+if [ "$rc_uf" -ne 0 ] && [ "$rc_uf" -lt 128 ] && [ "$rc_mo" -ne 0 ] && [ "$rc_mo" -lt 128 ] && [ "$rc_gb" -ne 0 ] && [ "$rc_gb" -lt 128 ] && [ "$rc_bj" -ne 0 ] && [ "$rc_bj" -lt 128 ] && [ "$rc_rt" -ne 0 ] && [ "$rc_rt" -lt 128 ] && [ "$rc_co" -ne 0 ] && [ "$rc_co" -lt 128 ] && [ "$rc_rj" -ne 0 ] && [ "$rc_rj" -lt 128 ]; then ok "rejects unknown CLI flags, bad --backend, and mismatched subcommand options"; else bad "CLI flag validation failed (uf=$rc_uf mo=$rc_mo gb=$rc_gb bj=$rc_bj rt=$rc_rt co=$rc_co rj=$rc_rj)"; fi
+"$LANG" run "$ROOT/examples/mandelbrot.lang" -O0 > "$TMP/par_run1.out" &
+p1=$!
+"$LANG" run "$ROOT/examples/hello.lang" -O0 > "$TMP/par_run2.out" &
+p2=$!
+wait "$p1"; r1=$?
+wait "$p2"; r2=$?
+if [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ] && cmp -s "$TMP/examples_mandelbrot_lang.c.out" "$TMP/par_run1.out" && cmp -s "$TMP/examples_hello_lang.c.out" "$TMP/par_run2.out" && [ -z "$(ls /tmp/lang_run_* 2>/dev/null)" ]; then ok "parallel lang run uses unique temp binaries and cleans up"; else bad "parallel lang run failed (r1=$r1 r2=$r2)"; fi
 "$LANG" run "$ROOT/examples/wc.lang" -- "$ROOT/README.md" > "$TMP/run_wc.out"
 if cmp -s "$TMP/examples_wc_lang.c.out" "$TMP/run_wc.out"; then ok "lang run -- CLI args (examples/wc.lang)"; else bad "lang run -- wc mismatch"; fi
 cat > "$TMP/run_args.lang" << 'EOF'
